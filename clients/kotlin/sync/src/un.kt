@@ -327,6 +327,20 @@ fun parseOsFlag(value: String?): String {
     }
 }
 
+/** Parse a comma-separated list of ports, validating each is an integer in 1..65535. */
+fun parsePorts(raw: String): List<Int> {
+    val ports = mutableListOf<Int>()
+    for (part in raw.split(",")) {
+        val trimmed = part.trim()
+        val port = if (trimmed.isNotEmpty() && trimmed.all { it in '0'..'9' }) trimmed.toIntOrNull() else null
+        if (port == null || port !in 1..65535) {
+            throw IllegalArgumentException("invalid port '$trimmed' (must be 1-65535)")
+        }
+        ports.add(port)
+    }
+    return ports
+}
+
 fun main(args: Array<String>) {
     // paas has its own flags (-n, -l, -f mean lines/level/follow there)
     if (args.isNotEmpty() && args[0] == "paas") exitProcess(cmdPaas(args))
@@ -505,6 +519,18 @@ fun cmdSession(args: Args) {
     if (args.sessionSnapshot != null) {
         val snapId = snapshotSession(args.sessionSnapshot!!, args.snapshotName, args.snapshotHot, publicKey, secretKey)
         println("${GREEN}Snapshot created: ${snapId ?: "N/A"}${RESET}")
+        return
+    }
+
+    if (args.serviceSleep != null) {
+        apiRequest("/sessions/${pathSeg(args.serviceSleep)}/freeze", "POST", null, publicKey, secretKey)
+        println("${GREEN}Session frozen: ${args.serviceSleep}${RESET}")
+        return
+    }
+
+    if (args.serviceWake != null) {
+        apiRequest("/sessions/${pathSeg(args.serviceWake)}/unfreeze", "POST", null, publicKey, secretKey)
+        println("${GREEN}Session unfreezing: ${args.serviceWake}${RESET}")
         return
     }
 
@@ -753,7 +779,12 @@ fun cmdService(args: Args) {
     if (args.serviceName != null) {
         val payload = mutableMapOf<String, Any>("name" to args.serviceName!!)
         if (args.servicePorts != null) {
-            payload["ports"] = args.servicePorts!!.split(",").map { it.trim().toInt() }
+            try {
+                payload["ports"] = parsePorts(args.servicePorts!!)
+            } catch (e: IllegalArgumentException) {
+                System.err.println("${RED}Error: ${e.message}${RESET}")
+                exitProcess(1)
+            }
         }
         args.serviceDomains?.let { d ->
             val domainList = d.split(",").map { it.trim() }.filter { it.isNotEmpty() }
@@ -987,7 +1018,12 @@ fun cmdImage(args: Args) {
             payload["name"] = args.imageName!!
         }
         if (args.imagePorts != null) {
-            payload["ports"] = args.imagePorts!!.split(",").map { it.trim().toInt() }
+            try {
+                payload["ports"] = parsePorts(args.imagePorts!!)
+            } catch (e: IllegalArgumentException) {
+                System.err.println("${RED}Error: ${e.message}${RESET}")
+                exitProcess(1)
+            }
         }
         val result = apiRequest("/images/${pathSeg(args.imageSpawn)}/spawn", "POST", payload, publicKey, secretKey)
         println("${GREEN}Service spawned from image${RESET}")
@@ -2556,7 +2592,7 @@ fun serviceCreate(name: String, ports: String? = null, domains: String? = null, 
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
     val payload = mutableMapOf<String, Any>("name" to name)
     if (targetOs != null) payload["os"] = targetOs
-    if (ports != null) payload["ports"] = ports.split(",").map { it.trim().toInt() }
+    if (ports != null) payload["ports"] = parsePorts(ports)
     if (domains != null) {
         val domainList = domains.split(",").map { it.trim() }.filter { it.isNotEmpty() }
         if (domainList.isNotEmpty()) payload["custom_domains"] = domainList
@@ -2698,7 +2734,7 @@ fun snapshotClone(snapshotId: String, cloneType: String, name: String? = null, p
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
     val payload = mutableMapOf<String, Any>("type" to cloneType)
     if (name != null) payload["name"] = name
-    if (ports != null) payload["ports"] = ports.split(",").map { it.trim().toInt() }
+    if (ports != null) payload["ports"] = parsePorts(ports)
     if (shell != null) payload["shell"] = shell
     val result = apiRequest("/snapshots/${pathSeg(snapshotId)}/clone", "POST", payload, pk, sk)
     return (result["session_id"] ?: result["service_id"])?.toString()
@@ -2773,7 +2809,7 @@ fun imageSpawn(imageId: String, name: String? = null, ports: String? = null, boo
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
     val payload = mutableMapOf<String, Any>()
     if (name != null) payload["name"] = name
-    if (ports != null) payload["ports"] = ports.split(",").map { it.trim().toInt() }
+    if (ports != null) payload["ports"] = parsePorts(ports)
     if (bootstrap != null) payload["bootstrap"] = bootstrap
     if (networkMode != null) payload["network_mode"] = networkMode
     val result = apiRequest("/images/${pathSeg(imageId)}/spawn", "POST", payload, pk, sk)

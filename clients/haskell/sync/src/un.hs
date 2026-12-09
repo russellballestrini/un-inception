@@ -305,9 +305,11 @@ data SnapshotOpts = SnapshotOpts
   , snapCloneType :: Maybe String
   , snapCloneName :: Maybe String
   , snapClonePorts :: Maybe String
+  , snapCloneShell :: Maybe String
   }
 
 data SnapshotAction = SnapshotList | SnapshotInfo String | SnapshotDelete String
+                    | SnapshotLock String | SnapshotUnlock String
                     | SnapshotClone String
 
 data ImageOpts = ImageOpts
@@ -364,16 +366,20 @@ parseKey args = return $ parseKeyArgs args defaultKeyOpts
 parseSnapshot :: [String] -> IO SnapshotOpts
 parseSnapshot args = return $ parseSnapshotArgs args defaultSnapshotOpts
   where
-    defaultSnapshotOpts = SnapshotOpts SnapshotList Nothing Nothing Nothing
+    defaultSnapshotOpts = SnapshotOpts SnapshotList Nothing Nothing Nothing Nothing
     parseSnapshotArgs [] opts = opts
     parseSnapshotArgs ("--list":rest) opts = parseSnapshotArgs rest opts { snapAction = SnapshotList }
     parseSnapshotArgs ("-l":rest) opts = parseSnapshotArgs rest opts { snapAction = SnapshotList }
     parseSnapshotArgs ("--info":id:rest) opts = parseSnapshotArgs rest opts { snapAction = SnapshotInfo id }
     parseSnapshotArgs ("--delete":id:rest) opts = parseSnapshotArgs rest opts { snapAction = SnapshotDelete id }
+    parseSnapshotArgs ("--lock":id:rest) opts = parseSnapshotArgs rest opts { snapAction = SnapshotLock id }
+    parseSnapshotArgs ("--unlock":id:rest) opts = parseSnapshotArgs rest opts { snapAction = SnapshotUnlock id }
     parseSnapshotArgs ("--clone":id:rest) opts = parseSnapshotArgs rest opts { snapAction = SnapshotClone id }
     parseSnapshotArgs ("--type":t:rest) opts = parseSnapshotArgs rest opts { snapCloneType = Just t }
     parseSnapshotArgs ("--name":n:rest) opts = parseSnapshotArgs rest opts { snapCloneName = Just n }
     parseSnapshotArgs ("--ports":p:rest) opts = parseSnapshotArgs rest opts { snapClonePorts = Just p }
+    parseSnapshotArgs ("--shell":s:rest) opts = parseSnapshotArgs rest opts { snapCloneShell = Just s }
+    parseSnapshotArgs ("-s":s:rest) opts = parseSnapshotArgs rest opts { snapCloneShell = Just s }
     parseSnapshotArgs (_:rest) opts = parseSnapshotArgs rest opts
 
 parseImage :: [String] -> IO ImageOpts
@@ -436,10 +442,15 @@ parseSession args = return $ parseSessionArgs args defaultSessionOpts
       _ -> -1
 
 parseService :: [String] -> IO ServiceOpts
-parseService args = return $ parseServiceArgs args defaultServiceOpts
+parseService args = case parseServiceArgs args defaultServiceOpts of
+  Right opts -> return opts
+  Left msg -> do
+    hPutStrLn stderr $ red ++ msg ++ reset
+    exitFailure
   where
     defaultServiceOpts = ServiceOpts ServiceCreate Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] Nothing Nothing False [] Nothing Nothing
-    parseServiceArgs [] opts = opts
+    parseServiceArgs :: [String] -> ServiceOpts -> Either String ServiceOpts
+    parseServiceArgs [] opts = Right opts
     parseServiceArgs ("--list":rest) opts = parseServiceArgs rest opts { svcAction = ServiceList }
     parseServiceArgs ("--info":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceInfo id }
     parseServiceArgs ("--logs":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceLogs id }
@@ -468,8 +479,14 @@ parseService args = return $ parseServiceArgs args defaultServiceOpts
     parseServiceArgs ("--hot":rest) opts = parseServiceArgs rest opts { svcHot = True }
     parseServiceArgs ("-n":net:rest) opts = parseServiceArgs rest opts { svcNetwork = Just net }
     parseServiceArgs ("--network":net:rest) opts = parseServiceArgs rest opts { svcNetwork = Just net }
-    parseServiceArgs ("-v":v:rest) opts = parseServiceArgs rest opts { svcVcpu = Just (read v) }
-    parseServiceArgs ("--vcpu":v:rest) opts = parseServiceArgs rest opts { svcVcpu = Just (read v) }
+    parseServiceArgs ("-v":v:rest) opts = case reads v :: [(Int, String)] of
+      [(n, "")] | n >= 1 && n <= 8 -> parseServiceArgs rest opts { svcVcpu = Just n }
+      _ -> Left $ "Error: -v requires an integer 1-8, got: " ++ v
+    parseServiceArgs ("-v":[]) _ = Left "Error: -v requires an integer 1-8"
+    parseServiceArgs ("--vcpu":v:rest) opts = case reads v :: [(Int, String)] of
+      [(n, "")] | n >= 1 && n <= 8 -> parseServiceArgs rest opts { svcVcpu = Just n }
+      _ -> Left $ "Error: --vcpu requires an integer 1-8, got: " ++ v
+    parseServiceArgs ("--vcpu":[]) _ = Left "Error: --vcpu requires an integer 1-8"
     parseServiceArgs ("-f":f:rest) opts = parseServiceArgs rest opts { svcFiles = svcFiles opts ++ [f] }
     parseServiceArgs ("-e":kv:rest) opts =
       let (k, v) = span (/= '=') kv
@@ -2562,6 +2579,17 @@ snapshotCommand opts = do
         SudoError msg -> do
           hPutStrLn stderr $ red ++ "Error: " ++ msg ++ reset
           exitFailure
+    SnapshotLock sid -> do
+      (_, _, _) <- curlPost apiKey ((apiBase ++ "/snapshots/") ++ validateResourceId sid ++ "/lock") "{}"
+      putStrLn $ green ++ "Snapshot locked: " ++ sid ++ reset
+    SnapshotUnlock sid -> do
+      result <- curlPostWithSudo apiKey ((apiBase ++ "/snapshots/") ++ validateResourceId sid ++ "/unlock") "{}"
+      case result of
+        SudoSuccess _ -> putStrLn $ green ++ "Snapshot unlocked: " ++ sid ++ reset
+        SudoCancelled -> exitFailure
+        SudoError msg -> do
+          hPutStrLn stderr $ red ++ "Error: " ++ msg ++ reset
+          exitFailure
     SnapshotClone sid -> do
       case snapCloneType opts of
         Nothing -> do
@@ -2570,7 +2598,8 @@ snapshotCommand opts = do
         Just cloneType -> do
           let nameJSON = maybe "" (\n -> ",\"name\":\"" ++ escapeJSON n ++ "\"") (snapCloneName opts)
           let portsJSON = maybe "" (\p -> ",\"ports\":[" ++ portsCsv p ++ "]") (snapClonePorts opts)
-          let json = "{\"type\":\"" ++ escapeJSON cloneType ++ "\"" ++ nameJSON ++ portsJSON ++ "}"
+          let shellJSON = maybe "" (\s -> ",\"shell\":\"" ++ escapeJSON s ++ "\"") (snapCloneShell opts)
+          let json = "{\"type\":\"" ++ escapeJSON cloneType ++ "\"" ++ nameJSON ++ portsJSON ++ shellJSON ++ "}"
           hPutStrLn stderr $ "Cloning snapshot " ++ sid ++ " to create new " ++ cloneType ++ "..."
           (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/snapshots/") ++ validateResourceId sid ++ "/clone") json
           putStrLn $ green ++ "Snapshot cloned" ++ reset

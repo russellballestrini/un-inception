@@ -2669,6 +2669,18 @@ def cmdSession(args) {
         return
     }
 
+    if (args.serviceSleep) {
+        apiRequest("/sessions/${pathId(args.serviceSleep, 'session ID')}/freeze", 'POST', null, publicKey, secretKey)
+        println("${GREEN}Session frozen: ${args.serviceSleep}${RESET}")
+        return
+    }
+
+    if (args.serviceWake) {
+        apiRequest("/sessions/${pathId(args.serviceWake, 'session ID')}/unfreeze", 'POST', null, publicKey, secretKey)
+        println("${GREEN}Session unfreezing: ${args.serviceWake}${RESET}")
+        return
+    }
+
     if (args.sessionBoost) {
         int vcpu = args.vcpuSpecified ? args.vcpu : 2
         if (vcpu < 1 || vcpu > 8) {

@@ -1356,6 +1356,24 @@ sub build_input_files {
     return \@input_files;
 }
 
+sub parse_ports_csv {
+    my ($str) = @_;
+    my @ports;
+    for my $raw (split(/,/, $str // '', -1)) {
+        (my $trimmed = $raw) =~ s/^\s+|\s+$//g;
+        if ($trimmed !~ /\A[0-9]+\z/ || $trimmed < 1 || $trimmed > 65535) {
+            print STDERR "${RED}Error: Invalid port '$trimmed' (must be integer 1-65535)${RESET}\n";
+            exit 1;
+        }
+        push @ports, int($trimmed);
+    }
+    if (@ports == 0) {
+        print STDERR "${RED}Error: Invalid port '' (must be integer 1-65535)${RESET}\n";
+        exit 1;
+    }
+    return \@ports;
+}
+
 sub build_env_content {
     my ($envs, $env_file) = @_;
     my @parts;
@@ -1677,8 +1695,8 @@ sub cmd_service {
 
     if ($options->{name}) {
         my %opts = (name => $options->{name});
-        if ($options->{ports}) {
-            $opts{ports} = [map { int($_) } split(',', $options->{ports})];
+        if (defined $options->{ports}) {
+            $opts{ports} = parse_ports_csv($options->{ports});
         }
         if ($options->{domains}) {
             $opts{domains} = [split(',', $options->{domains})];
@@ -1808,7 +1826,7 @@ sub cmd_snapshot {
         my $result = Un::snapshot_clone($options->{clone},
             clone_type => $options->{clone_type} // $options->{type} // 'session',
             name => $options->{clone_name} // $options->{name},
-            ports => $options->{ports} ? [map { int($_) } split(',', $options->{ports})] : undef,
+            ports => defined $options->{ports} ? parse_ports_csv($options->{ports}) : undef,
             shell => $options->{shell});
         print "${GREEN}Snapshot cloned${RESET}\n";
         print encode_json($result) . "\n";
@@ -1910,7 +1928,7 @@ sub cmd_image {
     if ($options->{spawn}) {
         my $result = Un::image_spawn($options->{spawn},
             name => $options->{spawn_name} // $options->{name},
-            ports => ($options->{spawn_ports} // $options->{ports}) ? [map { int($_) } split(',', $options->{spawn_ports} // $options->{ports})] : undef,
+            ports => defined($options->{spawn_ports} // $options->{ports}) ? parse_ports_csv($options->{spawn_ports} // $options->{ports}) : undef,
             bootstrap => $options->{bootstrap},
             network_mode => $options->{network});
         print "${GREEN}Service spawned from image${RESET}\n";

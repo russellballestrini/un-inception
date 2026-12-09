@@ -1238,6 +1238,14 @@ let cmdSession (args: Args) =
         let id = args.SessionUnboost.Value
         let _ = apiRequest (sprintf "/sessions/%s/unboost" (validatePathId id)) "POST" (Some ([] : (string * obj) list)) publicKey secretKey
         printfn "%sSession unboosted: %s%s" green id reset
+    elif args.ServiceSleep.IsSome then
+        let id = args.ServiceSleep.Value
+        let _ = apiRequest (sprintf "/sessions/%s/freeze" (validatePathId id)) "POST" None publicKey secretKey
+        printfn "%sSession frozen: %s%s" green id reset
+    elif args.ServiceWake.IsSome then
+        let id = args.ServiceWake.Value
+        let _ = apiRequest (sprintf "/sessions/%s/unfreeze" (validatePathId id)) "POST" None publicKey secretKey
+        printfn "%sSession unfreezing: %s%s" green id reset
     else
         let mutable payload = [("shell", box (match args.SessionShell with | Some s -> s | None -> "bash"))]
         if args.Network.IsSome then

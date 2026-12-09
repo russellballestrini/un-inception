@@ -408,6 +408,25 @@ function validatePathSegment(value: string | null | undefined, label: string = '
 }
 
 /**
+ * Parse a comma-separated list of ports, validating each is an integer in 1..65535.
+ */
+function parsePorts(raw: string): number[] {
+  return raw.split(',').map(p => {
+    const trimmed = p.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      console.error(`${RED}Error: invalid port '${trimmed}' (must be 1-65535)${RESET}`);
+      process.exit(1);
+    }
+    const port = parseInt(trimmed, 10);
+    if (port < 1 || port > 65535) {
+      console.error(`${RED}Error: invalid port '${trimmed}' (must be 1-65535)${RESET}`);
+      process.exit(1);
+    }
+    return port;
+  });
+}
+
+/**
  * Read a private file as utf8 without following symlinks. Throws when our
  * path is a symlink or not a regular file, or when it was swapped between
  * lstat and open (dev/ino mismatch).
@@ -1170,6 +1189,18 @@ async function cmdSession(args: Args): Promise<void> {
     return;
   }
 
+  if (args.sleep) {
+    await apiRequest(`/sessions/${validatePathSegment(args.sleep)}/freeze`, "POST", null, keys);
+    console.log(`${GREEN}Session frozen: ${args.sleep}${RESET}`);
+    return;
+  }
+
+  if (args.wake) {
+    await apiRequest(`/sessions/${validatePathSegment(args.wake)}/unfreeze`, "POST", null, keys);
+    console.log(`${GREEN}Session unfreezing: ${args.wake}${RESET}`);
+    return;
+  }
+
   if (args.attach) {
     console.log(`${YELLOW}Attaching to session ${args.attach}...${RESET}`);
     console.log(`${YELLOW}(Interactive sessions require WebSocket - use un2 for full support)${RESET}`);
@@ -1398,7 +1429,7 @@ async function cmdService(args: Args): Promise<void> {
 
   if (args.name) {
     const payload: any = { name: args.name };
-    if (args.ports) payload.ports = args.ports.split(',').map(p => parseInt(p.trim()));
+    if (args.ports) payload.ports = parsePorts(args.ports);
     if (args.domains) payload.custom_domains = args.domains.split(',');
     if (args.type) payload.service_type = args.type;
     if (args.bootstrap) {
@@ -1749,7 +1780,7 @@ async function cmdImage(args: Args): Promise<void> {
   if (args.imageSpawn) {
     const payload: any = {};
     if (args.name) payload.name = args.name;
-    if (args.ports) payload.ports = args.ports.split(',').map(p => parseInt(p.trim()));
+    if (args.ports) payload.ports = parsePorts(args.ports);
     const result = await apiRequest(`/images/${validatePathSegment(args.imageSpawn)}/spawn`, "POST", payload, keys);
     console.log(`${GREEN}Service spawned from image${RESET}`);
     console.log(`Service ID: ${result.service_id || result.id || 'N/A'}`);
@@ -1829,7 +1860,7 @@ async function cmdSnapshot(args: Args): Promise<void> {
     if (args.name) payload.name = args.name;
     if (args.type) payload.type = args.type;
     if (args.shell) payload.shell = args.shell;
-    if (args.ports) payload.ports = args.ports.split(',').map(p => parseInt(p.trim(), 10));
+    if (args.ports) payload.ports = parsePorts(args.ports);
     const result = await apiRequest(`/snapshots/${seg(args.clone)}/clone`, "POST", payload, keys);
     console.log(`${GREEN}Snapshot cloned${RESET}`);
     console.log(JSON.stringify(result, null, 2));

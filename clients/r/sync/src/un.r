@@ -2497,6 +2497,18 @@ cmd_session <- function(args) {
         return()
     }
 
+    if (!is.null(args$sleep)) {
+        session_freeze(args$sleep, public_key = public_key, secret_key = secret_key)
+        cat(sprintf("%sSession frozen: %s%s\n", GREEN, args$sleep, RESET))
+        return()
+    }
+
+    if (!is.null(args$wake)) {
+        session_unfreeze(args$wake, public_key = public_key, secret_key = secret_key)
+        cat(sprintf("%sSession unfreezing: %s%s\n", GREEN, args$wake, RESET))
+        return()
+    }
+
     if (!is.null(args$boost)) {
         vcpu <- if (!is.null(args$vcpu)) args$vcpu else 2L
         if (is.na(vcpu) || vcpu < 1L || vcpu > 8L) {

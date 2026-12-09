@@ -312,6 +312,42 @@ NSString* UNRequirePathId(NSString* resourceId) {
     return resourceId;
 }
 
+/** CLI helper: parse comma-separated port list (strict ASCII digits, 1-65535). */
+NSArray* UNParsePortsCLI(NSString* ports) {
+    NSArray* portStrings = [ports componentsSeparatedByString:@","];
+    NSMutableArray* portNumbers = [NSMutableArray array];
+    NSEnumerator* pEnum = [portStrings objectEnumerator];
+    NSString* p;
+    while ((p = [pEnum nextObject]) != nil) {
+        NSString* trimmed = [p stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        const char* s = [trimmed UTF8String];
+        long val = 0;
+        BOOL valid = (s != NULL && s[0] != '\0');
+        const char* cp = s;
+        while (valid && *cp != '\0') {
+            if (*cp < '0' || *cp > '9') {
+                valid = NO;
+            } else {
+                val = val * 10 + (*cp - '0');
+                if (val > 65535) valid = NO;
+            }
+            cp++;
+        }
+        if (!valid || val < 1 || val > 65535) {
+            fprintf(stderr, "%sError: Invalid port '%s' (must be integer 1-65535)%s\n",
+                    [RED UTF8String], [trimmed UTF8String], [RESET UTF8String]);
+            exit(1);
+        }
+        [portNumbers addObject:[NSNumber numberWithInt:(int)val]];
+    }
+    if ([portNumbers count] == 0) {
+        fprintf(stderr, "%sError: Invalid port '' (must be integer 1-65535)%s\n",
+                [RED UTF8String], [RESET UTF8String]);
+        exit(1);
+    }
+    return portNumbers;
+}
+
 // ============================================================================
 // Extension to Language Mapping
 // ============================================================================
@@ -2468,6 +2504,8 @@ void cmdSession(NSArray* args) {
     UNGetApiKeysCLI(&publicKey, &secretKey);
     BOOL listMode = NO;
     NSString* killId = nil;
+    NSString* freezeId = nil;
+    NSString* unfreezeId = nil;
     NSString* boostId = nil;
     NSString* unboostId = nil;
     NSString* snapshotId = nil;
@@ -2486,6 +2524,18 @@ void cmdSession(NSArray* args) {
                 listMode = YES;
             } else if ([arg isEqualToString:@"--kill"] && i + 1 < [args count]) {
                 killId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--freeze"]) {
+                if (i + 1 >= [args count]) {
+                    fprintf(stderr, "%sError: --freeze requires a session ID%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                freezeId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--unfreeze"]) {
+                if (i + 1 >= [args count]) {
+                    fprintf(stderr, "%sError: --unfreeze requires a session ID%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                unfreezeId = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--boost"]) {
                 if (i + 1 >= [args count]) {
                     fprintf(stderr, "%sError: --boost requires a session ID%s\n", [RED UTF8String], [RESET UTF8String]);
@@ -2558,6 +2608,22 @@ void cmdSession(NSArray* args) {
             }
             exit(1);
         }
+        return;
+    }
+
+    if (freezeId) {
+        UNRequirePathId(freezeId);
+        NSString* endpoint = [NSString stringWithFormat:@"/sessions/%@/freeze", freezeId];
+        apiRequestCLI(endpoint, @"POST", nil, publicKey, secretKey);
+        printf("%sSession frozen: %s%s\n", [GREEN UTF8String], [freezeId UTF8String], [RESET UTF8String]);
+        return;
+    }
+
+    if (unfreezeId) {
+        UNRequirePathId(unfreezeId);
+        NSString* endpoint = [NSString stringWithFormat:@"/sessions/%@/unfreeze", unfreezeId];
+        apiRequestCLI(endpoint, @"POST", nil, publicKey, secretKey);
+        printf("%sSession unfreezing: %s%s\n", [GREEN UTF8String], [unfreezeId UTF8String], [RESET UTF8String]);
         return;
     }
 
@@ -3077,16 +3143,7 @@ void cmdService(NSArray* args) {
         NSMutableDictionary* payload = [NSMutableDictionary dictionaryWithDictionary:[NSDictionary dictionaryWithObjectsAndKeys:name, @"name", nil]];
 
         if (ports) {
-            NSArray* portStrings = [ports componentsSeparatedByString:@","];
-            NSMutableArray* portNumbers = [NSMutableArray array];
-            {
-                NSEnumerator* pEnum = [portStrings objectEnumerator];
-                NSString* p;
-                while ((p = [pEnum nextObject]) != nil) {
-                    [portNumbers addObject:[NSNumber numberWithInt:[p intValue]]];
-                }
-            }
-            [payload setObject:portNumbers forKey:@"ports"];
+            [payload setObject:UNParsePortsCLI(ports) forKey:@"ports"];
         }
 
         if (domains) {
@@ -3839,16 +3896,7 @@ void cmdImage(NSArray* args) {
         NSMutableDictionary* payload = [NSMutableDictionary dictionary];
         if (name) [payload setObject:name forKey:@"name"];
         if (ports) {
-            NSArray* portStrings = [ports componentsSeparatedByString:@","];
-            NSMutableArray* portNumbers = [NSMutableArray array];
-            {
-                NSEnumerator* pEnum = [portStrings objectEnumerator];
-                NSString* p;
-                while ((p = [pEnum nextObject]) != nil) {
-                    [portNumbers addObject:[NSNumber numberWithInt:[p intValue]]];
-                }
-            }
-            [payload setObject:portNumbers forKey:@"ports"];
+            [payload setObject:UNParsePortsCLI(ports) forKey:@"ports"];
         }
 
         NSDictionary* result = apiRequestCLI(endpoint, @"POST", payload, publicKey, secretKey);
@@ -4124,35 +4172,7 @@ void cmdSnapshot(NSArray* args) {
         [payload setObject:(cloneType ?: @"session") forKey:@"type"];
         if (name) [payload setObject:name forKey:@"name"];
         if (ports) {
-            NSArray* portStrings = [ports componentsSeparatedByString:@","];
-            NSMutableArray* portNumbers = [NSMutableArray array];
-            {
-                NSEnumerator* pEnum = [portStrings objectEnumerator];
-                NSString* p;
-                while ((p = [pEnum nextObject]) != nil) {
-                    NSString* trimmed = [p stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-                    const char* s = [trimmed UTF8String];
-                    long val = 0;
-                    BOOL valid = (s != NULL && s[0] != '\0');
-                    const char* cp = s;
-                    while (valid && *cp != '\0') {
-                        if (*cp < '0' || *cp > '9') {
-                            valid = NO;
-                        } else {
-                            val = val * 10 + (*cp - '0');
-                            if (val > 65535) valid = NO;
-                        }
-                        cp++;
-                    }
-                    if (!valid || val < 1 || val > 65535) {
-                        fprintf(stderr, "%sError: Invalid port '%s' (must be integer 1-65535)%s\n",
-                                [RED UTF8String], [trimmed UTF8String], [RESET UTF8String]);
-                        exit(1);
-                    }
-                    [portNumbers addObject:[NSNumber numberWithInt:(int)val]];
-                }
-            }
-            [payload setObject:portNumbers forKey:@"ports"];
+            [payload setObject:UNParsePortsCLI(ports) forKey:@"ports"];
         }
         if (shell) [payload setObject:shell forKey:@"shell"];
 

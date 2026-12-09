@@ -1110,6 +1110,18 @@ Future<void> cmdSession(Args args) async {
     return;
   }
 
+  if (args.serviceSleep != null) {
+    await apiRequestCurl('/sessions/${validatePathSegment(args.serviceSleep)}/freeze', 'POST', null, publicKey, secretKey);
+    print('${green}Session frozen: ${args.serviceSleep}$reset');
+    return;
+  }
+
+  if (args.serviceWake != null) {
+    await apiRequestCurl('/sessions/${validatePathSegment(args.serviceWake)}/unfreeze', 'POST', null, publicKey, secretKey);
+    print('${green}Session unfreezing: ${args.serviceWake}$reset');
+    return;
+  }
+
   final payload = <String, dynamic>{
     'shell': args.sessionShell ?? 'bash',
   };

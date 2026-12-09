@@ -2852,6 +2852,22 @@ let session_command action shell network vcpu input_files =
      | None ->
        Printf.fprintf stderr "Error: --kill requires session ID\n";
        exit 1)
+  | "freeze" ->
+    (match shell with
+     | Some sid ->
+       let _ = curl_post api_key ("/sessions/" ^ cli_resource_id sid ^ "/freeze") "{}" in
+       Printf.printf "%sSession frozen: %s%s\n" green sid reset
+     | None ->
+       Printf.fprintf stderr "Error: --freeze requires session ID\n";
+       exit 1)
+  | "unfreeze" ->
+    (match shell with
+     | Some sid ->
+       let _ = curl_post api_key ("/sessions/" ^ cli_resource_id sid ^ "/unfreeze") "{}" in
+       Printf.printf "%sSession unfreezing: %s%s\n" green sid reset
+     | None ->
+       Printf.fprintf stderr "Error: --unfreeze requires session ID\n";
+       exit 1)
   | "boost" ->
     (match shell with
      | Some sid ->
@@ -2943,6 +2959,26 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
        Printf.printf "%sService unfreezing: %s%s\n" green sid reset
      | None ->
        Printf.fprintf stderr "Error: --unfreeze requires service ID\n";
+       exit 1)
+  | "lock" ->
+    (match name with
+     | Some sid ->
+       let _ = curl_post api_key ("/services/" ^ cli_resource_id sid ^ "/lock") "{}" in
+       Printf.printf "%sService locked: %s%s\n" green sid reset
+     | None ->
+       Printf.fprintf stderr "Error: --lock requires service ID\n";
+       exit 1)
+  | "unlock" ->
+    (match name with
+     | Some sid ->
+       (match api_post_with_sudo ("/services/" ^ cli_resource_id sid ^ "/unlock") "{}" with
+        | SudoSuccess _ -> Printf.printf "%sService unlocked: %s%s\n" green sid reset
+        | SudoCancelled -> exit 1
+        | SudoError msg ->
+          Printf.fprintf stderr "%sError: %s%s\n" red msg reset;
+          exit 1)
+     | None ->
+       Printf.fprintf stderr "Error: --unlock requires service ID\n";
        exit 1)
   | "destroy" ->
     (match name with
@@ -3676,7 +3712,7 @@ let strip_os_arg args =
     | "--os" :: value :: rest -> set_os value; aux rest
     | arg :: rest when String.length arg >= 5 && String.sub arg 0 5 = "--os=" ->
       set_os (String.sub arg 5 (String.length arg - 5)); aux rest
-    | ("session" | "service" | "key" | "image" | "languages" | "paas") as sub :: rest -> sub :: rest
+    | ("session" | "service" | "key" | "snapshot" | "image" | "languages" | "paas") as sub :: rest -> sub :: rest
     | arg :: rest -> arg :: aux rest
   in
   aux args
@@ -3695,6 +3731,96 @@ let cli_snapshot_create kind id =
     Printf.fprintf stderr "%sError: snapshot response had no id%s\n" red reset;
     exit 1
 
+let parse_vcpu_cli v =
+  match int_of_string_opt v with
+  | Some n when n >= 1 && n <= 8 -> n
+  | _ ->
+    Printf.fprintf stderr "%sError: --vcpu must be an integer between 1 and 8, got: %s%s\n" red v reset;
+    exit 1
+
+let snapshot_command args =
+  let usage_error msg =
+    Printf.fprintf stderr "%sError: %s%s\n" red msg reset;
+    exit 1
+  in
+  let rec parse_args action clone_type name ports shell = function
+    | [] ->
+      (match action with
+       | `List ->
+         Printf.printf "%s\n" (snapshot_list ())
+       | `Info id ->
+         Printf.printf "%s\n" (snapshot_get (cli_resource_id id))
+       | `Delete id ->
+         if snapshot_delete (cli_resource_id id) then
+           Printf.printf "%sSnapshot deleted: %s%s\n" green id reset
+         else begin
+           Printf.fprintf stderr "%sError: Failed to delete snapshot: %s%s\n" red id reset;
+           exit 1
+         end
+       | `Restore id ->
+         (match snapshot_restore (cli_resource_id id) with
+          | Some rid -> Printf.printf "%sSnapshot restored: %s%s\n" green rid reset
+          | None ->
+            Printf.fprintf stderr "%sError: Failed to restore snapshot: %s%s\n" red id reset;
+            exit 1)
+       | `Lock id ->
+         if snapshot_lock (cli_resource_id id) then
+           Printf.printf "%sSnapshot locked: %s%s\n" green id reset
+         else begin
+           Printf.fprintf stderr "%sError: Failed to lock snapshot: %s%s\n" red id reset;
+           exit 1
+         end
+       | `Unlock id ->
+         if snapshot_unlock (cli_resource_id id) then
+           Printf.printf "%sSnapshot unlocked: %s%s\n" green id reset
+         else begin
+           Printf.fprintf stderr "%sError: Failed to unlock snapshot: %s%s\n" red id reset;
+           exit 1
+         end
+       | `Clone id ->
+         (match clone_type with
+          | None ->
+            Printf.fprintf stderr "%sError: --type (session|service) required for --clone%s\n" red reset;
+            exit 1
+          | Some ct ->
+            let ports = match ports with Some p -> Some (cli_ports p) | None -> None in
+            (match snapshot_clone (cli_resource_id id) ~clone_type:ct ?name ?ports ?shell () with
+             | Some cid -> Printf.printf "%sSnapshot cloned: %s%s\n" green cid reset
+             | None ->
+               Printf.fprintf stderr "%sError: Failed to clone snapshot: %s%s\n" red id reset;
+               exit 1))
+       | `None ->
+         Printf.fprintf stderr "%sError: Use --list/-l, --info ID, --delete ID, --restore ID, --lock ID, --unlock ID, or --clone ID --type TYPE%s\n" red reset;
+         exit 1)
+    | ("--list" | "-l") :: rest -> parse_args `List clone_type name ports shell rest
+    | "--info" :: id :: rest -> parse_args (`Info id) clone_type name ports shell rest
+    | ["--info"] -> usage_error "--info requires snapshot ID"
+    | "--delete" :: id :: rest -> parse_args (`Delete id) clone_type name ports shell rest
+    | ["--delete"] -> usage_error "--delete requires snapshot ID"
+    | "--restore" :: id :: rest -> parse_args (`Restore id) clone_type name ports shell rest
+    | ["--restore"] -> usage_error "--restore requires snapshot ID"
+    | "--lock" :: id :: rest -> parse_args (`Lock id) clone_type name ports shell rest
+    | ["--lock"] -> usage_error "--lock requires snapshot ID"
+    | "--unlock" :: id :: rest -> parse_args (`Unlock id) clone_type name ports shell rest
+    | ["--unlock"] -> usage_error "--unlock requires snapshot ID"
+    | "--clone" :: id :: rest -> parse_args (`Clone id) clone_type name ports shell rest
+    | ["--clone"] -> usage_error "--clone requires snapshot ID"
+    | ("--type" | "--clone-type") :: t :: rest -> parse_args action (Some t) name ports shell rest
+    | [("--type" | "--clone-type")] -> usage_error "--type requires session or service"
+    | "--name" :: n :: rest -> parse_args action clone_type (Some n) ports shell rest
+    | ["--name"] -> usage_error "--name requires a value"
+    | "--ports" :: p :: rest -> parse_args action clone_type name (Some p) shell rest
+    | ["--ports"] -> usage_error "--ports requires comma-separated ports"
+    | ("--shell" | "-s") :: sh :: rest -> parse_args action clone_type name ports (Some sh) rest
+    | [("--shell" | "-s")] -> usage_error "--shell requires a value"
+    | arg :: rest ->
+      if String.length arg > 0 && arg.[0] = '-' then
+        usage_error ("Unknown option: " ^ arg)
+      else
+        parse_args action clone_type name ports shell rest
+  in
+  parse_args `None None None None None args
+
 let main () =
   Random.self_init ();
   let raw_args = Array.to_list Sys.argv in
@@ -3704,6 +3830,7 @@ let main () =
     Printf.printf "Usage: un.ml [--account N] [options] <source_file>\n";
     Printf.printf "       un.ml [--account N] session [options]\n";
     Printf.printf "       un.ml [--account N] service [options]\n";
+    Printf.printf "       un.ml [--account N] snapshot [options]\n";
     Printf.printf "       un.ml [--account N] image [options]\n";
     Printf.printf "       un.ml [--account N] service env <action> <service_id>\n";
     Printf.printf "       un.ml languages [--json]\n";
@@ -3728,6 +3855,8 @@ let main () =
   | "languages" :: rest ->
     let json_output = List.mem "--json" rest in
     languages_command json_output
+  | "snapshot" :: rest ->
+    snapshot_command rest
   | "image" :: rest ->
     image_command rest
   | "paas" :: rest ->
@@ -3753,6 +3882,14 @@ let main () =
       | "--hot" :: rest -> cli_snapshot_hot := true; parse_session action shell network vcpu rest
       | "--list" :: rest -> parse_session "list" shell network vcpu rest
       | "--kill" :: id :: rest -> parse_session "kill" (Some id) network vcpu rest
+      | "--freeze" :: id :: rest -> parse_session "freeze" (Some id) network vcpu rest
+      | "--freeze" :: [] ->
+        Printf.fprintf stderr "Error: --freeze requires session ID\n";
+        exit 1
+      | "--unfreeze" :: id :: rest -> parse_session "unfreeze" (Some id) network vcpu rest
+      | "--unfreeze" :: [] ->
+        Printf.fprintf stderr "Error: --unfreeze requires session ID\n";
+        exit 1
       | "--boost" :: id :: rest -> parse_session "boost" (Some id) network vcpu rest
       | "--boost" :: [] ->
         Printf.fprintf stderr "Error: --boost requires session ID\n";
@@ -3764,7 +3901,7 @@ let main () =
       | "--shell" :: sh :: rest | "-s" :: sh :: rest -> parse_session action (Some sh) network vcpu rest
       | ("-n" | "--network") :: net :: rest -> parse_session action shell (Some net) vcpu rest
       | ("-v" | "--vcpu") :: v :: rest ->
-        let n = (try int_of_string v with Failure _ -> -1) in
+        let n = parse_vcpu_cli v in
         parse_session action shell network (Some n) rest
       | ("-v" | "--vcpu") :: [] ->
         Printf.fprintf stderr "Error: --vcpu requires a value (1-8)\n";
@@ -3804,10 +3941,21 @@ let main () =
       | "--logs" :: id :: rest -> parse_service "logs" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--freeze" :: id :: rest -> parse_service "sleep" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--unfreeze" :: id :: rest -> parse_service "wake" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--lock" :: id :: rest -> parse_service "lock" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--lock" :: [] ->
+        Printf.fprintf stderr "Error: --lock requires service ID\n";
+        exit 1
+      | "--unlock" :: id :: rest -> parse_service "unlock" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--unlock" :: [] ->
+        Printf.fprintf stderr "Error: --unlock requires service ID\n";
+        exit 1
       | "--destroy" :: id :: rest -> parse_service "destroy" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--redeploy" :: id :: rest -> parse_service "redeploy" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--resize" :: id :: rest -> parse_service "resize" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
-      | "--vcpu" :: v :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network (Some (int_of_string v)) unfreeze_on_demand env_file rest
+      | "--vcpu" :: v :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network (Some (parse_vcpu_cli v)) unfreeze_on_demand env_file rest
+      | "--vcpu" :: [] ->
+        Printf.fprintf stderr "Error: --vcpu requires a value (1-8)\n";
+        exit 1
       | "--execute" :: id :: "--command" :: cmd :: rest -> parse_service "execute" (Some id) ports (Some cmd) bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--dump-bootstrap" :: id :: file :: rest -> parse_service "dump_bootstrap" (Some id) ports bootstrap (Some file) service_type network vcpu unfreeze_on_demand env_file rest
       | "--dump-bootstrap" :: id :: rest -> parse_service "dump_bootstrap" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
@@ -3817,7 +3965,10 @@ let main () =
       | "--bootstrap-file" :: f :: rest -> parse_service action name ports bootstrap (Some f) service_type network vcpu unfreeze_on_demand env_file rest
       | "--type" :: t :: rest -> parse_service action name ports bootstrap bootstrap_file (Some t) network vcpu unfreeze_on_demand env_file rest
       | ("-n" | "--network") :: net :: rest -> parse_service action name ports bootstrap bootstrap_file service_type (Some net) vcpu unfreeze_on_demand env_file rest
-      | "-v" :: v :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network (Some (int_of_string v)) unfreeze_on_demand env_file rest
+      | "-v" :: v :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network (Some (parse_vcpu_cli v)) unfreeze_on_demand env_file rest
+      | "-v" :: [] ->
+        Printf.fprintf stderr "Error: -v requires a value (1-8)\n";
+        exit 1
       | "--env-file" :: f :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand (Some f) rest
       | "--domains" :: d :: rest -> cli_service_domains := Some d; parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--unfreeze-on-demand" :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu true env_file rest
@@ -3840,9 +3991,12 @@ let main () =
       | ("-a" | "--artifacts") :: rest -> parse_execute file env_vars true out_dir network vcpu rest
       | ("-o" | "--output") :: dir :: rest -> parse_execute file env_vars true (Some dir) network vcpu rest
       | ("-n" | "--network") :: net :: rest -> parse_execute file env_vars artifacts out_dir (Some net) vcpu rest
-      | ("-v" | "--vcpu") :: v :: rest -> parse_execute file env_vars artifacts out_dir network (Some (int_of_string v)) rest
+      | ("-v" | "--vcpu") :: v :: rest -> parse_execute file env_vars artifacts out_dir network (Some (parse_vcpu_cli v)) rest
+      | ("-v" | "--vcpu") :: [] ->
+        Printf.fprintf stderr "Error: --vcpu requires a value (1-8)\n";
+        exit 1
       | arg :: rest ->
-        if file = "" && not (String.get arg 0 = '-') then
+        if file = "" && String.length arg > 0 && String.get arg 0 <> '-' then
           parse_execute arg env_vars artifacts out_dir network vcpu rest
         else
           parse_execute file env_vars artifacts out_dir network vcpu rest

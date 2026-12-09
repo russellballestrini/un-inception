@@ -2689,6 +2689,30 @@ module UnAsync
 
     private
 
+    # Parse and validate comma-separated CLI --ports values (each integer 1..65535).
+    def parse_cli_ports(v)
+      parts = v.to_s.split(',', -1).map(&:strip)
+      if parts.empty? || parts.any?(&:empty?)
+        $stderr.puts "Error: invalid port in '#{v}' (must be integer 1-65535)"
+        exit(EXIT_INVALID_ARGS)
+      end
+      parts.map do |p|
+        unless p =~ /\A[0-9]+\z/
+          $stderr.puts "Error: invalid port '#{p}' (must be integer 1-65535)"
+          exit(EXIT_INVALID_ARGS)
+        end
+        n = Integer(p, 10)
+        unless (1..65_535).cover?(n)
+          $stderr.puts "Error: invalid port '#{p}' (must be integer 1-65535)"
+          exit(EXIT_INVALID_ARGS)
+        end
+        n
+      rescue ArgumentError
+        $stderr.puts "Error: invalid port '#{p}' (must be integer 1-65535)"
+        exit(EXIT_INVALID_ARGS)
+      end
+    end
+
     # Remove --account N / --account=N from ARGV into options[:account_index].
     # Exits with an error on a missing or invalid value.
     def cli_extract_account(options)
@@ -3515,7 +3539,7 @@ module UnAsync
         service_opts[:name] = v
       end
       parser.on('--ports PORTS', 'Comma-separated ports') do |v|
-        service_opts[:ports] = v.split(',').map(&:to_i)
+        service_opts[:ports] = parse_cli_ports(v)
       end
       parser.on('--domains DOMAINS', 'Custom domains') do |v|
         service_opts[:domains] = v.split(',')
@@ -3901,7 +3925,7 @@ module UnAsync
         snapshot_opts[:clone_shell] = v
       end
       parser.on('--ports PORTS', 'Ports for cloned service') do |v|
-        snapshot_opts[:clone_ports] = v.split(',').map(&:to_i)
+        snapshot_opts[:clone_ports] = parse_cli_ports(v)
       end
 
       parser.parse!(ARGV)
@@ -4060,12 +4084,7 @@ module UnAsync
       parser.on('--name NAME', 'Name for published/cloned image or spawned service') { |v| image_opts[:name] = v }
       parser.on('--description DESC', 'Description for published/cloned image') { |v| image_opts[:description] = v }
       parser.on('--ports PORTS', 'Ports for spawned service (comma-separated)') do |v|
-        image_opts[:ports] = v.split(',').map(&:strip).reject(&:empty?).map do |p|
-          Integer(p, 10)
-        rescue ArgumentError
-          $stderr.puts "Error: invalid port: #{p}"
-          exit(EXIT_INVALID_ARGS)
-        end
+        image_opts[:ports] = parse_cli_ports(v)
       end
       parser.on('--bootstrap CMD', 'Bootstrap command for spawned service') { |v| image_opts[:bootstrap] = v }
 

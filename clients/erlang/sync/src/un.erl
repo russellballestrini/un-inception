@@ -1931,6 +1931,27 @@ snapshot_command(["--delete", SnapshotId | _]) ->
             halt(1)
     end;
 
+snapshot_command(["--lock", SnapshotId | _]) ->
+    ApiKey = get_api_key(),
+    TmpFile = write_temp_file("{}"),
+    _ = curl_post(ApiKey, "/snapshots/" ++ rid(SnapshotId) ++ "/lock", TmpFile),
+    file:delete(TmpFile),
+    io:format("\033[32mSnapshot locked: ~s\033[0m~n", [SnapshotId]);
+
+snapshot_command(["--unlock", SnapshotId | _]) ->
+    ApiKey = get_api_key(),
+    case curl_post_with_sudo(ApiKey, "/snapshots/" ++ rid(SnapshotId) ++ "/unlock", "{}") of
+        {ok, _, _} ->
+            io:format("\033[32mSnapshot unlocked: ~s\033[0m~n", [SnapshotId]);
+        {ok, _} ->
+            io:format("\033[32mSnapshot unlocked: ~s\033[0m~n", [SnapshotId]);
+        {error, cancelled} ->
+            halt(1);
+        {error, Msg} ->
+            io:format(standard_error, "\033[31mError: ~s\033[0m~n", [Msg]),
+            halt(1)
+    end;
+
 snapshot_command(["--clone", SnapshotId | Rest]) ->
     ApiKey = get_api_key(),
     Type = get_clone_type(Rest),
@@ -1945,7 +1966,7 @@ snapshot_command(["--clone", SnapshotId | Rest]) ->
     io:format("~s~n", [Response]);
 
 snapshot_command(_) ->
-    io:format(standard_error, "Error: Use --list, --info ID, --delete ID, or --clone ID --type TYPE~n", []),
+    io:format(standard_error, "Error: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, or --clone ID --type TYPE~n", []),
     halt(1).
 
 get_clone_type([]) -> undefined;

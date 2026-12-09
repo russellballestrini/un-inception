@@ -774,11 +774,16 @@ service_unlock(ServiceId) :-
         'RESP2=$(UNSB_TS="$TS2" UNSB_SIG="$SIG2" curl -s -w \'\\n%{http_code}\' -X POST "$UN_API/services/$UN_ID/unlock" ',
         '-H "Content-Type: application/json" --un-auth --un-sudo "$OTP" "$CHALLENGE_ID" --un-body "$BODY"); ',
         'HTTP2=$(echo "$RESP2" | tail -n1); ',
-        'if [ "$HTTP2" = "200" ] || [ "$HTTP2" = "204" ]; then echo -e "\\x1b[32mService unlocked: $UN_ID\\x1b[0m"; ',
-        'else echo "$RESP2" | sed \'$d\' | jq . 2>/dev/null || echo "$RESP2" | sed \'$d\'; exit 1; fi; ',
-        'elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then ',
-        'echo -e "\\x1b[32mService unlocked: $UN_ID\\x1b[0m"; ',
-        'else echo "$RESP_BODY" | jq . 2>/dev/null || echo "$RESP_BODY"; exit 1; fi'
+        'case "$HTTP2" in ',
+        '2[0-9][0-9]) echo -e "\\x1b[32mService unlocked: $UN_ID\\x1b[0m" ;; ',
+        '*) echo "$RESP2" | sed \'$d\' | jq . 2>/dev/null || echo "$RESP2" | sed \'$d\'; exit 1 ;; ',
+        'esac; ',
+        'else ',
+        'case "$HTTP_CODE" in ',
+        '2[0-9][0-9]) echo -e "\\x1b[32mService unlocked: $UN_ID\\x1b[0m" ;; ',
+        '*) echo "$RESP_BODY" | jq . 2>/dev/null || echo "$RESP_BODY"; exit 1 ;; ',
+        'esac; ',
+        'fi'
     ], Cmd),
     signed_shell(SecretKey, Cmd, 0).
 
@@ -801,13 +806,14 @@ service_redeploy(ServiceId, Bootstrap, BootstrapFile) :-
 
 service_redeploy(ServiceId, Bootstrap, BootstrapFile, InputFiles) :-
     get_secret_key(SecretKey),
+    set_path_id(ServiceId),
     (   BootstrapFile \= '', \+ exists_file(BootstrapFile)
     ->  format(user_error, 'Error: Bootstrap file not found: ~w~n', [BootstrapFile]),
         halt(1)
     ;   true
     ),
     build_file_args(InputFiles, FileArgs),
-    un_env(['UN_ID'=ServiceId, 'UN_BOOTSTRAP'=Bootstrap, 'UN_BOOTSTRAP_FILE'=BootstrapFile]),
+    un_env(['UN_BOOTSTRAP'=Bootstrap, 'UN_BOOTSTRAP_FILE'=BootstrapFile]),
     atomic_list_concat([
         'INPUT_FILES=""; ',
         FileArgs,

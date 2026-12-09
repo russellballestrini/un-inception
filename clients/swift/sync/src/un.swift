@@ -1384,16 +1384,15 @@ func exportServiceEnv(_ serviceId: String, publicKey: String? = nil, secretKey: 
 }
 
 /// Redeploy a service (re-run bootstrap script)
-func redeployService(_ serviceId: String, bootstrap: String? = nil, inputFiles: [[String: String]]? = nil, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+func redeployService(_ serviceId: String, bootstrap: String? = nil, bootstrapContent: String? = nil, inputFiles: [[String: String]]? = nil, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
     let sid = try validatePathSegment(serviceId, name: "serviceId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
     var data: [String: Any] = [:]
     if let bootstrap = bootstrap {
-        if bootstrap.hasPrefix("http://") || bootstrap.hasPrefix("https://") {
-            data["bootstrap"] = bootstrap
-        } else {
-            data["bootstrap_content"] = bootstrap
-        }
+        data["bootstrap"] = bootstrap
+    }
+    if let bootstrapContent = bootstrapContent {
+        data["bootstrap_content"] = bootstrapContent
     }
     if let inputFiles = inputFiles, !inputFiles.isEmpty {
         data["input_files"] = inputFiles
@@ -2647,11 +2646,9 @@ func handleServiceCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
         var bootstrapContent: String? = nil
         if let bootstrapFile = args.bootstrapFile {
             bootstrapContent = try String(contentsOfFile: bootstrapFile, encoding: .utf8)
-        } else if let bootstrap = args.bootstrap {
-            bootstrapContent = bootstrap
         }
         let inputFiles = try encodeInputFiles(args.files)
-        _ = try redeployService(redeployId, bootstrap: bootstrapContent, inputFiles: inputFiles, publicKey: pk, secretKey: sk)
+        _ = try redeployService(redeployId, bootstrap: args.bootstrap, bootstrapContent: bootstrapContent, inputFiles: inputFiles, publicKey: pk, secretKey: sk)
         print("Service \(redeployId) redeployed")
     } else if let (serviceId, command) = args.execute {
         // executeInService polls our job_id until terminal

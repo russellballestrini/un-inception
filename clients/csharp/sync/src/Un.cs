@@ -356,6 +356,20 @@ class Un
             return;
         }
 
+        if (args.ServiceSleep != null)
+        {
+            ApiRequest($"/sessions/{Un.Seg(args.ServiceSleep)}/freeze", "POST", null, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Session frozen: {args.ServiceSleep}{RESET}");
+            return;
+        }
+
+        if (args.ServiceWake != null)
+        {
+            ApiRequest($"/sessions/{Un.Seg(args.ServiceWake)}/unfreeze", "POST", null, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Session unfreezing: {args.ServiceWake}{RESET}");
+            return;
+        }
+
         var payload = new Dictionary<string, object>
         {
             ["shell"] = args.SessionShell ?? "bash"
@@ -989,14 +1003,9 @@ class Un
         return obj != null && obj.ContainsKey(key) && obj[key] != null ? obj[key].ToString() : "";
     }
 
-    static List<int> ParsePorts(string ports)
+    static List<int> ParsePorts(string raw)
     {
-        var list = new List<int>();
-        foreach (var p in ports.Split(','))
-        {
-            if (p.Trim().Length > 0) list.Add(int.Parse(p.Trim()));
-        }
-        return list;
+        return Unsandbox.ParsePorts(raw);
     }
 
     static void CmdSnapshot(Args args)
@@ -1536,12 +1545,7 @@ class Un
             };
             if (args.ServicePorts != null)
             {
-                var ports = new List<int>();
-                foreach (var p in args.ServicePorts.Split(','))
-                {
-                    ports.Add(int.Parse(p.Trim()));
-                }
-                payload["ports"] = ports;
+                payload["ports"] = ParsePorts(args.ServicePorts);
             }
             if (args.ServiceDomains != null)
             {
@@ -3277,6 +3281,23 @@ public static class Unsandbox
         throw new ArgumentException($"invalid --os '{os}' (expected linux or freebsd)");
     }
 
+    /// <summary>Parse a comma-separated list of ports, validating each is an integer in 1..65535.</summary>
+    public static List<int> ParsePorts(string raw)
+    {
+        if (string.IsNullOrEmpty(raw))
+            throw new ArgumentException("invalid port '' (must be 1-65535)");
+        var list = new List<int>();
+        foreach (var p in raw.Split(','))
+        {
+            string trimmed = p.Trim();
+            int port;
+            if (!int.TryParse(trimmed, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out port) || port < 1 || port > 65535)
+                throw new ArgumentException($"invalid port '{trimmed}' (must be 1-65535)");
+            list.Add(port);
+        }
+        return list;
+    }
+
     // --- Execution Functions (8) ---
 
     /// <summary>Execute code synchronously</summary>
@@ -3632,12 +3653,6 @@ public static class Unsandbox
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["name"] = name };
-        if (ports != null)
-        {
-            var portList = new List<int>();
-            foreach (var p in ports.Split(',')) portList.Add(int.Parse(p.Trim()));
-            payload["ports"] = portList;
-        }
         if (domains != null)
         {
             var domainList = new List<string>();
@@ -3654,6 +3669,7 @@ public static class Unsandbox
         if (inputFiles != null && inputFiles.Count > 0) payload["input_files"] = inputFiles;
         try
         {
+            if (ports != null) payload["ports"] = ParsePorts(ports);
             if (os != null) payload["os"] = NormalizeOs(os);
             var result = ApiCall("/services", "POST", payload, pk, sk);
             return Un.FirstOf(result, "service_id", "id");
@@ -3887,15 +3903,10 @@ public static class Unsandbox
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["type"] = cloneType };
         if (name != null) payload["name"] = name;
-        if (ports != null)
-        {
-            var portList = new List<int>();
-            foreach (var p in ports.Split(',')) portList.Add(int.Parse(p.Trim()));
-            payload["ports"] = portList;
-        }
         if (shell != null) payload["shell"] = shell;
         try
         {
+            if (ports != null) payload["ports"] = ParsePorts(ports);
             var result = ApiCall($"/snapshots/{Un.Seg(snapshotId)}/clone", "POST", payload, pk, sk);
             return GetString(result, "service_id") ?? GetString(result, "session_id") ?? GetString(result, "id");
         }
@@ -4033,16 +4044,11 @@ public static class Unsandbox
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object>();
         if (name != null) payload["name"] = name;
-        if (ports != null)
-        {
-            var portList = new List<int>();
-            foreach (var p in ports.Split(',')) portList.Add(int.Parse(p.Trim()));
-            payload["ports"] = portList;
-        }
         if (bootstrap != null) payload["bootstrap"] = bootstrap;
         if (networkMode != null) payload["network_mode"] = networkMode;
         try
         {
+            if (ports != null) payload["ports"] = ParsePorts(ports);
             var result = ApiCall($"/images/{Un.Seg(imageId)}/spawn", "POST", payload, pk, sk);
             return Un.FirstOf(result, "service_id", "id");
         }

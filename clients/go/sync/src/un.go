@@ -3041,8 +3041,8 @@ func parsePorts(s string) ([]int, error) {
 			continue
 		}
 		port, err := strconv.Atoi(p)
-		if err != nil {
-			return nil, fmt.Errorf("invalid port: %s", p)
+		if err != nil || port < 1 || port > 65535 {
+			return nil, fmt.Errorf("invalid port: %s (must be 1-65535)", p)
 		}
 		ports = append(ports, port)
 	}

@@ -7397,7 +7397,7 @@ static int service_env_export(const UnsandboxCredentials *creds, const char *ser
         return 1;
     }
 
-    if (http_code != 200) {
+    if (http_code < 200 || http_code >= 300) {
         fprintf(stderr, "Error: HTTP %ld\n", http_code);
         if (response.data) fprintf(stderr, "%s\n", response.data);
         free(response.data);
@@ -10008,7 +10008,7 @@ static int key_free_bootstrap(const char *email) {
         free(response.data);
         return 1;
     }
-    if (http_code != 201 && http_code != 200) {
+    if (http_code < 200 || http_code >= 300) {
         print_http_error_ex(http_code, r, mint_retry_after);
         free(response.data);
         return 4;
@@ -13467,7 +13467,7 @@ char *unsandbox_service_env_export(
     curl_easy_cleanup(curl);
     free_credentials(creds);
 
-    if (res != CURLE_OK || http_code != 200) {
+    if (res != CURLE_OK || http_code < 200 || http_code >= 300) {
         set_last_error("Failed to export env: HTTP %ld", http_code);
         free(response.data);
         return NULL;

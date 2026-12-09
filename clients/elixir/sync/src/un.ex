@@ -2483,6 +2483,27 @@ defmodule Un do
     end
   end
 
+  defp snapshot_command(["--lock", snapshot_id | _]) do
+    api_key = get_api_key()
+    curl_post(api_key, "/snapshots/#{cli_resource_id(snapshot_id)}/lock", "{}")
+    IO.puts("#{@green}Snapshot locked: #{snapshot_id}#{@reset}")
+  end
+
+  defp snapshot_command(["--unlock", snapshot_id | _]) do
+    api_key = get_api_key()
+    case curl_post_with_sudo(api_key, "/snapshots/#{cli_resource_id(snapshot_id)}/unlock", "{}") do
+      {:ok, _, _} ->
+        IO.puts("#{@green}Snapshot unlocked: #{snapshot_id}#{@reset}")
+      {:ok, _} ->
+        IO.puts("#{@green}Snapshot unlocked: #{snapshot_id}#{@reset}")
+      {:error, :cancelled} ->
+        System.halt(1)
+      {:error, msg} ->
+        IO.puts(:stderr, "#{@red}Error: #{msg}#{@reset}")
+        System.halt(1)
+    end
+  end
+
   defp snapshot_command(["--clone", snapshot_id | rest]) do
     api_key = get_api_key()
     clone_type = get_opt(rest, "--type", nil, nil)
@@ -2507,7 +2528,7 @@ defmodule Un do
   end
 
   defp snapshot_command(_) do
-    IO.puts(:stderr, "Error: Use --list, --info ID, --delete ID, or --clone ID --type TYPE")
+    IO.puts(:stderr, "Error: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, or --clone ID --type TYPE")
     System.halt(1)
   end
 

@@ -3699,5 +3699,247 @@ if [ -n "$w51_core_hits" ]; then
     fail=1
 fi
 
+# Wave 52-1: cmdSession/CmdSession/cmd_session in TS/Kotlin/Dart/C#/F#/Groovy/R/ObjC
+# must handle /freeze and /unfreeze instead of falling through to POST /sessions.
+w52_freeze_hits=""
+for spec in \
+    "brace:clients/typescript/sync/src/un.ts:^async function cmdSession\\(" \
+    "brace:clients/kotlin/sync/src/un.kt:^fun cmdSession\\(" \
+    "brace:clients/dart/sync/src/un.dart:^Future<void> cmdSession\\(" \
+    "brace:clients/csharp/sync/src/Un.cs:^[[:space:]]*static void CmdSession\\(" \
+    "indent:clients/fsharp/sync/src/un.fs:^let cmdSession[[:space:]]" \
+    "brace:clients/groovy/sync/src/un.groovy:^def cmdSession\\(" \
+    "brace:clients/r/sync/src/un.r:^cmd_session[[:space:]]*<-[[:space:]]*function" \
+    "brace:clients/objective-c/sync/src/un.m:^void cmdSession\\("
+do
+    w52_kind="${spec%%:*}"
+    w52_rest="${spec#*:}"
+    w52_f="${w52_rest%%:*}"
+    w52_re="${w52_rest#*:}"
+    [ -f "$w52_f" ] || continue
+    if [ "$w52_kind" = "indent" ]; then
+        w52_body=$(w39_indent_body "$w52_f" "$w52_re" | grep -vE '^[[:space:]]*(//|\*|#)')
+    else
+        w52_body=$(w39_brace_body "$w52_f" "$w52_re" | grep -vE '^[[:space:]]*(//|\*|#)')
+    fi
+    if [ -z "$w52_body" ]; then
+        w52_freeze_hits="${w52_freeze_hits}${w52_f}: session CLI handler not found
+"
+    else
+        printf '%s\n' "$w52_body" | grep -qE '(/freeze|([Ss]ession_?[Ff]reeze))([^A-Za-z0-9_]|$)' \
+            || w52_freeze_hits="${w52_freeze_hits}${w52_f}: session CLI handler missing /freeze dispatch
+"
+        printf '%s\n' "$w52_body" | grep -qE '(/unfreeze|([Ss]ession_?[Uu]nfreeze))([^A-Za-z0-9_]|$)' \
+            || w52_freeze_hits="${w52_freeze_hits}${w52_f}: session CLI handler missing /unfreeze dispatch
+"
+    fi
+done
+if [ -n "$w52_freeze_hits" ]; then
+    echo "FAIL: session CLI --freeze/--unfreeze falls through to POST /sessions"
+    printf '%s' "$w52_freeze_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 52-2: port parsing validation in TS/ObjC/Perl/Ruby and 1..65535 bounds
+# check in Go sync/async parsePorts.
+w52_ports_hits=""
+if [ -f clients/typescript/sync/src/un.ts ]; then
+    w52_ts_p=$(grep -nHE '\.map\([[:space:]]*p[[:space:]]*=>[[:space:]]*parseInt\([[:space:]]*p\.trim\(\)[[:space:]]*\)[[:space:]]*\)' \
+        clients/typescript/sync/src/un.ts 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w52_ts_p" ] && w52_ports_hits="${w52_ports_hits}${w52_ts_p}
+"
+fi
+if [ -f clients/objective-c/sync/src/un.m ]; then
+    w52_m_p=$(grep -nHF '[p intValue]' clients/objective-c/sync/src/un.m 2>/dev/null \
+        | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w52_m_p" ] && w52_ports_hits="${w52_ports_hits}${w52_m_p}
+"
+fi
+if [ -f clients/perl/sync/src/un.pl ]; then
+    w52_pl_p=$(grep -nHE "map[[:space:]]*\\{[[:space:]]*int\\(\\\$_\\)[[:space:]]*\\}[[:space:]]*split\\([[:space:]]*','[[:space:]]*," \
+        clients/perl/sync/src/un.pl 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w52_pl_p" ] && w52_ports_hits="${w52_ports_hits}${w52_pl_p}
+"
+fi
+for rbf in clients/ruby/sync/src/un.rb clients/ruby/async/src/un_async.rb; do
+    [ -f "$rbf" ] || continue
+    w52_rb_p=$(grep -nHE '(ports.*split\([^)]*\)\.map\(&:to_i\)|\.map\(&:to_i\).*port)' \
+        "$rbf" 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w52_rb_p" ] && w52_ports_hits="${w52_ports_hits}${w52_rb_p}
+"
+done
+for gf in clients/go/sync/src/un.go clients/go/async/src/un_async.go; do
+    [ -f "$gf" ] || continue
+    w52_go_pp=$(w39_brace_body "$gf" '^func parsePorts\(' | grep -vE '^[[:space:]]*//')
+    if [ -z "$w52_go_pp" ]; then
+        w52_ports_hits="${w52_ports_hits}${gf}: parsePorts not found
+"
+    elif ! printf '%s\n' "$w52_go_pp" | grep -qF '65535'; then
+        w52_ports_hits="${w52_ports_hits}${gf}: parsePorts missing 65535 bounds check
+"
+    fi
+done
+if [ -n "$w52_ports_hits" ]; then
+    echo "FAIL: unvalidated port parsing in TS/ObjC/Perl/Ruby or missing 65535 check in Go parsePorts"
+    printf '%s' "$w52_ports_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 52-3: .NET async must guard exit_code ecEl.GetInt32() with JsonValueKind.Number,
+# and Swift redeployService must not branch on bootstrap.hasPrefix("http://").
+w52_w3_hits=""
+if [ -f clients/dotnet/async/src/Un.cs ]; then
+    w52_dn_ec=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*\/\//) continue
+                if (L[i] ~ /ecEl\.GetInt32\(\)/) {
+                    ctx = (i > 2 ? L[i-2] : "") "\n" (i > 1 ? L[i-1] : "") "\n" L[i] "\n" (i < NR ? L[i+1] : "")
+                    if (ctx ~ /"exit_code"/ && ctx !~ /JsonValueKind\.Number/) {
+                        print FILENAME ":" i ":" L[i]
+                    }
+                }
+            }
+        }
+    ' clients/dotnet/async/src/Un.cs 2>/dev/null)
+    [ -n "$w52_dn_ec" ] && w52_w3_hits="${w52_w3_hits}${w52_dn_ec}
+"
+fi
+if [ -f clients/swift/sync/src/un.swift ]; then
+    w52_sw_rd=$(w39_brace_body clients/swift/sync/src/un.swift '^func redeployService\(' | grep -vE '^[[:space:]]*//')
+    if [ -z "$w52_sw_rd" ]; then
+        w52_w3_hits="${w52_w3_hits}clients/swift/sync/src/un.swift: redeployService not found
+"
+    elif printf '%s\n' "$w52_sw_rd" | grep -qF 'bootstrap.hasPrefix("http://")'; then
+        w52_w3_hits="${w52_w3_hits}clients/swift/sync/src/un.swift: redeployService branches on bootstrap.hasPrefix(\"http://\")
+"
+    fi
+fi
+if [ -n "$w52_w3_hits" ]; then
+    echo "FAIL: .NET async unguarded ecEl.GetInt32() or Swift redeployService bootstrap.hasPrefix(\"http://\")"
+    printf '%s' "$w52_w3_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 52-4: OCaml main dispatches "snapshot" ::, Haskell/Elixir/Erlang snapshot
+# CLI handlers dispatch --lock/--unlock (and Haskell parseServiceArgs has no bare
+# Just (read v)), Lua session CLI handles -f/--file, and Prolog service_redeploy
+# validates ServiceId with set_path_id(ServiceId).
+w52_w4_hits=""
+if [ -f clients/ocaml/sync/src/un.ml ]; then
+    w52_ml_main=$(awk '
+        /^let[[:space:]]+main[[:space:]]*\(\)[[:space:]]*=/ { on = 1; print; next }
+        on && /^let[[:space:]]+\(\)[[:space:]]*=/ { exit }
+        on { print }
+    ' clients/ocaml/sync/src/un.ml 2>/dev/null)
+    if [ -z "$w52_ml_main" ]; then
+        w52_w4_hits="${w52_w4_hits}clients/ocaml/sync/src/un.ml: main not found
+"
+    elif ! printf '%s\n' "$w52_ml_main" | grep -qE '"snapshot"[[:space:]]*::'; then
+        w52_w4_hits="${w52_w4_hits}clients/ocaml/sync/src/un.ml: main missing \"snapshot\" :: dispatch
+"
+    fi
+fi
+if [ -f "$hs_src" ]; then
+    w52_hs_snap=$(w39_indent_body "$hs_src" '^parseSnapshot[[:space:]]+[^:]' | grep -vE '^[[:space:]]*--')
+    if [ -z "$w52_hs_snap" ]; then
+        w52_w4_hits="${w52_w4_hits}${hs_src}: parseSnapshot not found
+"
+    else
+        for tok in --lock --unlock; do
+            printf '%s\n' "$w52_hs_snap" | grep -qF -- "\"$tok\"" \
+                || w52_w4_hits="${w52_w4_hits}${hs_src}: parseSnapshotArgs missing $tok dispatch
+"
+        done
+    fi
+    w52_hs_svc=$(w39_indent_body "$hs_src" '^parseService[[:space:]]+[^:]' | grep -vE '^[[:space:]]*--')
+    if [ -z "$w52_hs_svc" ]; then
+        w52_w4_hits="${w52_w4_hits}${hs_src}: parseService not found
+"
+    elif printf '%s\n' "$w52_hs_svc" | grep -qE 'Just[[:space:]]*\([[:space:]]*read[[:space:]]+v[[:space:]]*\)'; then
+        w52_w4_hits="${w52_w4_hits}${hs_src}: parseServiceArgs has bare Just (read v)
+"
+    fi
+fi
+if [ -f "$ex_src" ]; then
+    w52_ex_snap=$(awk '
+        /^[[:space:]]*defp?[[:space:]]+snapshot_command\(/ { on = 1; print; next }
+        on && /^[[:space:]]*defp?[[:space:]]+/ && !/^[[:space:]]*defp?[[:space:]]+snapshot_command\(/ { exit }
+        on { print }
+    ' "$ex_src" 2>/dev/null | grep -vE '^[[:space:]]*#')
+    if [ -z "$w52_ex_snap" ]; then
+        w52_w4_hits="${w52_w4_hits}${ex_src}: snapshot_command not found
+"
+    else
+        for tok in --lock --unlock; do
+            printf '%s\n' "$w52_ex_snap" | grep -qF -- "\"$tok\"" \
+                || w52_w4_hits="${w52_w4_hits}${ex_src}: snapshot_command missing $tok dispatch
+"
+        done
+    fi
+fi
+if [ -f "$erl_src" ]; then
+    w52_erl_snap=$(awk '
+        /^snapshot_command\(/ { on = 1; print; next }
+        on && /^[a-z][a-zA-Z0-9_]*\(/ && !/^snapshot_command\(/ { exit }
+        on { print }
+    ' "$erl_src" 2>/dev/null | grep -vE '^[[:space:]]*%')
+    if [ -z "$w52_erl_snap" ]; then
+        w52_w4_hits="${w52_w4_hits}${erl_src}: snapshot_command not found
+"
+    else
+        for tok in --lock --unlock; do
+            printf '%s\n' "$w52_erl_snap" | grep -qF -- "\"$tok\"" \
+                || w52_w4_hits="${w52_w4_hits}${erl_src}: snapshot_command missing $tok dispatch
+"
+        done
+    fi
+fi
+if [ -f clients/lua/sync/src/un.lua ]; then
+    w52_lua_sess=$(awk '
+        !on && /^[[:space:]]*elseif[[:space:]]+cmd[[:space:]]*==[[:space:]]*"session"[[:space:]]+then/ {
+            on = 1; ind = match($0, /[^[:space:]]/) - 1; print; next
+        }
+        on {
+            if ($0 !~ /^[[:space:]]*(--|$)/) {
+                cur = match($0, /[^[:space:]]/) - 1
+                if (cur <= ind && $0 ~ /^[[:space:]]*(elseif|else|end)([^A-Za-z0-9_]|$)/) exit
+            }
+            print
+        }
+    ' clients/lua/sync/src/un.lua 2>/dev/null | grep -vE '^[[:space:]]*--')
+    if [ -z "$w52_lua_sess" ]; then
+        w52_w4_hits="${w52_w4_hits}clients/lua/sync/src/un.lua: session CLI block not found
+"
+    else
+        printf '%s\n' "$w52_lua_sess" | grep -qF '"-f"' \
+            || w52_w4_hits="${w52_w4_hits}clients/lua/sync/src/un.lua: session CLI missing -f handling
+"
+        printf '%s\n' "$w52_lua_sess" | grep -qE '"--files?"' \
+            || w52_w4_hits="${w52_w4_hits}clients/lua/sync/src/un.lua: session CLI missing --file handling
+"
+    fi
+fi
+if [ -f "$prolog_src" ]; then
+    w52_pro_rd=$(awk '
+        /^service_redeploy\(/ { on = 1; print; next }
+        on && /^[^[:space:]]/ { on = 0 }
+        on { print }
+    ' "$prolog_src" 2>/dev/null | grep -vE '^[[:space:]]*%')
+    if [ -z "$w52_pro_rd" ]; then
+        w52_w4_hits="${w52_w4_hits}${prolog_src}: service_redeploy not found
+"
+    elif ! printf '%s\n' "$w52_pro_rd" | grep -qE 'set_path_id\([[:space:]]*ServiceId[[:space:]]*\)'; then
+        w52_w4_hits="${w52_w4_hits}${prolog_src}: service_redeploy missing set_path_id(ServiceId)
+"
+    fi
+fi
+if [ -n "$w52_w4_hits" ]; then
+    echo "FAIL: OCaml snapshot, Haskell/Elixir/Erlang snapshot/vcpu, Lua session -f/--file, or Prolog set_path_id regression"
+    printf '%s' "$w52_w4_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

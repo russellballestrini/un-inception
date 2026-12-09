@@ -934,7 +934,7 @@ void CmdService(Args args)
     {
         var payload = new Dictionary<string, object> { ["name"] = args.ServiceName };
         if (args.ServicePorts != null)
-            payload["ports"] = args.ServicePorts.Split(',').Select(p => int.Parse(p.Trim())).ToList();
+            payload["ports"] = Unsandbox.ParsePorts(args.ServicePorts);
         if (args.ServiceDomains != null)
             payload["custom_domains"] = args.ServiceDomains.Split(',').Select(d => d.Trim()).Where(d => d.Length > 0).ToList();
         if (args.ServiceType != null) payload["service_type"] = args.ServiceType;
@@ -1084,21 +1084,7 @@ void CmdSnapshot(Args args)
         var payload = new Dictionary<string, object> { ["type"] = args.SnapshotCloneType ?? "session" };
         if (args.ServiceName != null) payload["name"] = args.ServiceName;
         if (args.SessionShell != null) payload["shell"] = args.SessionShell;
-        if (args.ServicePorts != null)
-        {
-            var ports = new List<int>();
-            foreach (var rawPort in args.ServicePorts.Split(','))
-            {
-                var trimmed = rawPort.Trim();
-                if (!int.TryParse(trimmed, out var portNum) || portNum < 1 || portNum > 65535)
-                {
-                    Console.Error.WriteLine($"{RED}Error: invalid port '{trimmed}' (must be 1-65535){RESET}");
-                    Environment.Exit(1);
-                }
-                ports.Add(portNum);
-            }
-            payload["ports"] = ports;
-        }
+        if (args.ServicePorts != null) payload["ports"] = Unsandbox.ParsePorts(args.ServicePorts);
         if (args.Network != null) payload["network_mode"] = args.Network;
 
         var result = ApiRequest($"/snapshots/{Unsandbox.ValidatePathSegment(args.SnapshotClone)}/clone", HttpMethod.Post, payload, publicKey, secretKey);
@@ -1237,7 +1223,7 @@ void CmdImage(Args args)
     {
         var payload = new Dictionary<string, object>();
         if (args.ServiceName != null) payload["name"] = args.ServiceName;
-        if (args.ServicePorts != null) payload["ports"] = args.ServicePorts.Split(',').Select(p => int.Parse(p.Trim())).ToList();
+        if (args.ServicePorts != null) payload["ports"] = Unsandbox.ParsePorts(args.ServicePorts);
         if (args.Network != null) payload["network_mode"] = args.Network;
 
         var result = ApiRequest($"/images/{Unsandbox.ValidatePathSegment(args.ImageSpawn)}/spawn", HttpMethod.Post, payload, publicKey, secretKey);
@@ -2183,6 +2169,22 @@ public static class Unsandbox
         throw new ArgumentException($"invalid --os '{os}' (expected linux or freebsd)");
     }
 
+    /// <summary>Parse a comma-separated list of ports, validating each is an integer in 1..65535.</summary>
+    public static List<int> ParsePorts(string raw)
+    {
+        if (string.IsNullOrEmpty(raw))
+            throw new ArgumentException("invalid port '' (must be 1-65535)");
+        var ports = new List<int>();
+        foreach (var rawPort in raw.Split(','))
+        {
+            var trimmed = rawPort.Trim();
+            if (!int.TryParse(trimmed, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var portNum) || portNum < 1 || portNum > 65535)
+                throw new ArgumentException($"invalid port '{trimmed}' (must be 1-65535)");
+            ports.Add(portNum);
+        }
+        return ports;
+    }
+
     /// <summary>Execute code synchronously</summary>
     /// <param name="os">Optional target OS: "linux" or "freebsd" (null = API default linux)</param>
     public static ExecuteResult Execute(string language, string code, string? publicKey = null, string? secretKey = null, string? os = null)
@@ -2503,13 +2505,13 @@ public static class Unsandbox
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["name"] = name };
-        if (ports != null) payload["ports"] = ports.Split(',').Select(p => int.Parse(p.Trim())).ToList();
         if (domains != null) payload["custom_domains"] = domains.Split(',').Select(d => d.Trim()).Where(d => d.Length > 0).ToList();
         if (bootstrap != null) payload["bootstrap"] = bootstrap;
         if (networkMode != null) payload["network_mode"] = networkMode;
         if (inputFiles != null && inputFiles.Count > 0) payload["input_files"] = inputFiles;
         try
         {
+            if (ports != null) payload["ports"] = ParsePorts(ports);
             if (os != null) payload["os"] = NormalizeOs(os);
             var result = ApiCall("/services", HttpMethod.Post, payload, pk, sk);
             return FirstString(result, "service_id", "id");
@@ -2752,10 +2754,10 @@ public static class Unsandbox
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["type"] = cloneType };
         if (name != null) payload["name"] = name;
-        if (ports != null) payload["ports"] = ports.Split(',').Select(p => int.Parse(p.Trim())).ToList();
         if (shell != null) payload["shell"] = shell;
         try
         {
+            if (ports != null) payload["ports"] = ParsePorts(ports);
             var result = ApiCall($"/snapshots/{Unsandbox.ValidatePathSegment(snapshotId)}/clone", HttpMethod.Post, payload, pk, sk);
             return FirstString(result, "service_id", "session_id", "id");
         }
@@ -2879,11 +2881,11 @@ public static class Unsandbox
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object>();
         if (name != null) payload["name"] = name;
-        if (ports != null) payload["ports"] = ports.Split(',').Select(p => int.Parse(p.Trim())).ToList();
         if (bootstrap != null) payload["bootstrap"] = bootstrap;
         if (networkMode != null) payload["network_mode"] = networkMode;
         try
         {
+            if (ports != null) payload["ports"] = ParsePorts(ports);
             var result = ApiCall($"/images/{Unsandbox.ValidatePathSegment(imageId)}/spawn", HttpMethod.Post, payload, pk, sk);
             return FirstString(result, "service_id", "id");
         }
