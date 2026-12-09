@@ -6939,5 +6939,176 @@ if [ -f clients/javascript/async/src/un_async.js ]; then
     fi
 fi
 
+# Wave 60-1: 51/51 primary SDKs must support service --tail.
+w60_tail_hits=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    grep -q -- '--tail' "$f" 2>/dev/null \
+        || w60_tail_hits="${w60_tail_hits}${f}: missing --tail
+"
+done
+if [ -n "$w60_tail_hits" ]; then
+    echo "FAIL: primary SDK(s) missing service --tail (Wave 60-1)"
+    printf '%s' "$w60_tail_hits" | sed 's/^/    /'
+    fail=1
+fi
+
+# Wave 60-2: all 8 fixed --logs SDKs must request /logs?all=true.
+w60_logs_hits=""
+for f in \
+    clients/raku/sync/src/un.raku \
+    clients/zig/sync/src/un.zig \
+    clients/julia/sync/src/un.jl \
+    clients/r/sync/src/un.r \
+    clients/elixir/sync/src/un.ex \
+    clients/erlang/sync/src/un.erl \
+    clients/haskell/sync/src/un.hs \
+    clients/ocaml/sync/src/un.ml; do
+    [ -f "$f" ] || continue
+    grep -qF '/logs?all=true' "$f" 2>/dev/null \
+        || w60_logs_hits="${w60_logs_hits}${f}: missing /logs?all=true
+"
+done
+if [ -n "$w60_logs_hits" ]; then
+    echo "FAIL: --logs SDK(s) missing /logs?all=true (Wave 60-2)"
+    printf '%s' "$w60_logs_hits" | sed 's/^/    /'
+    fail=1
+fi
+
+# Wave 60-3: Java sync & async must define DEFAULT_JOB_TIMEOUT_MS and must not
+# call waitForJob(..., 0) (unbounded polling).
+w60_java_hits=""
+for jf in clients/java/sync/src/Un.java clients/java/async/src/UnsandboxAsync.java; do
+    [ -f "$jf" ] || continue
+    grep -E 'DEFAULT_JOB_TIMEOUT_MS[[:space:]]*=' "$jf" 2>/dev/null \
+        | grep -qvE '^[[:space:]]*(//|\*)' \
+        || w60_java_hits="${w60_java_hits}${jf}: missing DEFAULT_JOB_TIMEOUT_MS definition
+"
+    w60_jz=$(grep -nHE 'waitForJob[[:space:]]*\([^;]*,[[:space:]]*0[Ll]?[[:space:]]*\)' "$jf" 2>/dev/null \
+        | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(//|\*)' || true)
+    [ -n "$w60_jz" ] && w60_java_hits="${w60_java_hits}${w60_jz}
+"
+done
+if [ -n "$w60_java_hits" ]; then
+    echo "FAIL: Java waitForJob must define DEFAULT_JOB_TIMEOUT_MS and never pass 0 timeout (Wave 60-3)"
+    printf '%s' "$w60_java_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 60-4: PowerShell Invoke-Service must guard $idx + 1 -ge $CmdArgs.Count
+# before indexing $CmdArgs[$idx + 1] for --info/--logs/--tail/--freeze/--unfreeze/--destroy.
+if [ -f clients/powershell/sync/src/un.ps1 ]; then
+    w60_ps_hits=$(awk '
+        BEGIN { in_fn = 0; found_fn = 0; fn_depth = 0; active = ""; guarded = 0; blk_depth = 0; blk_open = 0 }
+        {
+            line = $0
+            if (line ~ /^[[:space:]]*#/) next
+            if (!in_fn) {
+                if (line ~ /^[[:space:]]*function[[:space:]]+Invoke-Service([[:space:]\{]|$)/) {
+                    in_fn = 1; found_fn = 1; fn_depth = 0
+                } else {
+                    next
+                }
+            }
+            if (in_fn && fn_depth > 0 && line ~ /^[[:space:]]*function[[:space:]]+/) {
+                in_fn = 0; active = ""; next
+            }
+            if (line ~ /\$CmdArgs[[:space:]]*-contains[[:space:]]*["'\'']--(info|logs|tail|freeze|unfreeze|destroy)["'\'']/) {
+                active = line; guarded = 0; blk_depth = 0; blk_open = 0
+            }
+            if (active != "") {
+                if (line ~ /\(?\$idx[[:space:]]*\+[[:space:]]*1\)?[[:space:]]*-ge[[:space:]]*\$CmdArgs\.Count/) {
+                    guarded = 1
+                }
+                if (!guarded && line ~ /\$CmdArgs\[\$idx[[:space:]]*\+[[:space:]]*1\]/) {
+                    print FILENAME ":" NR ": unguarded $CmdArgs[$idx + 1]: " line
+                    active = ""
+                }
+                if (active != "") {
+                    tmp = line
+                    bo = gsub(/\{/, "{", tmp)
+                    bc = gsub(/\}/, "}", tmp)
+                    blk_depth += bo - bc
+                    if (bo > 0) blk_open = 1
+                    if ((blk_open && blk_depth <= 0) || line ~ /^[[:space:]]*return([[:space:]]|$)/) {
+                        active = ""
+                    }
+                }
+            }
+            tmp2 = line
+            fo = gsub(/\{/, "{", tmp2)
+            fc = gsub(/\}/, "}", tmp2)
+            fn_depth += fo - fc
+            if (fo > 0 && fn_depth <= 0) { in_fn = 0; active = "" }
+            else if (fc > 0 && fn_depth <= 0) { in_fn = 0; active = "" }
+        }
+        END {
+            if (!found_fn) print FILENAME ": missing function Invoke-Service"
+        }
+    ' clients/powershell/sync/src/un.ps1 2>/dev/null)
+    if [ -n "$w60_ps_hits" ]; then
+        echo "FAIL: PowerShell Invoke-Service has unguarded \$CmdArgs[\$idx + 1] (Wave 60-4)"
+        printf '%s\n' "$w60_ps_hits" | sed 's/^/    /' | cut -c1-200
+        fail=1
+    fi
+fi
+
+# Wave 60-5: Perl sub session_execute must poll job_id / wait_job and
+# cmd_session --execute must check exit_code.
+if [ -f clients/perl/sync/src/un.pl ]; then
+    w60_perl_hits=$(awk '
+        BEGIN {
+            in_se = 0; found_se = 0; se_depth = 0; se_job = 0; se_wait = 0
+            in_cs = 0; found_cs = 0; cs_depth = 0
+            in_ex = 0; found_ex = 0; ex_depth = 0; ex_code = 0
+        }
+        {
+            line = $0
+            if (line ~ /^[[:space:]]*#/) next
+            if (!in_se && line ~ /^[[:space:]]*sub[[:space:]]+session_execute[[:space:]]*\{/) {
+                in_se = 1; found_se = 1; se_depth = 0
+            }
+            if (in_se) {
+                if (line ~ /job_id/) se_job = 1
+                if (line ~ /wait_job[[:space:]]*\(/) se_wait = 1
+                tmp = line
+                se_depth += gsub(/\{/, "{", tmp) - gsub(/\}/, "}", tmp)
+                if (se_depth <= 0) in_se = 0
+            }
+            if (!in_cs && line ~ /^[[:space:]]*sub[[:space:]]+cmd_session[[:space:]]*\{/) {
+                in_cs = 1; found_cs = 1; cs_depth = 0
+            }
+            if (in_cs) {
+                if (!in_ex && line ~ /if[[:space:]]*\([[:space:]]*\$options->\{execute\}[[:space:]]*\)[[:space:]]*\{/) {
+                    in_ex = 1; found_ex = 1; ex_depth = 0
+                }
+                if (in_ex) {
+                    if (line ~ /exit_code/) ex_code = 1
+                    tmp_ex = line
+                    ex_depth += gsub(/\{/, "{", tmp_ex) - gsub(/\}/, "}", tmp_ex)
+                    if (ex_depth <= 0) in_ex = 0
+                }
+                tmp_cs = line
+                cs_depth += gsub(/\{/, "{", tmp_cs) - gsub(/\}/, "}", tmp_cs)
+                if (cs_depth <= 0) { in_cs = 0; in_ex = 0 }
+            }
+        }
+        END {
+            if (!found_se) print FILENAME ": missing sub session_execute"
+            else {
+                if (!se_job) print FILENAME ": sub session_execute does not check job_id"
+                if (!se_wait) print FILENAME ": sub session_execute does not call wait_job()"
+            }
+            if (!found_cs || !found_ex) print FILENAME ": missing cmd_session --execute block"
+            else if (!ex_code) print FILENAME ": cmd_session --execute does not check exit_code"
+        }
+    ' clients/perl/sync/src/un.pl 2>/dev/null)
+    if [ -n "$w60_perl_hits" ]; then
+        echo "FAIL: Perl session_execute job polling or cmd_session exit_code check missing (Wave 60-5)"
+        printf '%s\n' "$w60_perl_hits" | sed 's/^/    /' | cut -c1-200
+        fail=1
+    fi
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

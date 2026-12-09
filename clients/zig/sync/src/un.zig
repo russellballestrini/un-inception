@@ -2931,7 +2931,7 @@ pub fn main() !u8 {
         var unlock: ?[]const u8 = null;
         var redeploy: ?[]const u8 = null;
         var logs: ?[]const u8 = null;
-        var logs_all = false;
+        var tail: ?[]const u8 = null;
         var network: ?[]const u8 = null;
         var execute_id: ?[]const u8 = null;
         var command: ?[]const u8 = null;
@@ -3010,11 +3010,22 @@ pub fn main() !u8 {
             } else if (mem.eql(u8, args[i], "--redeploy") and i + 1 < args.len) {
                 i += 1;
                 redeploy = args[i];
-            } else if (mem.eql(u8, args[i], "--logs") and i + 1 < args.len) {
+            } else if (mem.eql(u8, args[i], "--logs")) {
+                if (i + 1 >= args.len) {
+                    std.debug.print("{s}Error: --logs requires a service ID{s}\n", .{ RED, RESET });
+                    return 1;
+                }
                 i += 1;
                 logs = args[i];
+            } else if (mem.eql(u8, args[i], "--tail")) {
+                if (i + 1 >= args.len) {
+                    std.debug.print("{s}Error: --tail requires a service ID{s}\n", .{ RED, RESET });
+                    return 1;
+                }
+                i += 1;
+                tail = args[i];
             } else if (mem.eql(u8, args[i], "--all")) {
-                logs_all = true;
+                // compat no-op: --logs always requests ?all=true
             } else if ((mem.eql(u8, args[i], "-n") or mem.eql(u8, args[i], "--network")) and i + 1 < args.len) {
                 i += 1;
                 network = args[i];
@@ -3169,10 +3180,12 @@ pub fn main() !u8 {
             if (!try cliCall(allocator, "POST", path, body.items, public_key, secret_key)) return 1;
         } else if (logs) |logs_id| {
             if (!cliRequirePathId(logs_id)) return 1;
-            const path = if (logs_all)
-                try std.fmt.allocPrint(allocator, "/services/{s}/logs?all=true", .{logs_id})
-            else
-                try std.fmt.allocPrint(allocator, "/services/{s}/logs", .{logs_id});
+            const path = try std.fmt.allocPrint(allocator, "/services/{s}/logs?all=true", .{logs_id});
+            defer allocator.free(path);
+            if (!try cliCall(allocator, "GET", path, "", public_key, secret_key)) return 1;
+        } else if (tail) |tail_id| {
+            if (!cliRequirePathId(tail_id)) return 1;
+            const path = try std.fmt.allocPrint(allocator, "/services/{s}/logs", .{tail_id});
             defer allocator.free(path);
             if (!try cliCall(allocator, "GET", path, "", public_key, secret_key)) return 1;
         } else if (execute_id) |exec_id| {

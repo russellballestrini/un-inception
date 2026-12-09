@@ -1218,7 +1218,7 @@ function Un.service_logs(service_id, opts)
     local endpoint = "/services/" .. service_id .. "/logs"
     if opts.lines then
         endpoint = endpoint .. "?lines=" .. opts.lines
-    else
+    elseif opts.all ~= false and not opts.tail then
         endpoint = endpoint .. "?all=true"
     end
     return Un.api_request("GET", endpoint, nil, opts)
@@ -2633,6 +2633,10 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 action = "logs"
                 target = require_arg(args, i + 1, "--logs")
                 i = i + 1
+            elseif args[i] == "--tail" then
+                action = "tail"
+                target = require_arg(args, i + 1, "--tail")
+                i = i + 1
             elseif args[i] == "--execute" then
                 if i + 2 > #args or not args[i + 1] or args[i + 1] == "" or not args[i + 2] or args[i + 2] == "" then
                     io.stderr:write(RED .. "Error: --execute requires service ID and command" .. RESET .. "\n")
@@ -2824,6 +2828,16 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             if log_out then
                 print(log_out)
             end
+        elseif action == "tail" then
+            local result = Un.service_logs(target, { all = false })
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            local log_out = result.log or result.logs
+            if log_out then
+                print(log_out)
+            end
         elseif action == "execute" then
             local result = Un.service_execute(target, exec_cmd)
             if not result then
@@ -2927,7 +2941,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             print(GREEN .. "Service created" .. RESET)
             print(json.encode(result))
         else
-            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--lock ID|--unlock ID|--redeploy ID [--bootstrap CMD|--bootstrap-file F] [-f FILE]|--freeze ID|--unfreeze ID|--logs ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--resize ID -v N|--snapshot ID [--snapshot-name N] [--hot]|--name NAME [--ports P] [--domains D] [--type T] [-e KEY=VAL] [--env-file F] [-f FILE] [--bootstrap CMD|--bootstrap-file F]")
+            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--lock ID|--unlock ID|--redeploy ID [--bootstrap CMD|--bootstrap-file F] [-f FILE]|--freeze ID|--unfreeze ID|--logs ID|--tail ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--resize ID -v N|--snapshot ID [--snapshot-name N] [--hot]|--name NAME [--ports P] [--domains D] [--type T] [-e KEY=VAL] [--env-file F] [-f FILE] [--bootstrap CMD|--bootstrap-file F]")
             os.exit(1)
         end
     elseif cmd == "snapshot" then
@@ -3312,6 +3326,8 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         print("  --account N   Use account N from accounts.csv")
         print("")
         print("Service options:")
+        print("  --logs ID                   Get all service logs")
+        print("  --tail ID                   Get last 9000 lines of service logs")
         print("  --dump-bootstrap ID [FILE]  Dump bootstrap script from service")
         print("  --dump-file FILE            Output file path for --dump-bootstrap")
         print("")

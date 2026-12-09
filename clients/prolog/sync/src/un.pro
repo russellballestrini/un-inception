@@ -749,6 +749,15 @@ service_logs(ServiceId) :-
         []),
     signed_shell(SecretKey, Cmd, 0).
 
+% Service tail (last 9000 lines, server default)
+service_tail(ServiceId) :-
+    get_secret_key(SecretKey),
+    set_path_id(ServiceId),
+    format(atom(Cmd),
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/services/$UN_ID/logs:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET "$UN_API/services/$UN_ID/logs" --un-auth | jq -r ".log // .logs // empty"',
+        []),
+    signed_shell(SecretKey, Cmd, 0).
+
 % Service sleep
 service_sleep(ServiceId) :-
     get_secret_key(SecretKey),
@@ -1581,13 +1590,17 @@ parse_service_args([], Name, Ports, Bootstrap, BootstrapFile, ServiceType, Input
 parse_service_args([], _, _, _, _, _, InputFiles, _, _, Action, InputFiles) :-
     (   Action = list
     ->  service_list
-    ;   write(user_error, 'Error: Use --list, --info, --logs, --freeze, --unfreeze, --destroy, --lock, --unlock, --redeploy, --execute, --resize, --name, or env\n'),
+    ;   write(user_error, 'Error: Use --list, --info, --logs, --tail, --freeze, --unfreeze, --destroy, --lock, --unlock, --redeploy, --execute, --resize, --name, or env\n'),
         halt(1)
     ).
 parse_service_args(['--list'|_], _, _, _, _, _, _, _, _, _, _) :- !, service_list.
 parse_service_args(['-l'|_], _, _, _, _, _, _, _, _, _, _) :- !, service_list.
 parse_service_args(['--info', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, service_info(ServiceId).
 parse_service_args(['--logs', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, service_logs(ServiceId).
+parse_service_args(['--tail', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, or_halt(service_tail(ServiceId)).
+parse_service_args(['--tail'], _, _, _, _, _, _, _, _, _, _) :- !,
+    write(user_error, 'Error: --tail requires service ID\n'),
+    halt(1).
 parse_service_args(['--freeze', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, service_sleep(ServiceId).
 parse_service_args(['--unfreeze', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, service_wake(ServiceId).
 parse_service_args(['--destroy', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, or_halt(service_destroy(ServiceId)).

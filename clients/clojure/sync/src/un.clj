@@ -1144,6 +1144,7 @@
       :list (println (curl-get api-key "/services"))
       :info (println (curl-get api-key (str "/services/" (validate-resource-id! sid))))
       :logs (println (curl-get api-key (str "/services/" (validate-resource-id! sid) "/logs?all=true")))
+      :tail (println (curl-get api-key (str "/services/" (validate-resource-id! sid) "/logs")))
       :sleep (do
                (curl-post api-key (str "/services/" (validate-resource-id! sid) "/freeze") "{}")
                (println (str green "Service frozen: " sid reset)))
@@ -2321,7 +2322,7 @@
                        (println "  --os OS        Target OS: linux (default) or freebsd (execute, session, service)")
                        (println "       un.clj languages [--json]")
                        (println "       un.clj session [options]  (--list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID)")
-                       (println "       un.clj service [options]")
+                       (println "       un.clj service [options]  (--list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID)")
                        (println "       un.clj service env <action> <service_id>")
                        (println "       un.clj image [options]")
                        (println "       un.clj key [options]")
@@ -2583,6 +2584,11 @@
       (let [v (require-arg args)]
         (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
                :logs v service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
+      (and (= mode :service) (= (first args) "--tail"))
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               :tail v service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--freeze"))
       (let [v (require-arg args)]

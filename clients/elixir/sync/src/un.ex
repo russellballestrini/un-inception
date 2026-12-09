@@ -1797,7 +1797,7 @@ defmodule Un do
     IO.puts("")
     IO.puts("Execute options: -a/--artifacts, -o/--output DIR (implies -a), -e KEY=VALUE, -f FILE, -n MODE, -v N")
     IO.puts("Session options: --list, --kill ID, --freeze ID, --unfreeze ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --snapshot ID, --restore ID")
-    IO.puts("Service options: --name, --ports, --domains, --bootstrap, -e KEY=VALUE, --env-file FILE")
+    IO.puts("Service options: --list, --info ID, --logs ID, --tail ID, --name, --ports, --domains, --bootstrap, -e KEY=VALUE, --env-file FILE")
     IO.puts("                --set-unfreeze-on-demand ID true|false")
     IO.puts("Service env commands: status, set, export, delete")
     IO.puts("Image options: --list, --info ID, --delete ID, --lock ID, --unlock ID,")
@@ -2255,8 +2255,24 @@ defmodule Un do
 
   defp service_command(["--logs", service_id | _]) do
     api_key = get_api_key()
+    response = curl_get(api_key, "/services/#{cli_resource_id(service_id)}/logs?all=true")
+    IO.puts(response)
+  end
+
+  defp service_command(["--logs"]) do
+    IO.puts(:stderr, "#{@red}Error: --logs requires service ID#{@reset}")
+    System.halt(1)
+  end
+
+  defp service_command(["--tail", service_id | _]) do
+    api_key = get_api_key()
     response = curl_get(api_key, "/services/#{cli_resource_id(service_id)}/logs")
     IO.puts(response)
+  end
+
+  defp service_command(["--tail"]) do
+    IO.puts(:stderr, "#{@red}Error: --tail requires service ID#{@reset}")
+    System.halt(1)
   end
 
   defp service_command(["--freeze", service_id | _]) do

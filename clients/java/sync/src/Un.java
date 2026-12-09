@@ -101,6 +101,7 @@ public class Un {
     private static final int[] POLL_DELAYS_MS = {300, 450, 700, 900, 650, 1600, 2000};
     private static final long LANGUAGES_CACHE_TTL_MS = 3600 * 1000; // 1 hour
     private static final int DEFAULT_TIMEOUT_MS = 120000; // 2 minutes
+    private static final long DEFAULT_JOB_TIMEOUT_MS = 600_000L; // 10 minutes
 
     /**
      * Exception thrown when credentials cannot be found or are invalid.
@@ -1382,7 +1383,7 @@ public class Un {
                 || "timeout".equals(status) || "cancelled".equals(status);
             if ((!response.containsKey("stdout") && !terminal)
                 || "pending".equals(status) || "running".equals(status) || "queued".equals(status)) {
-                return waitForJob(jobIdObj.toString(), publicKey, secretKey, 0);
+                return waitForJob(jobIdObj.toString(), publicKey, secretKey, DEFAULT_JOB_TIMEOUT_MS);
             }
         }
 
@@ -1470,7 +1471,7 @@ public class Un {
      * @param jobId Job ID from executeAsync()
      * @param publicKey Optional API key
      * @param secretKey Optional API secret
-     * @param timeoutMs Maximum time to wait (0 for no timeout)
+     * @param timeoutMs Maximum time to wait (<= 0 defaults to DEFAULT_JOB_TIMEOUT_MS)
      * @return Final job result when status is terminal (completed, failed, timeout, cancelled)
      * @throws IOException on network errors
      * @throws CredentialsException if credentials cannot be found
@@ -1487,6 +1488,7 @@ public class Un {
         publicKey = creds[0];
         secretKey = creds[1];
 
+        long effectiveTimeoutMs = timeoutMs > 0 ? timeoutMs : DEFAULT_JOB_TIMEOUT_MS;
         long startTime = System.currentTimeMillis();
         int pollCount = 0;
         int rateLimited = 0;
@@ -1503,7 +1505,7 @@ public class Un {
             pollCount++;
 
             // Check timeout
-            if (timeoutMs > 0 && System.currentTimeMillis() - startTime > timeoutMs) {
+            if (System.currentTimeMillis() - startTime > effectiveTimeoutMs) {
                 throw new RuntimeException("Timeout waiting for job " + jobId);
             }
 
@@ -2810,7 +2812,7 @@ public class Un {
         if (jobIdObj instanceof String && !((String) jobIdObj).isEmpty() && response.get("stdout") == null) {
             String jobId = (String) jobIdObj;
             validatePathSegment(jobId, "jobId");
-            return waitForJob(jobId, creds[0], creds[1], 0);
+            return waitForJob(jobId, creds[0], creds[1], DEFAULT_JOB_TIMEOUT_MS);
         }
         return response;
     }
@@ -4590,6 +4592,7 @@ public class Un {
         System.out.println("  --set-domains ID      Replace all domains (requires --domains)");
         System.out.println("  --info ID             Get service details");
         System.out.println("  --logs ID             Get all logs");
+        System.out.println("  --tail ID             Get last 9000 lines of logs");
         System.out.println("  --freeze ID           Pause service");
         System.out.println("  --unfreeze ID         Resume service");
         System.out.println("  --destroy ID          Delete service");
@@ -5128,6 +5131,7 @@ public class Un {
         String serviceType = null;
         String infoId = null;
         String logsId = null;
+        String tailId = null;
         String freezeId = null;
         String unfreezeId = null;
         String destroyId = null;
@@ -5215,6 +5219,13 @@ public class Un {
                     System.exit(2);
                 }
                 logsId = args.get(++i);
+                i++;
+            } else if (arg.equals("--tail")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --tail requires an ID");
+                    System.exit(2);
+                }
+                tailId = args.get(++i);
                 i++;
             } else if (arg.equals("--freeze")) {
                 if (i + 1 >= args.size()) {
@@ -5421,6 +5432,15 @@ public class Un {
         } else if (logsId != null) {
             Map<String, Object> logs = getServiceLogs(logsId, true, publicKey, secretKey);
             // Real API returns {"log": ...} (singular); fall back to "logs".
+            Object content = logs.get("log");
+            if (content == null) {
+                content = logs.get("logs");
+            }
+            if (content != null) {
+                System.out.println(content);
+            }
+        } else if (tailId != null) {
+            Map<String, Object> logs = getServiceLogs(tailId, false, publicKey, secretKey);
             Object content = logs.get("log");
             if (content == null) {
                 content = logs.get("logs");

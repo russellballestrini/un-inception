@@ -2052,7 +2052,13 @@ def cmd_service(args)
 
   if logs_id = args[:logs]?.as?(String)
     result = api_request("/services/#{path_id(logs_id)}/logs?all=true", public_key, secret_key)
-    puts result["log"]?.try(&.as_s?) || ""
+    puts result["log"]?.try(&.as_s?) || result["logs"]?.try(&.as_s?) || ""
+    return
+  end
+
+  if tail_id = args[:tail]?.as?(String)
+    result = api_request("/services/#{path_id(tail_id)}/logs", public_key, secret_key)
+    puts result["log"]?.try(&.as_s?) || result["logs"]?.try(&.as_s?) || ""
     return
   end
 
@@ -2325,7 +2331,7 @@ def cmd_service(args)
     return
   end
 
-  STDERR.puts "#{RED}Error: Use --list, --info, --logs, --freeze, --unfreeze, --destroy, --resize, or --name to create#{RESET}"
+  STDERR.puts "#{RED}Error: Use --list, --info, --logs, --tail, --freeze, --unfreeze, --destroy, --resize, or --name to create#{RESET}"
   exit 1
 end
 
@@ -2426,6 +2432,7 @@ def main
     :kill => nil,
     :info => nil,
     :logs => nil,
+    :tail => nil,
     :sleep => nil,
     :wake => nil,
     :destroy => nil,
@@ -2538,7 +2545,8 @@ def main
     opts.on("-l", "--list", "List items") { args[:list] = true }
     opts.on("--kill=ID", "Kill session") { |id| args[:kill] = id }
     opts.on("--info=ID", "Get service/session info") { |id| args[:info] = id }
-    opts.on("--logs=ID", "Get service logs") { |id| args[:logs] = id }
+    opts.on("--logs=ID", "Get all service logs") { |id| args[:logs] = id }
+    opts.on("--tail=ID", "Get last 9000 lines of service logs") { |id| args[:tail] = id }
     opts.on("--freeze=ID", "Freeze service/session") { |id| args[:sleep] = id }
     opts.on("--unfreeze=ID", "Unfreeze service/session") { |id| args[:wake] = id }
     opts.on("--unfreeze-on-demand=ID", "Set unfreeze-on-demand for service") { |id| args[:unfreeze_on_demand] = id }
@@ -3088,7 +3096,12 @@ def main
     end
   end
 
-  parser.parse
+  begin
+    parser.parse
+  rescue ex : OptionParser::MissingOption
+    STDERR.puts "#{RED}Error: #{ex.message}#{RESET}"
+    exit 1
+  end
 
   if args[:command] == "session"
     cmd_session(args)

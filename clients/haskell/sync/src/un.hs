@@ -294,7 +294,7 @@ data ServiceOpts = ServiceOpts
   , svcDomains :: Maybe String
   }
 
-data ServiceAction = ServiceList | ServiceInfo String | ServiceLogs String
+data ServiceAction = ServiceList | ServiceInfo String | ServiceLogs String | ServiceTail String
                    | ServiceSleep String | ServiceWake String | ServiceDestroy String
                    | ServiceLock String | ServiceUnlock String
                    | ServiceResize String | ServiceRedeploy String | ServiceExecute String String | ServiceDumpBootstrap String (Maybe String)
@@ -468,6 +468,9 @@ parseService args = case parseServiceArgs args defaultServiceOpts of
     parseServiceArgs ("--list":rest) opts = parseServiceArgs rest opts { svcAction = ServiceList }
     parseServiceArgs ("--info":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceInfo id }
     parseServiceArgs ("--logs":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceLogs id }
+    parseServiceArgs ("--logs":[]) _ = Left "Error: --logs requires a service ID"
+    parseServiceArgs ("--tail":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceTail id }
+    parseServiceArgs ("--tail":[]) _ = Left "Error: --tail requires a service ID"
     parseServiceArgs ("--freeze":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceSleep id }
     parseServiceArgs ("--unfreeze":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceWake id }
     parseServiceArgs ("--destroy":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceDestroy id }
@@ -1379,6 +1382,10 @@ printHelp = do
   putStrLn "  -v, --vcpu N    vCPU count (1-8)"
   putStrLn ""
   putStrLn "Service options:"
+  putStrLn "  --list               List active services"
+  putStrLn "  --info ID            Get service details"
+  putStrLn "  --logs ID            Get all service logs"
+  putStrLn "  --tail ID            Get last 9000 lines of service logs"
   putStrLn "  -e KEY=VALUE         Set vault env var (with --name or env set)"
   putStrLn "  --env-file FILE      Load vault vars from file"
   putStrLn "  --freeze ID          Freeze service"
@@ -1717,6 +1724,9 @@ serviceCommand opts = do
       (_, stdout, _) <- curlGet apiKey ((apiBase ++ "/services/") ++ validateResourceId sid)
       putStrLn stdout
     ServiceLogs sid -> do
+      (_, stdout, _) <- curlGet apiKey ((apiBase ++ "/services/") ++ validateResourceId sid ++ "/logs?all=true")
+      putStrLn stdout
+    ServiceTail sid -> do
       (_, stdout, _) <- curlGet apiKey ((apiBase ++ "/services/") ++ validateResourceId sid ++ "/logs")
       putStrLn stdout
     ServiceSleep sid -> do

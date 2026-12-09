@@ -1203,6 +1203,7 @@ dispatch([]) ->
     io:format("  --account N    Use accounts.csv row N (bypasses env vars)~n"),
     io:format("  --os OS        Target OS: linux (default) or freebsd (execute, session, service)~n"),
     io:format("Session options: --list, --kill ID, --freeze ID, --unfreeze ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --snapshot ID, --restore ID~n"),
+    io:format("Service options: --list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID, --lock ID, --unlock ID, --name NAME~n"),
     halt(1);
 
 dispatch(["session" | Rest]) ->
@@ -1720,8 +1721,21 @@ service_command(["--info", ServiceId | _]) ->
 
 service_command(["--logs", ServiceId | _]) ->
     ApiKey = get_api_key(),
+    Response = curl_get(ApiKey, "/services/" ++ rid(ServiceId) ++ "/logs?all=true"),
+    io:format("~s~n", [Response]);
+
+service_command(["--logs"]) ->
+    io:format(standard_error, "\033[31mError: --logs requires service ID\033[0m~n", []),
+    halt(1);
+
+service_command(["--tail", ServiceId | _]) ->
+    ApiKey = get_api_key(),
     Response = curl_get(ApiKey, "/services/" ++ rid(ServiceId) ++ "/logs"),
     io:format("~s~n", [Response]);
+
+service_command(["--tail"]) ->
+    io:format(standard_error, "\033[31mError: --tail requires service ID\033[0m~n", []),
+    halt(1);
 
 service_command(["--freeze", ServiceId | _]) ->
     ApiKey = get_api_key(),

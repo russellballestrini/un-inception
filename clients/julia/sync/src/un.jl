@@ -1020,7 +1020,13 @@ function cmd_service(args)
     end
 
     if args["logs"] !== nothing
-        result = api_request("/services/$(validate_resource_id(args["logs"]))/logs", public_key, secret_key)
+        result = api_request("/services/$(validate_resource_id(args["logs"]))/logs?all=true", public_key, secret_key)
+        println(get(result, "log", get(result, "logs", "")))
+        return
+    end
+
+    if get(args, "tail", nothing) !== nothing
+        result = api_request("/services/$(validate_resource_id(args["tail"]))/logs", public_key, secret_key)
         println(get(result, "log", get(result, "logs", "")))
         return
     end
@@ -1281,7 +1287,7 @@ function cmd_service(args)
         return
     end
 
-    println(stderr, "$(RED)Error: Use --name to create, or --list, --info, --logs, --freeze, --unfreeze, --destroy$(RESET)")
+    println(stderr, "$(RED)Error: Use --name to create, or --list, --info, --logs, --tail, --freeze, --unfreeze, --destroy$(RESET)")
     exit(1)
 end
 
@@ -1944,6 +1950,8 @@ function main()
             help = "Get service details"
         "--logs"
             help = "Get all logs"
+        "--tail"
+            help = "Get last 9000 lines of logs"
         "--freeze"
             help = "Freeze service"
         "--unfreeze"

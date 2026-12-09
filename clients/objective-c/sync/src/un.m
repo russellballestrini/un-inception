@@ -2804,6 +2804,7 @@ void cmdService(NSArray* args) {
     BOOL listMode = NO;
     NSString* infoId = nil;
     NSString* logsId = nil;
+    NSString* tailId = nil;
     NSString* sleepId = nil;
     NSString* wakeId = nil;
     NSString* destroyId = nil;
@@ -2885,6 +2886,12 @@ void cmdService(NSArray* args) {
                 infoId = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--logs"] && i + 1 < [args count]) {
                 logsId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--tail"]) {
+                if (i + 1 >= [args count] || [[args objectAtIndex:i + 1] length] == 0) {
+                    fprintf(stderr, "%sError: --tail requires ID%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                tailId = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--freeze"] && i + 1 < [args count]) {
                 sleepId = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--unfreeze"] && i + 1 < [args count]) {
@@ -3025,6 +3032,17 @@ void cmdService(NSArray* args) {
         UNRequirePathId(logsId);
         // all=true returns the full log; HMAC signs the path without "?query".
         NSString* endpoint = [NSString stringWithFormat:@"/services/%@/logs?all=true", logsId];
+        NSDictionary* result = apiRequestCLI(endpoint, @"GET", nil, publicKey, secretKey);
+        id logObj = [result objectForKey:@"log"];
+        if (![logObj isKindOfClass:[NSString class]]) logObj = [result objectForKey:@"logs"];
+        NSString* logText = [logObj isKindOfClass:[NSString class]] ? logObj : @"";
+        printf("%s", [logText UTF8String]);
+        return;
+    }
+
+    if (tailId) {
+        UNRequirePathId(tailId);
+        NSString* endpoint = [NSString stringWithFormat:@"/services/%@/logs", tailId];
         NSDictionary* result = apiRequestCLI(endpoint, @"GET", nil, publicKey, secretKey);
         id logObj = [result objectForKey:@"log"];
         if (![logObj isKindOfClass:[NSString class]]) logObj = [result objectForKey:@"logs"];
@@ -4797,7 +4815,8 @@ void showHelp(void) {
     printf("Service options:\n");
     printf("  --list          List services\n");
     printf("  --info ID       Get service details\n");
-    printf("  --logs ID       Get service logs\n");
+    printf("  --logs ID       Get all service logs\n");
+    printf("  --tail ID       Get last 9000 lines of service logs\n");
     printf("  --freeze ID     Freeze service\n");
     printf("  --unfreeze ID   Unfreeze service\n");
     printf("  --destroy ID    Destroy service\n");

@@ -850,6 +850,28 @@ variable pa-i
     script-run
 ;
 
+\ Service tail (last 9000 lines, server default)
+: service-tail ( addr len -- )
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
+    script-begin >r
+    s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
+    s\" SERVICE_ID=" r@ write-file throw
+    2dup r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
+    s\" PUBLIC_KEY=" r@ write-file throw
+    get-public-key r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    r@ write-sk
+    s\" TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\" MESSAGE=\"$TIMESTAMP:GET:/services/$SERVICE_ID/logs:\"" r@ write-line throw
+    s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\" curl -s -X GET \"$UN_API/services/$SERVICE_ID/logs\" --un-auth | jq -r '.log // .logs // empty'" r@ write-line throw
+    2drop
+    r> close-file throw
+    script-run
+;
+
 \ Service sleep
 : service-sleep ( addr len -- )
     get-api-key 2drop  \ credential check only; our script re-reads our public key
@@ -1814,7 +1836,7 @@ variable rot-len
 \ Handle service subcommand
 : handle-service ( -- )
     sargc 3 < if
-        s\" Error: Use --name (create), --list, --info, --logs, --freeze, --unfreeze, --destroy, --lock, or --unlock" type cr
+        s\" Error: Use --name (create), --list, --info, --logs, --tail, --freeze, --unfreeze, --destroy, --lock, or --unlock" type cr
         1 (bye)
     then
 
@@ -1860,6 +1882,16 @@ variable rot-len
             1 (bye)
         then
         3 sarg service-logs
+        last-rc @ (bye)
+    then
+
+    2dup s\" --tail" compare 0= if
+        2drop
+        sargc 4 < if
+            s\" Error: --tail requires service ID" stderr write-line drop
+            1 (bye)
+        then
+        3 sarg service-tail
         last-rc @ (bye)
     then
 
@@ -2072,7 +2104,7 @@ variable rot-len
     then
 
     2drop
-    s\" Error: Use --name (create), --list, --info, --logs, --freeze, --unfreeze, --destroy, --lock, --unlock, --redeploy, --execute, --resize, --snapshot, --auto-unfreeze, --no-auto-unfreeze, --dump-bootstrap, or env" type cr
+    s\" Error: Use --name (create), --list, --info, --logs, --tail, --freeze, --unfreeze, --destroy, --lock, --unlock, --redeploy, --execute, --resize, --snapshot, --auto-unfreeze, --no-auto-unfreeze, --dump-bootstrap, or env" type cr
     1 (bye)
 ;
 

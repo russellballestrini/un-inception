@@ -663,7 +663,23 @@ sub session_unboost {
 sub session_execute {
     my ($session_id, $command, %opts) = @_;
     _seg($session_id) or return undef;
-    return api_request('POST', "/sessions/$session_id/execute", { language => 'bash', code => $command }, %opts);
+    my $result = api_request('POST', "/sessions/$session_id/execute", { language => 'bash', code => $command }, %opts);
+    # 202 Accepted: our command runs as a job; poll until it finishes
+    if (ref($result) eq 'HASH' && defined($result->{job_id}) && !ref($result->{job_id})
+        && $result->{job_id} ne '' && !defined($result->{stdout}) && !defined($result->{exit_code})) {
+        my $job_id = $result->{job_id};
+        _seg($job_id) or return undef;
+        $result = wait_job($job_id, %opts);
+    }
+    if (ref($result) eq 'HASH' && ref($result->{result}) eq 'HASH') {
+        my $nested = $result->{result};
+        my %merged = %$result;
+        for my $k (keys %$nested) {
+            $merged{$k} = $nested->{$k} unless defined $merged{$k};
+        }
+        $result = \%merged;
+    }
+    return $result;
 }
 
 # ============================================================================
@@ -748,8 +764,15 @@ sub service_redeploy {
 sub service_logs {
     my ($service_id, %opts) = @_;
     _seg($service_id) or return undef;
+    my $has_all = exists $opts{all};
+    my $all = delete $opts{all};
+    my $lines = delete $opts{lines};
     my $endpoint = "/services/$service_id/logs";
-    $endpoint .= $opts{lines} ? "?lines=$opts{lines}" : "?all=true";
+    if ($lines) {
+        $endpoint .= "?lines=$lines";
+    } elsif (!($has_all && !$all)) {
+        $endpoint .= "?all=true";
+    }
     return api_request('GET', $endpoint, undef, %opts);
 }
 
@@ -1551,6 +1574,10 @@ sub cmd_session {
         }
         print $result->{stdout} if $result->{stdout};
         print STDERR $result->{stderr} if $result->{stderr};
+        my $rc = $result->{exit_code} // 0;
+        $rc = 1 unless $rc =~ /^-?\d+$/;
+        $rc = 1 if $rc == 0 && ($result->{status} // '') =~ /^(failed|timeout|cancelled)$/;
+        exit($rc > 0 && $rc < 256 ? $rc : 1) if $rc != 0;
         return;
     }
 
@@ -1607,8 +1634,22 @@ sub cmd_service {
         return;
     }
 
-    if ($options->{logs}) {
+    if (defined $options->{logs}) {
         my $result = Un::service_logs($options->{logs}, lines => $options->{lines});
+        unless (defined $result) {
+            print STDERR "${RED}Error: " . Un::last_error() . "${RESET}\n";
+            exit 1;
+        }
+        print $result->{log} // $result->{logs} // '';
+        return;
+    }
+
+    if (defined $options->{tail}) {
+        my $result = Un::service_logs($options->{tail}, all => 0);
+        unless (defined $result) {
+            print STDERR "${RED}Error: " . Un::last_error() . "${RESET}\n";
+            exit 1;
+        }
         print $result->{log} // $result->{logs} // '';
         return;
     }
@@ -2411,6 +2452,7 @@ Service options:
   --bootstrap CMD   Bootstrap command
   --bootstrap-file  Bootstrap script file
   --logs ID         Get logs
+  --tail ID         Get last 9000 lines of logs
   --freeze ID       Freeze service
   --unfreeze ID     Unfreeze service
   --lock ID         Lock service
@@ -2560,6 +2602,8 @@ sub main {
             $options{redeploy} = $require_arg->($arg);
         } elsif ($arg eq '--logs') {
             $options{logs} = $require_arg->($arg);
+        } elsif ($arg eq '--tail') {
+            $options{tail} = $require_arg->($arg);
         } elsif ($arg eq '--lines') {
             $options{lines} = $require_arg->($arg);
         } elsif ($arg eq '--execute') {

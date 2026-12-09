@@ -2943,10 +2943,18 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
   | "logs" ->
     (match name with
      | Some sid ->
-       let response = curl_get api_key ("/services/" ^ cli_resource_id sid ^ "/logs") in
+       let response = curl_get api_key ("/services/" ^ cli_resource_id sid ^ "/logs?all=true") in
        Printf.printf "%s\n" response
      | None ->
        Printf.fprintf stderr "Error: --logs requires service ID\n";
+       exit 1)
+  | "tail" ->
+    (match name with
+     | Some sid ->
+       let response = curl_get api_key ("/services/" ^ cli_resource_id sid ^ "/logs") in
+       Printf.printf "%s\n" response
+     | None ->
+       Printf.fprintf stderr "Error: --tail requires service ID\n";
        exit 1)
   | "sleep" ->
     (match name with
@@ -3870,7 +3878,7 @@ let main () =
     Printf.printf "  --account N    Use accounts.csv row N (bypasses env vars)\n";
     Printf.printf "  --os OS        Target OS: linux (default) or freebsd (execute, session, service)\n\n";
     Printf.printf "Session options: --list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --snapshot ID\n";
-    Printf.printf "Service options: --name, --ports, --domains, --bootstrap, --bootstrap-file, -e KEY=VALUE, --env-file FILE\n";
+    Printf.printf "Service options: --list, --info ID, --logs ID, --tail ID, --name, --ports, --domains, --bootstrap, --bootstrap-file, -e KEY=VALUE, --env-file FILE\n";
     Printf.printf "Service env commands: status, set, export, delete\n";
     Printf.printf "Image options: --list, --owned, --shared, --public, --info ID, --delete ID,\n";
     Printf.printf "               --lock ID, --unlock ID, --publish ID --source-type TYPE,\n";
@@ -3966,6 +3974,13 @@ let main () =
       | "--list" :: rest -> parse_service "list" name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--info" :: id :: rest -> parse_service "info" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--logs" :: id :: rest -> parse_service "logs" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--logs" :: [] ->
+        Printf.fprintf stderr "Error: --logs requires service ID\n";
+        exit 1
+      | "--tail" :: id :: rest -> parse_service "tail" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--tail" :: [] ->
+        Printf.fprintf stderr "Error: --tail requires service ID\n";
+        exit 1
       | "--freeze" :: id :: rest -> parse_service "sleep" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--unfreeze" :: id :: rest -> parse_service "wake" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--lock" :: id :: rest -> parse_service "lock" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest

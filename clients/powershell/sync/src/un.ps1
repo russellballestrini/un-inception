@@ -1976,6 +1976,10 @@ function Invoke-Service {
 
     if ($CmdArgs -contains "--info") {
         $idx = [array]::IndexOf($CmdArgs, "--info")
+        if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1]) {
+            [Console]::Error.WriteLine("Error: --info requires a service ID")
+            exit 1
+        }
         $serviceId = $CmdArgs[$idx + 1]
         $result = Invoke-Api -Endpoint "/services/$(Assert-PathId $serviceId)"
         $result | ConvertTo-Json -Depth 5
@@ -1984,8 +1988,24 @@ function Invoke-Service {
 
     if ($CmdArgs -contains "--logs") {
         $idx = [array]::IndexOf($CmdArgs, "--logs")
+        if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1]) {
+            [Console]::Error.WriteLine("Error: --logs requires a service ID")
+            exit 1
+        }
         $serviceId = $CmdArgs[$idx + 1]
         $result = Invoke-Api -Endpoint "/services/$(Assert-PathId $serviceId)/logs?all=true"
+        Write-Host $(if ($null -ne $result.log) { $result.log } else { $result.logs })
+        return
+    }
+
+    if ($CmdArgs -contains "--tail") {
+        $idx = [array]::IndexOf($CmdArgs, "--tail")
+        if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1]) {
+            [Console]::Error.WriteLine("Error: --tail requires a service ID")
+            exit 1
+        }
+        $serviceId = $CmdArgs[$idx + 1]
+        $result = Invoke-Api -Endpoint "/services/$(Assert-PathId $serviceId)/logs"
         Write-Host $(if ($null -ne $result.log) { $result.log } else { $result.logs })
         return
     }
@@ -1997,6 +2017,10 @@ function Invoke-Service {
 
     if ($CmdArgs -contains "--freeze") {
         $idx = [array]::IndexOf($CmdArgs, "--freeze")
+        if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1]) {
+            [Console]::Error.WriteLine("Error: --freeze requires a service ID")
+            exit 1
+        }
         $serviceId = $CmdArgs[$idx + 1]
         Invoke-Api -Endpoint "/services/$(Assert-PathId $serviceId)/freeze" -Method "POST" -Body "{}"
         Write-Host "`e[32mService frozen: $serviceId`e[0m"
@@ -2005,6 +2029,10 @@ function Invoke-Service {
 
     if ($CmdArgs -contains "--unfreeze") {
         $idx = [array]::IndexOf($CmdArgs, "--unfreeze")
+        if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1]) {
+            [Console]::Error.WriteLine("Error: --unfreeze requires a service ID")
+            exit 1
+        }
         $serviceId = $CmdArgs[$idx + 1]
         Invoke-Api -Endpoint "/services/$(Assert-PathId $serviceId)/unfreeze" -Method "POST" -Body "{}"
         Write-Host "`e[32mService unfreezing: $serviceId`e[0m"
@@ -2013,6 +2041,10 @@ function Invoke-Service {
 
     if ($CmdArgs -contains "--destroy") {
         $idx = [array]::IndexOf($CmdArgs, "--destroy")
+        if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1]) {
+            [Console]::Error.WriteLine("Error: --destroy requires a service ID")
+            exit 1
+        }
         $serviceId = $CmdArgs[$idx + 1]
         Invoke-ApiWithSudo -Endpoint "/services/$(Assert-PathId $serviceId)" -Method "DELETE"
         Write-Host "`e[32mService destroyed: $serviceId`e[0m"
@@ -2840,6 +2872,7 @@ Service options:
   --list, -l           List services
   --info ID            Get service info
   --logs ID            Get logs
+  --tail ID            Get last 9000 lines of logs
   --freeze ID          Freeze service
   --unfreeze ID        Unfreeze service
   --destroy ID         Destroy service

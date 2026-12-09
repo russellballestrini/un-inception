@@ -1141,6 +1141,11 @@ namespace eval Un {
         return [api_request_json $endpoint "GET" "" $public_key $secret_key]
     }
 
+    proc service_tail {service_id {public_key ""} {secret_key ""}} {
+        set endpoint "/services/[path_id $service_id]/logs"
+        return [api_request_json $endpoint "GET" "" $public_key $secret_key]
+    }
+
     proc service_execute {service_id command {public_key ""} {secret_key ""} {return_terminal 0}} {
         set body [::json::write object command [::json::write string $command]]
         set result [api_request_json "/services/[path_id $service_id]/execute" "POST" $body $public_key $secret_key]
@@ -2043,6 +2048,7 @@ Requires a partner API key with log access enabled."
                 --lock { set action "lock"; incr i; set target [require_arg $args $i $arg] }
                 --unlock { set action "unlock"; incr i; set target [require_arg $args $i $arg] }
                 --logs { set action "logs"; incr i; set target [require_arg $args $i $arg] }
+                --tail { set action "tail"; incr i; set target [require_arg $args $i $arg] }
                 --execute {
                     if {$i + 2 >= [llength $args]} {
                         puts stderr "${RED}Error: --execute requires service ID and command${RESET}"
@@ -2211,6 +2217,14 @@ Requires a partner API key with log access enabled."
                     puts [dict get $result logs]
                 }
             }
+            tail {
+                set result [service_tail $target]
+                if {[dict exists $result log]} {
+                    puts [dict get $result log]
+                } elseif {[dict exists $result logs]} {
+                    puts [dict get $result logs]
+                }
+            }
             execute {
                 if {$target eq "" || $exec_cmd eq ""} {
                     puts stderr "${RED}Error: --execute requires service ID and command${RESET}"
@@ -2319,7 +2333,7 @@ Requires a partner API key with log access enabled."
                     puts "${GREEN}Service created${RESET}"
                     puts $result
                 } else {
-                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--redeploy ID \[--bootstrap CMD\] \[--bootstrap-file FILE\] \[-f FILE\]|--execute ID CMD|--dump-bootstrap ID \[FILE\] \[--dump-file FILE\]|--resize ID -v N|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--vcpu N\] \[-n MODE\] \[-f FILE\] \[-e KEY=VAL\] \[--env-file FILE\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
+                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--logs ID|--tail ID|--redeploy ID \[--bootstrap CMD\] \[--bootstrap-file FILE\] \[-f FILE\]|--execute ID CMD|--dump-bootstrap ID \[FILE\] \[--dump-file FILE\]|--resize ID -v N|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--vcpu N\] \[-n MODE\] \[-f FILE\] \[-e KEY=VAL\] \[--env-file FILE\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
                     exit 1
                 }
             }
@@ -2712,6 +2726,8 @@ Commands:
   image         Manage images
 
 Service options:
+  --logs ID                   Get all service logs
+  --tail ID                   Get last 9000 lines of service logs
   --dump-bootstrap ID [FILE]  Dump bootstrap script from service
   --dump-file FILE            Output file path for --dump-bootstrap
 

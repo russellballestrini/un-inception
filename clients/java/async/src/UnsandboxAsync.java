@@ -118,6 +118,7 @@ public class UnsandboxAsync {
     private static final int[] POLL_DELAYS_MS = {300, 450, 700, 900, 650, 1600, 2000};
     private static final long LANGUAGES_CACHE_TTL_MS = 3600 * 1000; // 1 hour
     private static final int DEFAULT_TIMEOUT_MS = 120000; // 2 minutes
+    private static final long DEFAULT_JOB_TIMEOUT_MS = 600_000L; // 10 minutes
 
     private static final ExecutorService executor = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r);
@@ -1404,7 +1405,7 @@ public class UnsandboxAsync {
                         || "timeout".equals(status) || "cancelled".equals(status);
                     if ((!response.containsKey("stdout") && !terminal)
                         || "pending".equals(status) || "running".equals(status) || "queued".equals(status)) {
-                        return waitForJob(jobIdObj.toString(), pk, sk, 0);
+                        return waitForJob(jobIdObj.toString(), pk, sk, DEFAULT_JOB_TIMEOUT_MS);
                     }
                 }
                 return CompletableFuture.completedFuture(response);
@@ -1488,7 +1489,7 @@ public class UnsandboxAsync {
      * @param jobId Job ID from executeAsync()
      * @param publicKey Optional API key
      * @param secretKey Optional API secret
-     * @param timeoutMs Maximum time to wait (0 for no timeout)
+     * @param timeoutMs Maximum time to wait (<= 0 defaults to DEFAULT_JOB_TIMEOUT_MS)
      * @return CompletableFuture containing final job result when status is terminal
      */
     public static CompletableFuture<Map<String, Object>> waitForJob(
@@ -1501,10 +1502,11 @@ public class UnsandboxAsync {
         final String pk = creds[0];
         final String sk = creds[1];
 
+        long effectiveTimeoutMs = timeoutMs > 0 ? timeoutMs : DEFAULT_JOB_TIMEOUT_MS;
         CompletableFuture<Map<String, Object>> result = new CompletableFuture<>();
         long startTime = System.currentTimeMillis();
 
-        pollJob(result, jobId, pk, sk, 0, startTime, timeoutMs, 0, 0L);
+        pollJob(result, jobId, pk, sk, 0, startTime, effectiveTimeoutMs, 0, 0L);
 
         return result;
     }
@@ -1520,12 +1522,13 @@ public class UnsandboxAsync {
         int rateLimited,
         long overrideDelayMs
     ) {
+        final long effectiveTimeoutMs = timeoutMs > 0 ? timeoutMs : DEFAULT_JOB_TIMEOUT_MS;
         int delayIdx = Math.min(pollCount, POLL_DELAYS_MS.length - 1);
         long delayMs = overrideDelayMs > 0 ? overrideDelayMs : POLL_DELAYS_MS[delayIdx];
 
         scheduler.schedule(() -> {
             // Check timeout
-            if (timeoutMs > 0 && System.currentTimeMillis() - startTime > timeoutMs) {
+            if (System.currentTimeMillis() - startTime > effectiveTimeoutMs) {
                 result.completeExceptionally(new RuntimeException("Timeout waiting for job " + jobId));
                 return;
             }
@@ -1536,7 +1539,7 @@ public class UnsandboxAsync {
                         // 429: honor Retry-After, bounded; every other error propagates unchanged
                         ApiException api = findApiException(error);
                         if (api != null && api.isRateLimited() && rateLimited < MAX_RATE_LIMIT_RETRIES) {
-                            pollJob(result, jobId, publicKey, secretKey, pollCount, startTime, timeoutMs,
+                            pollJob(result, jobId, publicKey, secretKey, pollCount, startTime, effectiveTimeoutMs,
                                 rateLimited + 1, rateLimitDelayMs(api, rateLimited));
                             return;
                         }
@@ -1568,7 +1571,7 @@ public class UnsandboxAsync {
                     }
 
                     // Still running, schedule next poll
-                    pollJob(result, jobId, publicKey, secretKey, pollCount + 1, startTime, timeoutMs, 0, 0L);
+                    pollJob(result, jobId, publicKey, secretKey, pollCount + 1, startTime, effectiveTimeoutMs, 0, 0L);
                 });
         }, delayMs, TimeUnit.MILLISECONDS);
     }
@@ -2684,7 +2687,7 @@ public class UnsandboxAsync {
                 if (jobIdObj instanceof String && !((String) jobIdObj).isEmpty()
                         && response.get("stdout") == null) {
                     String jobId = validatePathSegment((String) jobIdObj, "jobId");
-                    return waitForJob(jobId, pk, sk, 0);
+                    return waitForJob(jobId, pk, sk, DEFAULT_JOB_TIMEOUT_MS);
                 }
                 return CompletableFuture.completedFuture(response);
             });
@@ -4309,6 +4312,7 @@ public class UnsandboxAsync {
         System.out.println("  -v, --vcpu N          vCPU count (1-8)");
         System.out.println("  --info ID             Get service details");
         System.out.println("  --logs ID             Get all logs");
+        System.out.println("  --tail ID             Get last 9000 lines of logs");
         System.out.println("  --freeze ID           Pause service");
         System.out.println("  --unfreeze ID         Resume service");
         System.out.println("  --destroy ID          Delete service");
@@ -4866,6 +4870,7 @@ public class UnsandboxAsync {
         String serviceType = null;
         String infoId = null;
         String logsId = null;
+        String tailId = null;
         String freezeId = null;
         String unfreezeId = null;
         String destroyId = null;
@@ -4953,6 +4958,13 @@ public class UnsandboxAsync {
                     System.exit(2);
                 }
                 logsId = args.get(++i);
+                i++;
+            } else if (arg.equals("--tail")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --tail requires an ID");
+                    System.exit(2);
+                }
+                tailId = args.get(++i);
                 i++;
             } else if (arg.equals("--freeze")) {
                 if (i + 1 >= args.size()) {
@@ -5154,6 +5166,15 @@ public class UnsandboxAsync {
             printMap(result);
         } else if (logsId != null) {
             Map<String, Object> logs = getServiceLogs(logsId, true, publicKey, secretKey).get();
+            Object content = logs.get("log");
+            if (content == null) {
+                content = logs.get("logs");
+            }
+            if (content != null) {
+                System.out.println(content);
+            }
+        } else if (tailId != null) {
+            Map<String, Object> logs = getServiceLogs(tailId, false, publicKey, secretKey).get();
             Object content = logs.get("log");
             if (content == null) {
                 content = logs.get("logs");

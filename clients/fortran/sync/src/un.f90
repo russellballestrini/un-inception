@@ -1549,6 +1549,7 @@ contains
         write(*, '(A)') '  --name NAME     Service name (creates service)'
         write(*, '(A)') '  --info ID       Get service details'
         write(*, '(A)') '  --logs ID       Get service logs'
+        write(*, '(A)') '  --tail ID       Get recent service logs (last 9000 lines)'
         write(*, '(A)') '  --freeze ID     Freeze service'
         write(*, '(A)') '  --unfreeze ID   Unfreeze service'
         write(*, '(A)') '  --destroy ID    Destroy service'
@@ -2169,6 +2170,15 @@ contains
                     call get_arg(i+1, service_id)
                     i = i + 1
                 end if
+            else if (trim(arg) == '--tail') then
+                operation = 'tail'
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, service_id)
+                    i = i + 1
+                else
+                    write(0, '(A)') 'Error: --tail requires service ID'
+                    stop 1
+                end if
             else if (trim(arg) == '--freeze') then
                 operation = 'sleep'
                 if (i+1 <= arg_count()) then
@@ -2381,6 +2391,17 @@ contains
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:GET:/services/$UN_ID/logs:" | sh -c "$UNSB_HMAC"); ', &
                 'R=$(UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X GET "$UN_API/services/$UN_ID/logs?all=true" ', &
+                ') || exit 1; printf "%s\n" "$R" | jq -r ".log // .logs // empty"'
+            call run_cli(full_cmd)
+        else if (trim(operation) == 'tail') then
+            if (len_trim(service_id) == 0) then
+                write(0, '(A)') 'Error: --tail requires service ID'
+                stop 1
+            end if
+            write(full_cmd, '(20A)') &
+                'TS=$(date +%s); ', &
+                'SIG=$(printf %s "$TS:GET:/services/$UN_ID/logs:" | sh -c "$UNSB_HMAC"); ', &
+                'R=$(UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X GET "$UN_API/services/$UN_ID/logs" ', &
                 ') || exit 1; printf "%s\n" "$R" | jq -r ".log // .logs // empty"'
             call run_cli(full_cmd)
         else if (trim(operation) == 'sleep' .and. len_trim(service_id) > 0) then
@@ -2673,7 +2694,7 @@ contains
                 'else echo "$RESP" | jq .; fi'
             call run_cli(full_cmd)
         else
-            write(0, '(A)') 'Error: Use --list, --info, --logs, --freeze, --unfreeze, --destroy, ' // &
+            write(0, '(A)') 'Error: Use --list, --info, --logs, --tail, --freeze, --unfreeze, --destroy, ' // &
                 '--lock, --unlock, --redeploy, --resize, --execute, --snapshot, ' // &
                 '--set-unfreeze-on-demand, --dump-bootstrap, --name, or env'
             stop 1

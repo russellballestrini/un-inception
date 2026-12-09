@@ -1110,13 +1110,15 @@ function service_redeploy(id, bootstrap, bootstrap_file, input_files    , timest
     print GREEN "Service redeployed: " id RESET
 }
 
-function service_logs(id, lines    , timestamp, signature, sig_input, sig_cmd, endpoint, sign_path) {
+function service_logs(id, lines, tail_mode    , timestamp, signature, sig_input, sig_cmd, endpoint, sign_path, cmd, line, response) {
     get_api_keys()
     endpoint = "/services/" path_id(id) "/logs"
-    if (lines != "") {
-        endpoint = endpoint "?lines=" lines
-    } else {
-        endpoint = endpoint "?all=true"
+    if (!tail_mode) {
+        if (lines != "") {
+            endpoint = endpoint "?lines=" lines
+        } else {
+            endpoint = endpoint "?all=true"
+        }
     }
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
@@ -1127,8 +1129,23 @@ function service_logs(id, lines    , timestamp, signature, sig_input, sig_cmd, e
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
     }
     cmd = CURL " -s " shq(API_BASE endpoint) " " auth_k(timestamp, signature)
-    while ((cmd | getline line) > 0) print line
+    response = ""
+    while ((cmd | getline line) > 0) {
+        if (response != "") response = response "\n"
+        response = response line
+    }
     close(cmd); http_check()
+    if (response ~ /"log"[ \t\r\n]*:[ \t\r\n]*"/) {
+        print json_str_field(response, "log")
+    } else if (response ~ /"logs"[ \t\r\n]*:[ \t\r\n]*"/) {
+        print json_str_field(response, "logs")
+    } else if (response != "") {
+        print response
+    }
+}
+
+function service_tail(id) {
+    service_logs(id, "", 1)
 }
 
 function service_execute(id, command    , timestamp, signature, sig_input, sig_cmd, endpoint, json, line, response, rc) {
@@ -3364,6 +3381,8 @@ function show_help() {
     print "       awk -f un.awk service --list"
     print "       awk -f un.awk service --create --name NAME [--ports PORTS] [--domains DOMAINS] [--type TYPE] [--bootstrap CMD] [-e KEY=VAL] [--env-file FILE] [-f FILE]..."
     print "       awk -f un.awk service --destroy ID"
+    print "       awk -f un.awk service --logs ID"
+    print "       awk -f un.awk service --tail ID"
     print "       awk -f un.awk service --resize ID -v VCPU"
     print "       awk -f un.awk service --execute ID CMD"
     print "       awk -f un.awk service --dump-bootstrap ID [--dump-file FILE]"
@@ -3409,6 +3428,8 @@ function show_help() {
     print "  --type TYPE        Service type for SRV records (minecraft, mumble, teamspeak, source, tcp, udp)"
     print "  --bootstrap CMD    Bootstrap command or script"
     print "  --destroy ID       Destroy service"
+    print "  --logs ID          Get all service logs"
+    print "  --tail ID          Get last 9000 lines of service logs"
     print "  --resize ID        Resize service (requires -v)"
     print "  --execute ID CMD   Execute command in service"
     print "  --dump-bootstrap ID    Dump bootstrap script from service"
@@ -3909,7 +3930,11 @@ END {
                 }
             }
             service_redeploy(redeploy_id, redeploy_bootstrap, redeploy_bootstrap_file, redeploy_input_files)
-        } else if (ARGC >= 4 && ARGV[2] == "--logs") {
+        } else if (ARGC >= 3 && ARGV[2] == "--logs") {
+            if (ARGC < 4 || ARGV[3] == "") {
+                print RED "Error: --logs requires a service ID" RESET > "/dev/stderr"
+                exit 1
+            }
             logs_id = ARGV[3]
             logs_lines = ""
             i = 4
@@ -3929,6 +3954,12 @@ END {
                 }
             }
             service_logs(logs_id, logs_lines)
+        } else if (ARGC >= 3 && ARGV[2] == "--tail") {
+            if (ARGC < 4 || ARGV[3] == "") {
+                print RED "Error: --tail requires a service ID" RESET > "/dev/stderr"
+                exit 1
+            }
+            service_tail(ARGV[3])
         } else if (ARGC >= 4 && ARGV[2] == "--resize") {
             # Parse -v/--vcpu for vcpu
             resize_id = ARGV[3]
@@ -4118,7 +4149,7 @@ END {
                 }
             }
         } else {
-            print "Usage: awk -f un.awk service --list|--create|--destroy ID|--execute ID CMD"
+            print "Usage: awk -f un.awk service --list|--create|--destroy ID|--logs ID|--tail ID|--execute ID CMD"
         }
         exit 0
     }

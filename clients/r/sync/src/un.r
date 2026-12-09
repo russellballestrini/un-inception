@@ -3322,7 +3322,13 @@ cmd_service <- function(args) {
     }
 
     if (!is.null(args$logs)) {
-        result <- api_request(paste0("/services/", validate_resource_id(args$logs), "/logs"), public_key, secret_key)
+        result <- api_request(paste0("/services/", validate_resource_id(args$logs), "/logs?all=true"), public_key, secret_key)
+        cat(if (!is.null(result$log)) result$log else if (!is.null(result$logs)) result$logs else "", "\n")
+        return()
+    }
+
+    if (!is.null(args$tail)) {
+        result <- api_request(paste0("/services/", validate_resource_id(args$tail), "/logs"), public_key, secret_key)
         cat(if (!is.null(result$log)) result$log else if (!is.null(result$logs)) result$logs else "", "\n")
         return()
     }
@@ -3608,7 +3614,7 @@ cmd_service <- function(args) {
         return()
     }
 
-    cat(sprintf("%sError: Use --name to create, or --list, --info, --logs, --execute ID CMD, --freeze, --unfreeze, --lock, --unlock, --destroy%s\n", RED, RESET), file = stderr())
+    cat(sprintf("%sError: Use --name to create, or --list, --info, --logs, --tail, --execute ID CMD, --freeze, --unfreeze, --lock, --unlock, --destroy%s\n", RED, RESET), file = stderr())
     quit(status = 1)
 }
 
@@ -3645,6 +3651,7 @@ parse_args <- function() {
         hot = FALSE,
         info = NULL,
         logs = NULL,
+        tail = NULL,
         execute_id = NULL,
         execute_cmd = NULL,
         sleep = NULL,
@@ -3825,6 +3832,9 @@ parse_args <- function() {
         } else if (arg == "--logs") {
             result$logs <- require_arg(args, i + 1, arg)
             i <- i + 2
+        } else if (arg == "--tail") {
+            result$tail <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg == "--execute") {
             result$execute_id <- require_arg(args, i + 1, arg)
             result$execute_cmd <- require_arg(args, i + 2, arg)
@@ -3998,6 +4008,11 @@ parse_args <- function() {
             cat("       un.r service env <action> <service_id> [options]\n", file = stderr())
             cat("       un.r snapshot [options]\n", file = stderr())
             cat("       un.r key [options]\n", file = stderr())
+            cat("\nService commands:\n", file = stderr())
+            cat("  --list              List services\n", file = stderr())
+            cat("  --info ID           Get service details\n", file = stderr())
+            cat("  --logs ID           Get all service logs\n", file = stderr())
+            cat("  --tail ID           Get last 9000 lines of service logs\n", file = stderr())
             cat("\nService env commands:\n", file = stderr())
             cat("  env status <id>     Show vault status\n", file = stderr())
             cat("  env set <id>        Set vault (-e KEY=VALUE or --env-file FILE)\n", file = stderr())
@@ -4060,6 +4075,11 @@ main <- function() {
         cat("  --os OS             Target OS: linux (default) or freebsd (execute, session, service)\n", file = stderr())
         cat("\nLanguages options:\n", file = stderr())
         cat("  --json              Output as JSON array\n", file = stderr())
+        cat("\nService commands:\n", file = stderr())
+        cat("  --list              List services\n", file = stderr())
+        cat("  --info ID           Get service details\n", file = stderr())
+        cat("  --logs ID           Get all service logs\n", file = stderr())
+        cat("  --tail ID           Get last 9000 lines of service logs\n", file = stderr())
         cat("\nService env commands:\n", file = stderr())
         cat("  env status <id>     Show vault status\n", file = stderr())
         cat("  env set <id>        Set vault (-e KEY=VALUE or --env-file FILE)\n", file = stderr())

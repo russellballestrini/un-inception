@@ -892,6 +892,18 @@
            ELSE IF WS-ARG2 = "--logs"
                ACCEPT WS-ID FROM ARGUMENT-VALUE
                PERFORM SERVICE-LOGS
+           ELSE IF WS-ARG2 = "--tail"
+               MOVE SPACES TO WS-ID
+               ACCEPT WS-ID FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE SPACES TO WS-ID
+               END-ACCEPT
+               IF WS-ID = SPACES
+                   DISPLAY "Error: --tail requires service ID"
+                       UPON SYSERR
+                   MOVE 1 TO RETURN-CODE
+                   STOP RUN
+               END-IF
+               PERFORM SERVICE-TAIL
            ELSE IF WS-ARG2 = "--freeze"
                ACCEPT WS-ID FROM ARGUMENT-VALUE
                PERFORM SERVICE-SLEEP
@@ -948,7 +960,7 @@
                PERFORM PARSE-SERVICE-CREATE-ARGS
                PERFORM SERVICE-CREATE
            ELSE
-               DISPLAY "Error: Use --list, --info, --logs, "
+               DISPLAY "Error: Use --list, --info, --logs, --tail, "
                    "--freeze, --unfreeze, --destroy, --lock, --unlock, "
                    "--snapshot, --redeploy, --execute, "
                    "--dump-bootstrap, --resize, "
@@ -1331,6 +1343,17 @@
                "SIG=$(printf %s ""$TS:GET:/services/$UN_ID/logs:"" | sh -c ""$UNSB_HMAC""); "
                "R=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" _ -X GET "
                """$UN_API/services/$UN_ID/logs?all=true"" "
+               ") || exit 1; printf '%s\n' ""$R"" | jq -r '.log // .logs // empty'"
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+
+           PERFORM RUN-SYSTEM-CMD.
+
+       SERVICE-TAIL.
+           STRING "TS=$(date +%s); "
+               "SIG=$(printf %s ""$TS:GET:/services/$UN_ID/logs:"" | sh -c ""$UNSB_HMAC""); "
+               "R=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" _ -X GET "
+               """$UN_API/services/$UN_ID/logs"" "
                ") || exit 1; printf '%s\n' ""$R"" | jq -r '.log // .logs // empty'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.

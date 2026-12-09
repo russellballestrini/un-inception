@@ -1482,7 +1482,7 @@ sub service-logs(Str $service-id, Bool :$all = False, Str :$public-key, Str :$se
     my $endpoint = "/services/{path-id($service-id)}/logs";
     $endpoint ~= "?all=true" if $all;
     my %result = api-request($endpoint, 'GET', :$public-key, :$secret-key);
-    return %result<log> // '';
+    return %result<log> // %result<logs> // '';
 }
 
 #| Execute command in a service
@@ -2496,6 +2496,7 @@ sub cmd-service(@args, Int :$account-index = -1) {
     my $list-mode = False;
     my $info-id = '';
     my $logs-id = '';
+    my $tail-id = '';
     my $execute-id = '';
     my $execute-cmd = '';
     my $dump-bootstrap-id = '';
@@ -2550,12 +2551,20 @@ sub cmd-service(@args, Int :$account-index = -1) {
                 $info-id = @args[$i];
             }
             when '--logs' {
-                if $i + 1 >= @args.elems {
+                if $i + 1 >= @args.elems || @args[$i + 1] eq '' {
                     note "{$RED}Error: --logs requires a service ID{$RESET}";
                     exit 1;
                 }
                 $i++;
                 $logs-id = @args[$i];
+            }
+            when '--tail' {
+                if $i + 1 >= @args.elems || @args[$i + 1] eq '' {
+                    note "{$RED}Error: --tail requires a service ID{$RESET}";
+                    exit 1;
+                }
+                $i++;
+                $tail-id = @args[$i];
             }
             when '--execute' {
                 if $i + 2 >= @args.elems {
@@ -2790,8 +2799,14 @@ sub cmd-service(@args, Int :$account-index = -1) {
     }
 
     if $logs-id {
-        my %result = api-request("/services/{cli-path-id($logs-id)}/logs", 'GET', :$public-key, :$secret-key);
-        say %result<log>;
+        my %result = api-request("/services/{cli-path-id($logs-id)}/logs?all=true", 'GET', :$public-key, :$secret-key);
+        say %result<log> // %result<logs> // '';
+        return;
+    }
+
+    if $tail-id {
+        my %result = api-request("/services/{cli-path-id($tail-id)}/logs", 'GET', :$public-key, :$secret-key);
+        say %result<log> // %result<logs> // '';
         return;
     }
 
@@ -3045,7 +3060,7 @@ sub cmd-service(@args, Int :$account-index = -1) {
         return;
     }
 
-    note "{$RED}Error: Specify --name to create a service, or use --list, --info, --logs, --execute ID CMD, --dump-bootstrap ID [FILE], etc.{$RESET}";
+    note "{$RED}Error: Specify --name to create a service, or use --list, --info, --logs, --tail, --execute ID CMD, --dump-bootstrap ID [FILE], etc.{$RESET}";
     exit 1;
 }
 
@@ -3941,6 +3956,8 @@ sub MAIN(*@args is copy) is export {
         note "  --json              Output as JSON array";
         note "";
         note "Service options:";
+        note "  --logs ID                   Get all service logs";
+        note "  --tail ID                   Get last 9000 lines of service logs";
         note "  --dump-bootstrap ID [FILE]  Dump bootstrap script from service";
         note "  --dump-file FILE            Output file path for --dump-bootstrap";
         note "";

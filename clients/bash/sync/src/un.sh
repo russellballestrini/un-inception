@@ -970,6 +970,12 @@ service_logs() {
     api_request "GET" "$endpoint" ""
 }
 
+service_tail() {
+    local service_id="$1"
+    _valid_id "$service_id" || return 1
+    api_request "GET" "/services/$service_id/logs" ""
+}
+
 service_execute() {
     local service_id="$1"
     _valid_id "$service_id" || return 1
@@ -2248,7 +2254,20 @@ cmd_service() {
             --unfreeze) action="unfreeze"; target="$2"; shift ;;
             --lock) action="lock"; target="$2"; shift ;;
             --unlock) action="unlock"; target="$2"; shift ;;
-            --logs) action="logs"; target="$2"; shift ;;
+            --logs)
+                if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+                    echo -e "${RED}Error: --logs requires a service ID${RESET}" >&2
+                    exit 1
+                fi
+                action="logs"; target="$2"; shift
+                ;;
+            --tail)
+                if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+                    echo -e "${RED}Error: --tail requires a service ID${RESET}" >&2
+                    exit 1
+                fi
+                action="tail"; target="$2"; shift
+                ;;
             --execute)
                 if [ $# -lt 3 ] || [ -z "$2" ] || [ -z "$3" ]; then
                     echo -e "${RED}Error: --execute requires service ID and command${RESET}" >&2
@@ -2394,6 +2413,11 @@ cmd_service() {
             result=$(service_logs "$target")
             echo "$result" | jq -r '.log // .logs // empty'
             ;;
+        tail)
+            local result
+            result=$(service_tail "$target")
+            echo "$result" | jq -r '.log // .logs // empty'
+            ;;
         execute)
             local result=""
             local rc=0
@@ -2491,7 +2515,7 @@ cmd_service() {
                 echo -e "${GREEN}Service created${RESET}"
                 echo "$result" | jq -r '"ID: \(.service_id // .id)\nName: \(.name)"'
             else
-                echo "Usage: bash un.sh service --list|--info ID|--destroy ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--redeploy ID|--resize ID -v N|--name NAME" >&2
+                echo "Usage: bash un.sh service --list|--info ID|--destroy ID|--logs ID|--tail ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--redeploy ID|--resize ID -v N|--name NAME" >&2
                 exit 1
             fi
             ;;
@@ -2740,6 +2764,7 @@ Service options:
   --lock ID     Lock service
   --unlock ID   Unlock service
   --logs ID     Get service logs
+  --tail ID     Get last 9000 lines of service logs
   --execute ID CMD      Execute command in service
   --dump-bootstrap ID [FILE]  Dump bootstrap script from service
   --dump-file FILE            Output file path for --dump-bootstrap
