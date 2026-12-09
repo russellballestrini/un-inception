@@ -572,6 +572,11 @@ let cli_os : string option ref = ref None
 (** --domains a.com,b.com for `service` create -> "custom_domains":[...] *)
 let cli_service_domains : string option ref = ref None
 
+(** `service --fork ID [--no-start] [--json]` CLI state *)
+let cli_fork_id : string option ref = ref None
+let cli_fork_no_start : bool ref = ref false
+let cli_fork_json : bool ref = ref false
+
 (** `session|service --snapshot ID [--snapshot-name N] [--hot]`: live
     snapshot creation; --hot sends "hot": true (no freeze while snapshotting) *)
 let cli_snapshot_id : string option ref = ref None
@@ -1723,6 +1728,37 @@ let service_set_show_freeze_page ?public_key ?secret_key service_id enabled =
   let (_, response) = curl_request ~config:auth_headers ~data:json
     (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ endpoint))) in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
+
+(** Fork an existing service (POST /services/:id/fork) *)
+let service_fork ?public_key ?secret_key service_id ?name ?ports ?vcpu ?network ?start () =
+  let sid = validate_resource_id service_id in
+  let parts = ref [] in
+  (match name with
+   | Some n when n <> "" ->
+     parts := Printf.sprintf "\"name\":\"%s\"" (escape_json n) :: !parts
+   | _ -> ());
+  (match ports with
+   | Some p ->
+     parts := Printf.sprintf "\"ports\":[%s]" (validate_ports p) :: !parts
+   | None -> ());
+  (match vcpu with
+   | Some v ->
+     if v < 1 || v > 8 then
+       invalid_arg (Printf.sprintf "Invalid vcpu: %d (expected integer 1-8)" v);
+     parts := Printf.sprintf "\"vcpu\":%d" v :: !parts
+   | None -> ());
+  (match network with
+   | Some net when net <> "" ->
+     if net <> "zerotrust" && net <> "semitrusted" then
+       invalid_arg (Printf.sprintf "Invalid network_mode: %s (expected zerotrust or semitrusted)" net);
+     parts := Printf.sprintf "\"network_mode\":\"%s\"" net :: !parts
+   | _ -> ());
+  (match start with
+   | Some b ->
+     parts := Printf.sprintf "\"start\":%s" (if b then "true" else "false") :: !parts
+   | None -> ());
+  let json = "{" ^ String.concat "," (List.rev !parts) ^ "}" in
+  api_post ?public_key ?secret_key (Printf.sprintf "/services/%s/fork" sid) json
 
 (** Redeploy a service *)
 let service_redeploy ?public_key ?secret_key service_id ?bootstrap () =
@@ -2987,6 +3023,52 @@ let set_service_domains service_id wire_key domains_raw =
     (Printf.sprintf " -X PUT %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ endpoint))) in
   Printf.printf "%s\n" body
 
+let cli_service_fork sid name ports vcpu network no_start as_json =
+  let safe_sid = cli_resource_id sid in
+  let parts = ref [] in
+  (match name with
+   | Some n when n <> "" ->
+     parts := Printf.sprintf "\"name\":\"%s\"" (escape_json n) :: !parts
+   | _ -> ());
+  (match ports with
+   | Some p ->
+     parts := Printf.sprintf "\"ports\":[%s]" (cli_ports p) :: !parts
+   | None -> ());
+  (match vcpu with
+   | Some v ->
+     if v < 1 || v > 8 then begin
+       Printf.fprintf stderr "%sError: invalid --vcpu '%d' (expected integer 1-8)%s\n" red v reset;
+       exit 1
+     end;
+     parts := Printf.sprintf "\"vcpu\":%d" v :: !parts
+   | None -> ());
+  (match network with
+   | Some net when net <> "" ->
+     if net <> "zerotrust" && net <> "semitrusted" then begin
+       Printf.fprintf stderr "%sError: invalid --network '%s' (expected zerotrust or semitrusted)%s\n" red net reset;
+       exit 1
+     end;
+     parts := Printf.sprintf "\"network_mode\":\"%s\"" net :: !parts
+   | _ -> ());
+  if no_start then
+    parts := "\"start\":false" :: !parts;
+  let json = "{" ^ String.concat "," (List.rev !parts) ^ "}" in
+  let api_key = get_api_key () in
+  let response = curl_post api_key ("/services/" ^ safe_sid ^ "/fork") json in
+  if as_json then
+    Printf.printf "%s\n" response
+  else begin
+    let new_id = match extract_json_value response "id" with
+      | Some v -> unescape_json v
+      | None -> (match extract_json_value response "service_id" with Some v -> unescape_json v | None -> "")
+    in
+    Printf.printf "%sService forked: %s%s\n" green new_id reset;
+    (match extract_json_value response "name" with Some v -> Printf.printf "Name: %s\n" (unescape_json v) | None -> ());
+    (match extract_json_value response "forked_from" with Some v -> Printf.printf "Forked from: %s\n" (unescape_json v) | None -> ());
+    (match extract_json_value response "url" with Some v -> Printf.printf "URL: %s\n" (unescape_json v) | None -> ());
+    (match extract_json_value response "status" with Some v -> Printf.printf "Status: %s\n" (unescape_json v) | None -> ())
+  end
+
 (* Service command *)
 let service_command action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand input_files envs env_file =
   let api_key = get_api_key () in
@@ -4002,7 +4084,7 @@ let main () =
     Printf.printf "  --account N    Use accounts.csv row N (bypasses env vars)\n";
     Printf.printf "  --os OS        Target OS: linux (default) or freebsd (execute, session, service)\n\n";
     Printf.printf "Session options: --list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --tmux, --screen, --snapshot ID\n";
-    Printf.printf "Service options: --list, --info ID, --logs ID, --tail ID, --name, --ports, --domains, --add-domain ID, --remove-domain ID, --set-domains ID, --show-freeze-page ID, --no-show-freeze-page ID, --auto-unfreeze ID, --no-auto-unfreeze ID, --bootstrap, --bootstrap-file, --dump-bootstrap ID [FILE], --dump-file FILE, -e KEY=VALUE, --env-file FILE\n";
+    Printf.printf "Service options: --list, --info ID, --logs ID, --tail ID, --name, --ports, --domains, --add-domain ID, --remove-domain ID, --set-domains ID, --show-freeze-page ID, --no-show-freeze-page ID, --auto-unfreeze ID, --no-auto-unfreeze ID, --fork ID [--name NAME] [--ports PORTS] [-v|--vcpu N] [-n|--network MODE] [--no-start] [--json], --bootstrap, --bootstrap-file, --dump-bootstrap ID [FILE], --dump-file FILE, -e KEY=VALUE, --env-file FILE\n";
     Printf.printf "Service env commands: status, set, export, delete\n";
     Printf.printf "Image options: --list, --owned, --shared, --public, --info ID, --delete ID,\n";
     Printf.printf "               --lock ID, --unlock ID, --publish ID --source-type TYPE,\n";
@@ -4087,19 +4169,27 @@ let main () =
     let envs = parse_envs [] rest in
     let rec parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file = function
       | [] ->
-        (match !cli_snapshot_id with
-         | Some id -> cli_snapshot_create "service" id
+        if !cli_fork_no_start && !cli_fork_id = None then begin
+          Printf.fprintf stderr "%sError: --no-start applies to --fork%s\n" red reset;
+          exit 1
+        end;
+        (match !cli_fork_id with
+         | Some fid ->
+           cli_service_fork fid name ports vcpu network !cli_fork_no_start !cli_fork_json
          | None ->
-           if (action = "add_domain" || action = "remove_domain" || action = "set_domains") && !cli_service_domains = None then begin
-             let flag = match action with
-               | "add_domain" -> "--add-domain"
-               | "remove_domain" -> "--remove-domain"
-               | _ -> "--set-domains"
-             in
-             Printf.fprintf stderr "%sError: --domains required with %s%s\n" red flag reset;
-             exit 1
-           end;
-           service_command action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand input_files envs env_file)
+           (match !cli_snapshot_id with
+            | Some id -> cli_snapshot_create "service" id
+            | None ->
+              if (action = "add_domain" || action = "remove_domain" || action = "set_domains") && !cli_service_domains = None then begin
+                let flag = match action with
+                  | "add_domain" -> "--add-domain"
+                  | "remove_domain" -> "--remove-domain"
+                  | _ -> "--set-domains"
+                in
+                Printf.fprintf stderr "%sError: --domains required with %s%s\n" red flag reset;
+                exit 1
+              end;
+              service_command action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand input_files envs env_file))
       | "--snapshot" :: id :: rest -> cli_snapshot_id := Some id; parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--snapshot-name" :: n :: rest -> cli_snapshot_name := Some n; parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--hot" :: rest -> cli_snapshot_hot := true; parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
@@ -4200,6 +4290,18 @@ let main () =
       | "--no-auto-unfreeze" :: _ ->
         Printf.fprintf stderr "%sError: --no-auto-unfreeze requires a service ID%s\n" red reset;
         exit 1
+      | "--fork" :: id :: rest when String.length id > 0 && id.[0] <> '-' ->
+        cli_fork_id := Some id;
+        parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--fork" :: _ ->
+        Printf.fprintf stderr "%sError: --fork requires a service ID%s\n" red reset;
+        exit 1
+      | "--no-start" :: rest ->
+        cli_fork_no_start := true;
+        parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--json" :: rest ->
+        cli_fork_json := true;
+        parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | ("-e" | "--env") :: _ :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest (* skip -e/--env, already parsed *)
       | ("-f" | "--file" | "-F" | "--file-path") :: _ :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest (* skip file flags, already parsed *)
       | _ :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest

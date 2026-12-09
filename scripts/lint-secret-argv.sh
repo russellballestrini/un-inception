@@ -2579,7 +2579,7 @@ if [ -f clients/javascript/async/src/un_async.js ]; then
 "
     awk '
         !in_hs && /^async function handleService\(/ { in_hs = 1 }
-        in_hs && !on && /if \(opts\.name\)/ { on = 1; d = 0; seen = 0 }
+        in_hs && !on && /^  if \(opts\.name\) \{/ { on = 1; d = 0; seen = 0 }
         on {
             print
             t = $0; o = gsub(/\{/, "", t); t = $0; c = gsub(/\}/, "", t)
@@ -8430,6 +8430,131 @@ w67_forbid_line clients/forth/sync/src/un.forth 'Error: --no-auto-unfreeze requi
 if [ -n "$w67_reg_hits" ]; then
     echo "FAIL: existing-SDK service freeze/wake toggle regression guard failed (Wave 67-3)"
     printf '%s' "$w67_reg_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 68-1: 51/51 primary SDK parity for service fork CLI & wire contract
+# (--fork ID, --no-start, /fork route, start wire key, POST HTTP method).
+w68_fork_parity_hits=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    w68_res=$(awk '
+        function is_comment(s) {
+            return (s ~ /^[[:space:]]*(#|\/\/|\/\*|\*|--([[:space:]]|$|-)|;|%|!|\*>|\(\*|\\[[:space:]])/ && s !~ /^[[:space:]]*%[A-Za-z_][A-Za-z0-9_-]*</)
+        }
+        {
+            if (is_comment($0)) next
+            if ($0 ~ /(^|[^A-Za-z0-9_-])--fork([^A-Za-z0-9_-]|$)/) has_fork = 1
+            if ($0 ~ /--no-start([^A-Za-z0-9_-]|$)/) has_no_start = 1
+            if ($0 ~ /\/fork([^A-Za-z0-9_-]|$)/) has_ep = 1
+            if ($0 ~ /"start"|'\''start'\''|:start([^A-Za-z0-9_]|$)|\\"start\\"|\{start:|<start>|\{start\}|\.start[[:space:]]*=/) has_start_wire = 1
+            if ($0 ~ /([[:space:]"'\''(:.-]|^)POST([^A-Za-z0-9_]|$)|MethodPost|HttpMethod\.Post|Method::POST|Post\(/) has_post = 1
+        }
+        END {
+            miss = ""
+            if (!has_fork) miss = "--fork"
+            if (!has_no_start) miss = (miss != "" ? miss ", " : "") "--no-start"
+            if (!has_ep) miss = (miss != "" ? miss ", " : "") "/fork"
+            if (!has_start_wire) miss = (miss != "" ? miss ", " : "") "start"
+            if (!has_post) miss = (miss != "" ? miss ", " : "") "POST"
+            if (miss != "") print FILENAME ": missing " miss
+        }
+    ' "$f" 2>/dev/null)
+    [ -n "$w68_res" ] && w68_fork_parity_hits="${w68_fork_parity_hits}${w68_res}
+"
+done
+if [ -n "$w68_fork_parity_hits" ]; then
+    echo "FAIL: primary SDK missing service fork CLI/wire parity (Wave 68-1)"
+    printf '%s' "$w68_fork_parity_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 68-2: service fork wire route & HTTP method gate.
+# Forbid dead fork routes (/services/fork without :id, /fork/service)
+# and forbid GET/PUT/PATCH/DELETE near any /services/.../fork request line.
+w68_wire_hits=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    w68_wres=$(awk '
+        function is_comment(s) {
+            return (s ~ /^[[:space:]]*(#|\/\/|\/\*|\*|--([[:space:]]|$|-)|;|%|!|\*>|\(\*|\\[[:space:]])/ && s !~ /^[[:space:]]*%[A-Za-z_][A-Za-z0-9_-]*</)
+        }
+        function has_post(s) {
+            return (s ~ /([[:space:]"'\''(:.-]|^)POST([^A-Za-z0-9_]|$)|MethodPost|HttpMethod\.Post|Method::POST|Post\(|curl[-_]post([^A-Za-z0-9_-]|$)|curlPost|api[-_]post|apiPost|api_request_post/)
+        }
+        function has_bad_method(s) {
+            return (s ~ /-X[[:space:]]+(GET|PUT|PATCH|DELETE)([^A-Za-z0-9_]|$)/ \
+                || s ~ /["'\''](GET|PUT|PATCH|DELETE)["'\'']/ \
+                || s ~ /:(GET|PUT|PATCH|DELETE):\/services\/.*\/fork/ \
+                || s ~ /HttpMethod\.(Get|Put|Patch|Delete)|Method::(GET|PUT|PATCH|DELETE)|Method(Get|Put|Patch|Delete)/ \
+                || s ~ /(curl_get|curl_put|curl_patch|curl_delete|curlGet|curlPut|curlPatch|curlDelete|curl-get|curl-put|curl-patch|curl-delete|api_get|api_put|api_patch|api_delete|apiGet|apiPut|apiPatch|apiDelete|api_request_get|api_request_put|api_request_patch|api_request_delete)([^A-Za-z0-9_-]|$)/)
+        }
+        function has_other_route(s) {
+            return (s ~ /\/(env|domains|freeze|unfreeze|redeploy|resize|snapshot|lock|unlock|execute|logs|cron)([^A-Za-z0-9_-]|$)/ \
+                || s ~ /\/(sessions|jobs|images|snapshots)\//)
+        }
+        {
+            if (is_comment($0)) next
+            N[++n] = $0; LN[n] = NR
+            if ($0 ~ /\/services\/fork([^A-Za-z0-9_-]|$)/ || $0 ~ /\/fork\/service([^A-Za-z0-9_-]|$)/) {
+                print FILENAME ":" NR ": dead service fork route (must use POST /services/:id/fork)"
+            }
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                line = N[i]
+                if (line !~ /\/fork([^A-Za-z0-9_-]|$)/) continue
+                if (line !~ /\/services\//) continue
+                if (has_post(line)) continue
+                if (!has_other_route(line) && has_bad_method(line)) {
+                    print FILENAME ":" LN[i] ": /services/.../fork request uses non-POST HTTP method"
+                    continue
+                }
+                lo = (i - 1 > 1 ? i - 1 : 1)
+                hi = (i + 2 < n ? i + 2 : n)
+                for (j = lo; j <= hi; j++) {
+                    if (j == i) continue
+                    if (N[j] ~ /^[[:space:]]*(def |defp |fn |func |function |public |private |static |let |proc |subroutine |defn |else[[:space:]]+if)/) break
+                    if (has_other_route(N[j])) continue
+                    if (N[j] ~ /\/services\// && N[j] !~ /\/fork([^A-Za-z0-9_-]|$)/) continue
+                    if (has_post(N[j])) break
+                    if (has_bad_method(N[j])) {
+                        print FILENAME ":" LN[j] ": /services/.../fork request uses non-POST HTTP method near line " LN[i]
+                        break
+                    }
+                }
+            }
+        }
+    ' "$f" 2>/dev/null)
+    [ -n "$w68_wres" ] && w68_wire_hits="${w68_wire_hits}${w68_wres}
+"
+done
+if [ -n "$w68_wire_hits" ]; then
+    echo "FAIL: service fork uses dead route or non-POST HTTP method (Wave 68-2)"
+    printf '%s' "$w68_wire_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 68-3: existing-SDK regression guards for service fork CLI & port parsing.
+w68_reg_hits=""
+w68_forbid_line() {
+    local file="$1" pat="$2" cmt="$3"
+    [ -f "$file" ] || return 0
+    local hit
+    hit=$(grep -nHF -- "$pat" "$file" 2>/dev/null | grep -vE -- "$cmt" || true)
+    [ -n "$hit" ] && w68_reg_hits="${w68_reg_hits}${hit}
+"
+}
+w68_forbid_line clients/c/src/un.c 'strcmp(argv[i], "--fork") == 0 && i + 1 < argc' '^[^:]+:[0-9]+:[[:space:]]*(//|/?\*)'
+w68_forbid_line clients/javascript/sync/src/un.js "String(ports).split(',').map((p) => p.trim()).filter((p) => p !== '')" '^[^:]+:[0-9]+:[[:space:]]*(//|/?\*)'
+w68_forbid_line clients/javascript/async/src/un_async.js "String(ports).split(',').map((p) => p.trim()).filter((p) => p !== '')" '^[^:]+:[0-9]+:[[:space:]]*(//|/?\*)'
+w68_forbid_line clients/php/sync/src/un.php "array_filter(array_map('trim', explode(',', (string)\$ports))" '^[^:]+:[0-9]+:[[:space:]]*(//|#|/?\*)'
+w68_forbid_line clients/php/async/src/UnsandboxAsync.php "array_filter(array_map('trim', explode(',', (string)\$ports))" '^[^:]+:[0-9]+:[[:space:]]*(//|#|/?\*)'
+w68_forbid_line clients/ruby/sync/src/un.rb "ports.to_s.split(',').map(&:strip).reject(&:empty?)" '^[^:]+:[0-9]+:[[:space:]]*#'
+w68_forbid_line clients/ruby/async/src/un_async.rb "ports.to_s.split(',').map(&:strip).reject(&:empty?)" '^[^:]+:[0-9]+:[[:space:]]*#'
+if [ -n "$w68_reg_hits" ]; then
+    echo "FAIL: existing-SDK service fork regression guard failed (Wave 68-3)"
+    printf '%s' "$w68_reg_hits" | sed 's/^/    /' | cut -c1-200
     fail=1
 fi
 

@@ -1071,6 +1071,55 @@ service_resize() {
     api_request "PATCH" "/services/$service_id" "{\"vcpu\":$vcpu}"
 }
 
+service_fork() {
+    local service_id="$1"
+    local name="${2:-}"
+    local ports="${3:-}"
+    local vcpu="${4:-}"
+    local network="${5:-}"
+    local start="${6:-}"
+    _valid_id "$service_id" || return 1
+
+    local body="{}"
+    if [ -n "$name" ]; then
+        body=$(printf '%s' "$body" | jq -c --arg n "$name" '. + {name: $n}')
+    fi
+    if [ -n "$ports" ]; then
+        local ports_json
+        ports_json=$(_ports_json_array "$ports") || return 1
+        body=$(printf '%s' "$body" | jq -c --argjson p "$ports_json" '. + {ports: $p}')
+    fi
+    if [ -n "$vcpu" ]; then
+        _valid_vcpu "$vcpu" || return 1
+        body=$(printf '%s' "$body" | jq -c --argjson v "$vcpu" '. + {vcpu: $v}')
+    fi
+    if [ -n "$network" ]; then
+        case "$network" in
+            zerotrust|semitrusted)
+                body=$(printf '%s' "$body" | jq -c --arg net "$network" '. + {network_mode: $net}')
+                ;;
+            *)
+                set_error "Invalid network mode: $network"
+                echo -e "${RED}Error: network must be zerotrust or semitrusted (got '$network')${RESET}" >&2
+                return 1
+                ;;
+        esac
+    fi
+    if [ -n "$start" ]; then
+        case "$start" in
+            true|false)
+                body=$(printf '%s' "$body" | jq -c --argjson s "$start" '. + {start: $s}')
+                ;;
+            *)
+                set_error "Invalid start value: $start"
+                echo -e "${RED}Error: start must be true or false (got '$start')${RESET}" >&2
+                return 1
+                ;;
+        esac
+    fi
+    api_request "POST" "/services/$service_id/fork" "$body"
+}
+
 # ============================================================================
 # Snapshot Functions (9)
 # ============================================================================
@@ -2274,6 +2323,7 @@ cmd_service() {
     local target=""
     local name=""
     local ports=""
+    local ports_set=0
     local bootstrap=""
     local bootstrap_file=""
     local domains=""
@@ -2281,6 +2331,8 @@ cmd_service() {
     local service_type=""
     local snapshot_name=""
     local hot="false"
+    local fork_no_start=0
+    local service_json=0
     local svc_vcpu=""
     local svc_network=""
     local svc_unfreeze=""
@@ -2300,6 +2352,15 @@ cmd_service() {
             --snapshot) action="snapshot"; target="$2"; shift ;;
             --snapshot-name) snapshot_name="$2"; shift ;;
             --hot) hot="true" ;;
+            --fork)
+                if [ $# -lt 2 ] || [ -z "${2:-}" ] || [[ "$2" == -* ]]; then
+                    echo -e "${RED}Error: --fork requires a service ID${RESET}" >&2
+                    exit 2
+                fi
+                action="fork"; target="$2"; shift
+                ;;
+            --no-start) fork_no_start=1 ;;
+            --json) service_json=1 ;;
             --info) action="info"; target="$2"; shift ;;
             --destroy) action="destroy"; target="$2"; shift ;;
             --freeze) action="freeze"; target="$2"; shift ;;
@@ -2431,7 +2492,13 @@ cmd_service() {
                 action="set-unfreeze-on-demand"; target="$2"; uod_enabled="false"; shift
                 ;;
             --name) name="$2"; shift ;;
-            --ports) ports="$2"; shift ;;
+            --ports)
+                if [ $# -lt 2 ]; then
+                    echo -e "${RED}Error: --ports requires a value${RESET}" >&2
+                    exit 2
+                fi
+                ports="$2"; ports_set=1; shift
+                ;;
             --domains)
                 if [ $# -lt 2 ]; then
                     echo -e "${RED}Error: --domains requires a value${RESET}" >&2
@@ -2463,6 +2530,11 @@ cmd_service() {
         esac
         shift
     done
+
+    if [ "$fork_no_start" -eq 1 ] && [ "$action" != "fork" ]; then
+        echo -e "${RED}Error: --no-start applies to --fork${RESET}" >&2
+        exit 2
+    fi
 
     # Build input_files JSON from -f args
     local input_files_json=""
@@ -2677,6 +2749,33 @@ cmd_service() {
             echo -e "${GREEN}Snapshot created${RESET}"
             echo "$result" | jq -r '"ID: \(.snapshot_id // .id)"'
             ;;
+        fork)
+            if [ "$ports_set" -eq 1 ] && [ -z "$ports" ]; then
+                echo -e "${RED}Error: invalid ports '' (expected comma-separated integers 1-65535)${RESET}" >&2
+                exit 2
+            fi
+            local fork_start=""
+            if [ "$fork_no_start" -eq 1 ]; then
+                fork_start="false"
+            fi
+            local result
+            result=$(service_fork "$target" "$name" "$ports" "$svc_vcpu" "$svc_network" "$fork_start") || exit 1
+            if [ "$service_json" -eq 1 ]; then
+                printf '%s\n' "$result"
+            else
+                echo -e "${GREEN}Service forked${RESET}"
+                printf '%s' "$result" | jq -r --arg src "$target" '
+                    (.service // .) as $s |
+                    [
+                        (if ($s.id // $s.service_id // "") != "" then "Service ID: \($s.id // $s.service_id)" else empty end),
+                        (if ($s.name // "") != "" then "Name: \($s.name)" else empty end),
+                        "Forked from: \($s.forked_from // .forked_from // $src)",
+                        (if ($s.state // $s.status // "") != "" then "State: \($s.state // $s.status)" else empty end),
+                        (if ($s.url // "") != "" then "URL: \($s.url)" else empty end),
+                        (if ($s.fork_ms // .fork_ms) != null then "Fork time: \($s.fork_ms // .fork_ms) ms" else empty end)
+                    ] | .[]'
+            fi
+            ;;
         *)
             if [ -n "$name" ]; then
                 if [ -n "$svc_vcpu" ]; then
@@ -2690,7 +2789,7 @@ cmd_service() {
                 echo -e "${GREEN}Service created${RESET}"
                 echo "$result" | jq -r '"ID: \(.service_id // .id)\nName: \(.name)"'
             else
-                echo "Usage: bash un.sh service --list|--info ID|--destroy ID|--add-domain ID --domains D|--remove-domain ID --domains D|--set-domains ID --domains D|--logs ID|--tail ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--redeploy ID|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--show-freeze-page ID|--no-show-freeze-page ID|--auto-unfreeze ID|--no-auto-unfreeze ID|--name NAME [--unfreeze-on-demand]" >&2
+                echo "Usage: bash un.sh service --list|--info ID|--destroy ID|--add-domain ID --domains D|--remove-domain ID --domains D|--set-domains ID --domains D|--logs ID|--tail ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--redeploy ID|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--show-freeze-page ID|--no-show-freeze-page ID|--auto-unfreeze ID|--no-auto-unfreeze ID|--fork ID [--name NAME] [--ports P] [-v N] [-n MODE] [--no-start] [--json]|--name NAME [--unfreeze-on-demand]" >&2
                 exit 1
             fi
             ;;
@@ -2936,6 +3035,9 @@ Service options:
   --info ID     Get service details
   --destroy ID  Destroy service
   --snapshot ID Create snapshot of service (with --snapshot-name, --hot)
+  --fork ID     Fork service into a new service (--name, --ports, -v, -n, --no-start, --json)
+  --no-start    Create forked service without starting it (with --fork)
+  --json        Output raw JSON response (with --fork)
   --freeze ID   Freeze service
   --unfreeze ID Unfreeze service
   --lock ID     Lock service

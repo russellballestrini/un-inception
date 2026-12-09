@@ -621,6 +621,92 @@ defmodule Un do
   end
 
   @doc """
+  Fork an existing service (POST /services/:id/fork).
+
+  Options: `:name`, `:ports` (list of integers or comma-separated string),
+  `:vcpu` (1..8), `:network_mode` (or `:network`, "zerotrust" | "semitrusted"),
+  `:start` (boolean; false creates without starting).
+  Omitted options inherit from the source service.
+  """
+  @spec service_fork(String.t(), keyword()) :: String.t()
+  def service_fork(service_id, opts \\ []) do
+    sid = validate_resource_id!(service_id)
+    parts = []
+
+    parts =
+      case Keyword.get(opts, :name) do
+        nil -> parts
+        "" -> parts
+        name when is_binary(name) -> parts ++ ["\"name\":\"#{escape_json(name)}\""]
+        other -> raise ArgumentError, "invalid name #{inspect(other)}"
+      end
+
+    parts =
+      case Keyword.get(opts, :ports) do
+        nil ->
+          parts
+
+        ports ->
+          parts ++ ["\"ports\":[#{validate_fork_ports!(ports)}]"]
+      end
+
+    parts =
+      case Keyword.get(opts, :vcpu) do
+        nil ->
+          parts
+
+        v when is_integer(v) and v >= 1 and v <= 8 ->
+          parts ++ ["\"vcpu\":#{v}"]
+
+        other ->
+          raise ArgumentError, "invalid vcpu #{inspect(other)} (expected integer 1-8)"
+      end
+
+    network = Keyword.get(opts, :network_mode, Keyword.get(opts, :network))
+
+    parts =
+      case network do
+        nil -> parts
+        "" -> parts
+        nm when nm in ["zerotrust", "semitrusted"] -> parts ++ ["\"network_mode\":\"#{nm}\""]
+        other -> raise ArgumentError, "invalid network_mode #{inspect(other)} (expected zerotrust or semitrusted)"
+      end
+
+    parts =
+      case Keyword.get(opts, :start) do
+        nil -> parts
+        true -> parts ++ ["\"start\":true"]
+        false -> parts ++ ["\"start\":false"]
+        other -> raise ArgumentError, "invalid start #{inspect(other)} (expected true or false)"
+      end
+
+    json = "{#{Enum.join(parts, ",")}}"
+    api_post("/services/#{sid}/fork", json, opts)
+  end
+
+  defp validate_fork_ports!(ports) do
+    tokens =
+      case ports do
+        l when is_list(l) -> Enum.map(l, &to_string/1)
+        p when is_binary(p) -> String.split(p, ",")
+        other -> raise ArgumentError, "invalid ports #{inspect(other)}"
+      end
+      |> Enum.map(&String.trim/1)
+
+    valid =
+      tokens != [] and
+        Enum.all?(tokens, fn t ->
+          Regex.match?(~r/\A[0-9]{1,5}\z/, t) and String.to_integer(t) in 1..65535
+        end)
+
+    if valid do
+      tokens |> Enum.map(&Integer.to_string(String.to_integer(&1))) |> Enum.join(",")
+    else
+      raise ArgumentError, "invalid ports #{inspect(ports)} (expected comma-separated integers 1-65535)"
+    end
+  end
+
+  @doc """
   Redeploy a service with optional new bootstrap.
   """
   @spec service_redeploy(String.t(), String.t() | nil, keyword()) :: boolean()
@@ -1752,7 +1838,21 @@ defmodule Un do
 
   defp dispatch([]), do: print_usage()
   defp dispatch(["session" | rest]), do: session_command(rest)
-  defp dispatch(["service" | rest]), do: service_command(rest)
+  defp dispatch(["service" | rest]) do
+    has_fork = Enum.any?(rest, &(&1 == "--fork" or String.starts_with?(&1, "--fork=")))
+    has_no_start = "--no-start" in rest
+
+    if has_no_start and not has_fork do
+      IO.puts(:stderr, "#{@red}Error: --no-start applies to --fork#{@reset}")
+      System.halt(1)
+    end
+
+    if has_fork do
+      handle_service_fork(rest)
+    else
+      service_command(rest)
+    end
+  end
   defp dispatch(["snapshot" | rest]), do: snapshot_command(rest)
   defp dispatch(["image" | rest]), do: image_command(rest)
   defp dispatch(["key" | rest]), do: key_command(rest)
@@ -1829,6 +1929,7 @@ defmodule Un do
     IO.puts("                --add-domain ID --domains DOMAINS, --remove-domain ID --domains DOMAINS, --set-domains ID --domains DOMAINS")
     IO.puts("                --unfreeze-on-demand, --set-unfreeze-on-demand ID true|false")
     IO.puts("                --show-freeze-page ID, --no-show-freeze-page ID, --auto-unfreeze ID, --no-auto-unfreeze ID")
+    IO.puts("                --fork ID [--name NAME] [--ports PORTS] [-v|--vcpu N] [-n|--network MODE] [--no-start] [--json]")
     IO.puts("Service env commands: status, set, export, delete")
     IO.puts("Snapshot options: --list, --info ID, --delete ID, --restore ID, --lock ID, --unlock ID, --clone ID --type TYPE")
     IO.puts("Image options: --list, --info ID, --delete ID, --lock ID, --unlock ID,")
@@ -2708,6 +2809,163 @@ defmodule Un do
           end
         end
     end
+  end
+
+  defp handle_service_fork(args) do
+    opts = parse_service_fork_args(args, %{
+      fork_id: nil,
+      name: nil,
+      ports: nil,
+      vcpu: nil,
+      network: nil,
+      no_start: false,
+      json: false
+    })
+
+    service_id = opts.fork_id
+
+    if is_nil(service_id) or service_id == "" or String.starts_with?(service_id, "-") do
+      IO.puts(:stderr, "#{@red}Error: --fork requires a service ID#{@reset}")
+      System.halt(1)
+    end
+
+    sid = cli_resource_id(service_id)
+    parts = []
+
+    parts =
+      if opts.name && opts.name != "" do
+        parts ++ ["\"name\":\"#{escape_json(opts.name)}\""]
+      else
+        parts
+      end
+
+    parts =
+      if not is_nil(opts.ports) do
+        parts ++ ["\"ports\":[#{ports_json_list(opts.ports)}]"]
+      else
+        parts
+      end
+
+    parts =
+      if not is_nil(opts.vcpu) do
+        case Integer.parse(to_string(opts.vcpu)) do
+          {n, ""} when n >= 1 and n <= 8 ->
+            parts ++ ["\"vcpu\":#{n}"]
+
+          _ ->
+            IO.puts(:stderr, "#{@red}Error: invalid --vcpu '#{opts.vcpu}' (expected integer 1-8)#{@reset}")
+            System.halt(1)
+        end
+      else
+        parts
+      end
+
+    parts =
+      if not is_nil(opts.network) and opts.network != "" do
+        if opts.network in ["zerotrust", "semitrusted"] do
+          parts ++ ["\"network_mode\":\"#{opts.network}\""]
+        else
+          IO.puts(:stderr, "#{@red}Error: invalid --network '#{opts.network}' (expected zerotrust or semitrusted)#{@reset}")
+          System.halt(1)
+        end
+      else
+        parts
+      end
+
+    parts =
+      if opts.no_start do
+        parts ++ ["\"start\":false"]
+      else
+        parts
+      end
+
+    json = "{#{Enum.join(parts, ",")}}"
+    api_key = get_api_key()
+    response = curl_post(api_key, "/services/#{sid}/fork", json)
+
+    if opts.json do
+      IO.puts(response)
+    else
+      new_id = extract_json_value(response, "id") || extract_json_value(response, "service_id") || ""
+      new_name = extract_json_value(response, "name")
+      forked_from = extract_json_value(response, "forked_from")
+      url = extract_json_value(response, "url")
+      status = extract_json_value(response, "status")
+      IO.puts("#{@green}Service forked: #{new_id}#{@reset}")
+      if new_name, do: IO.puts("Name: #{new_name}")
+      if forked_from, do: IO.puts("Forked from: #{forked_from}")
+      if url, do: IO.puts("URL: #{url}")
+      if status, do: IO.puts("Status: #{status}")
+    end
+  end
+
+  defp parse_service_fork_args([], acc), do: acc
+
+  defp parse_service_fork_args(["--fork", id | rest], acc) do
+    if id == "" or String.starts_with?(id, "-") do
+      IO.puts(:stderr, "#{@red}Error: --fork requires a service ID#{@reset}")
+      System.halt(1)
+    end
+
+    parse_service_fork_args(rest, %{acc | fork_id: id})
+  end
+
+  defp parse_service_fork_args(["--fork"], _acc) do
+    IO.puts(:stderr, "#{@red}Error: --fork requires a service ID#{@reset}")
+    System.halt(1)
+  end
+
+  defp parse_service_fork_args(["--fork=" <> id | rest], acc) do
+    if id == "" or String.starts_with?(id, "-") do
+      IO.puts(:stderr, "#{@red}Error: --fork requires a service ID#{@reset}")
+      System.halt(1)
+    end
+
+    parse_service_fork_args(rest, %{acc | fork_id: id})
+  end
+
+  defp parse_service_fork_args(["--name", val | rest], acc) do
+    parse_service_fork_args(rest, %{acc | name: val})
+  end
+
+  defp parse_service_fork_args(["--name=" <> val | rest], acc) do
+    parse_service_fork_args(rest, %{acc | name: val})
+  end
+
+  defp parse_service_fork_args(["--ports", val | rest], acc) do
+    parse_service_fork_args(rest, %{acc | ports: val})
+  end
+
+  defp parse_service_fork_args(["--ports=" <> val | rest], acc) do
+    parse_service_fork_args(rest, %{acc | ports: val})
+  end
+
+  defp parse_service_fork_args([flag, val | rest], acc) when flag in ["-v", "--vcpu"] do
+    parse_service_fork_args(rest, %{acc | vcpu: val})
+  end
+
+  defp parse_service_fork_args(["--vcpu=" <> val | rest], acc) do
+    parse_service_fork_args(rest, %{acc | vcpu: val})
+  end
+
+  defp parse_service_fork_args([flag, val | rest], acc) when flag in ["-n", "--network"] do
+    parse_service_fork_args(rest, %{acc | network: val})
+  end
+
+  defp parse_service_fork_args(["--network=" <> val | rest], acc) do
+    parse_service_fork_args(rest, %{acc | network: val})
+  end
+
+  defp parse_service_fork_args(["--no-start" | rest], acc) do
+    parse_service_fork_args(rest, %{acc | no_start: true})
+  end
+
+  defp parse_service_fork_args(["--json" | rest], acc) do
+    parse_service_fork_args(rest, %{acc | json: true})
+  end
+
+  defp parse_service_fork_args([_ | rest], acc) do
+    parse_service_fork_args(rest, acc)
   end
 
   defp handle_service_domains(args, flag, wire_key) do

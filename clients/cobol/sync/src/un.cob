@@ -120,6 +120,10 @@
        01  WS-DOMAINS-MODE     PIC X(20).
        01  WS-DOMAINS-KEY      PIC X(16).
        01  WS-DOMAINS-SET      PIC X VALUE "N".
+       01  WS-FORK-ID          PIC X(1024).
+       01  WS-FORK-NO-START    PIC X VALUE "N".
+       01  WS-FORK-JSON        PIC X VALUE "N".
+       01  WS-FORK-PORTS-SET   PIC X VALUE "N".
        01  WS-ARG-EOF          PIC X VALUE "N".
        01  WS-TYPE             PIC X(32).
        01  WS-SHELL            PIC X(32).
@@ -475,6 +479,8 @@
                DISPLAY "Usage: un.cob <source_file>" UPON SYSERR
                DISPLAY "       un.cob session [options]" UPON SYSERR
                DISPLAY "       un.cob service [options]" UPON SYSERR
+               DISPLAY "         --fork ID [--name NAME] [--ports P] "
+                   "[-v N] [-n MODE] [--no-start] [--json]" UPON SYSERR
                DISPLAY "       un.cob key [--buy-credit | --rotate [--otp CODE]]"
                DISPLAY "         --buy-credit: open portal to buy credit"
                    UPON SYSERR
@@ -1030,9 +1036,6 @@
            END-IF.
 
        HANDLE-SERVICE.
-      *> Get credentials
-           PERFORM GET-CREDENTIALS.
-
       *> Initialize service parameters
            MOVE SPACES TO WS-NAME.
            MOVE SPACES TO WS-PORTS.
@@ -1047,22 +1050,108 @@
            MOVE SPACES TO WS-SVC-ENV-FILE.
            MOVE SPACES TO WS-ENV-ACTION.
            MOVE SPACES TO WS-ENV-TARGET.
+           MOVE SPACES TO WS-FORK-ID.
+           MOVE "N" TO WS-FORK-NO-START.
+           MOVE "N" TO WS-FORK-JSON.
+           MOVE "N" TO WS-FORK-PORTS-SET.
            MOVE 0 TO WS-VCPU.
 
       *> Parse service arguments
-           ACCEPT WS-ARG2 FROM ARGUMENT-VALUE.
-      *> -n/--network MODE may come before --name (service create)
-           PERFORM UNTIL WS-ARG2 NOT = "-n" AND WS-ARG2 NOT = "--network"
-               PERFORM PARSE-NETWORK-FLAG
+           MOVE SPACES TO WS-ARG2.
+           ACCEPT WS-ARG2 FROM ARGUMENT-VALUE
+               ON EXCEPTION MOVE SPACES TO WS-ARG2
+           END-ACCEPT.
+      *> Leading -n/--network, --no-start, or --json may precede action
+           PERFORM UNTIL WS-ARG2 NOT = "-n"
+               AND WS-ARG2 NOT = "--network"
+               AND WS-ARG2 NOT = "--no-start"
+               AND WS-ARG2 NOT = "--json"
+               IF WS-ARG2 = "-n" OR WS-ARG2 = "--network"
+                   PERFORM PARSE-NETWORK-FLAG
+               ELSE IF WS-ARG2 = "--no-start"
+                   MOVE "Y" TO WS-FORK-NO-START
+               ELSE IF WS-ARG2 = "--json"
+                   MOVE "Y" TO WS-FORK-JSON
+               END-IF END-IF END-IF
                MOVE SPACES TO WS-ARG2
                ACCEPT WS-ARG2 FROM ARGUMENT-VALUE
                    ON EXCEPTION MOVE SPACES TO WS-ARG2
                END-ACCEPT
            END-PERFORM.
 
+           IF WS-ARG2 = "--fork"
+               MOVE SPACES TO WS-ID
+               MOVE "N" TO WS-ARG-EOF
+               ACCEPT WS-ID FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+               END-ACCEPT
+               IF WS-ARG-EOF = "Y" OR WS-ID = SPACES
+                   OR WS-ID(1:1) = "-"
+                   DISPLAY "Error: --fork requires a service ID"
+                       UPON SYSERR
+                   MOVE 2 TO RETURN-CODE
+                   STOP RUN
+               END-IF
+               PERFORM PARSE-SERVICE-FORK-ARGS
+               MOVE WS-ID TO WS-PID-VAL
+               PERFORM VALIDATE-PATH-ID
+               PERFORM GET-CREDENTIALS
+               PERFORM SERVICE-FORK
+               EXIT PARAGRAPH
+           END-IF.
+
+           IF WS-FORK-NO-START = "Y"
+               DISPLAY "Error: --no-start applies to --fork"
+                   UPON SYSERR
+               MOVE 2 TO RETURN-CODE
+               STOP RUN
+           END-IF.
+
+           IF WS-ARG2 = "--name"
+               MOVE SPACES TO WS-NAME
+               ACCEPT WS-NAME FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE SPACES TO WS-NAME
+               END-ACCEPT
+               PERFORM PARSE-SERVICE-CREATE-ARGS
+               IF WS-FORK-ID NOT = SPACES
+                   MOVE WS-FORK-ID TO WS-ID
+                   MOVE WS-ID TO WS-PID-VAL
+                   PERFORM VALIDATE-PATH-ID
+                   PERFORM GET-CREDENTIALS
+                   PERFORM SERVICE-FORK
+                   EXIT PARAGRAPH
+               END-IF
+               IF WS-FORK-NO-START = "Y"
+                   DISPLAY "Error: --no-start applies to --fork"
+                       UPON SYSERR
+                   MOVE 2 TO RETURN-CODE
+                   STOP RUN
+               END-IF
+               PERFORM GET-CREDENTIALS
+               PERFORM SERVICE-CREATE
+               EXIT PARAGRAPH
+           END-IF.
+
            IF WS-ARG2 = "-l" OR WS-ARG2 = "--list"
+               MOVE SPACES TO WS-ARG3
+               ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE SPACES TO WS-ARG3
+               END-ACCEPT
+               IF WS-ARG3 = "--no-start"
+                   DISPLAY "Error: --no-start applies to --fork"
+                       UPON SYSERR
+                   MOVE 2 TO RETURN-CODE
+                   STOP RUN
+               END-IF
+               PERFORM GET-CREDENTIALS
                PERFORM SERVICE-LIST
-           ELSE IF WS-ARG2 = "env"
+               EXIT PARAGRAPH
+           END-IF.
+
+      *> Get credentials for all remaining service actions
+           PERFORM GET-CREDENTIALS.
+
+           IF WS-ARG2 = "env"
                ACCEPT WS-ENV-ACTION FROM ARGUMENT-VALUE
                ACCEPT WS-ENV-TARGET FROM ARGUMENT-VALUE
                PERFORM PARSE-SERVICE-ENV-ARGS
@@ -1219,14 +1308,11 @@
                MOVE "services" TO WS-TYPE
                PERFORM PARSE-SNAPSHOT-CREATE-ARGS
                PERFORM SNAPSHOT-CREATE
-           ELSE IF WS-ARG2 = "--name"
-               ACCEPT WS-NAME FROM ARGUMENT-VALUE
-               PERFORM PARSE-SERVICE-CREATE-ARGS
-               PERFORM SERVICE-CREATE
            ELSE
                DISPLAY "Error: Use --list, --info, --logs, --tail, "
                    "--freeze, --unfreeze, --destroy, --lock, --unlock, "
-                   "--snapshot, --redeploy, --execute, "
+                   "--snapshot, --fork ID [--no-start] [--json], "
+                   "--redeploy, --execute, "
                    "--dump-bootstrap, --resize, "
                    "--add-domain, --remove-domain, --set-domains, "
                    "--show-freeze-page, --no-show-freeze-page, "
@@ -2063,6 +2149,7 @@
            PERFORM UNTIL WS-ARG3 = SPACES
                IF WS-ARG3 = "--ports"
                    ACCEPT WS-PORTS FROM ARGUMENT-VALUE
+                   MOVE "Y" TO WS-FORK-PORTS-SET
                ELSE IF WS-ARG3 = "--domains"
                    ACCEPT WS-DOMAINS FROM ARGUMENT-VALUE
                ELSE IF WS-ARG3 = "--type"
@@ -2107,8 +2194,25 @@
                    PERFORM PARSE-FILE-FLAG
                ELSE IF WS-ARG3 = "-F" OR WS-ARG3 = "--file-path"
                    PERFORM PARSE-FILE-PATH-FLAG
+               ELSE IF WS-ARG3 = "--fork"
+                   MOVE SPACES TO WS-FORK-ID
+                   MOVE "N" TO WS-ARG-EOF
+                   ACCEPT WS-FORK-ID FROM ARGUMENT-VALUE
+                       ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+                   END-ACCEPT
+                   IF WS-ARG-EOF = "Y" OR WS-FORK-ID = SPACES
+                       OR WS-FORK-ID(1:1) = "-"
+                       DISPLAY "Error: --fork requires a service ID"
+                           UPON SYSERR
+                       MOVE 2 TO RETURN-CODE
+                       STOP RUN
+                   END-IF
+               ELSE IF WS-ARG3 = "--no-start"
+                   MOVE "Y" TO WS-FORK-NO-START
+               ELSE IF WS-ARG3 = "--json"
+                   MOVE "Y" TO WS-FORK-JSON
                END-IF END-IF END-IF END-IF END-IF END-IF END-IF END-IF
-               END-IF END-IF END-IF END-IF
+               END-IF END-IF END-IF END-IF END-IF END-IF END-IF
       *> One END-IF per ELSE IF above, so this ACCEPT runs every pass.
       *> Past our last argument ACCEPT leaves WS-ARG3 unchanged: clear it
       *> so our loop ends instead of re-reading our last flag forever
@@ -2816,6 +2920,139 @@
                """$UN_API/services/$UN_ID/domains"" "
                "-H 'Content-Type: application/json' "
                "--data-binary @-"
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+           PERFORM RUN-SYSTEM-CMD.
+
+       PARSE-SERVICE-FORK-ARGS.
+           MOVE "N" TO WS-ARG-EOF.
+           MOVE SPACES TO WS-ARG3.
+           ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
+               ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+           END-ACCEPT.
+           PERFORM UNTIL WS-ARG-EOF = "Y"
+               IF WS-ARG3 = "--name"
+                   MOVE "N" TO WS-ARG-EOF
+                   MOVE SPACES TO WS-NAME
+                   ACCEPT WS-NAME FROM ARGUMENT-VALUE
+                       ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+                   END-ACCEPT
+                   IF WS-ARG-EOF = "Y"
+                       DISPLAY "Error: --name requires a value"
+                           UPON SYSERR
+                       MOVE 2 TO RETURN-CODE
+                       STOP RUN
+                   END-IF
+               ELSE IF WS-ARG3 = "--ports"
+                   MOVE "N" TO WS-ARG-EOF
+                   MOVE SPACES TO WS-PORTS
+                   ACCEPT WS-PORTS FROM ARGUMENT-VALUE
+                       ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+                   END-ACCEPT
+                   IF WS-ARG-EOF = "Y"
+                       DISPLAY "Error: --ports requires a value"
+                           UPON SYSERR
+                       MOVE 2 TO RETURN-CODE
+                       STOP RUN
+                   END-IF
+                   MOVE "Y" TO WS-FORK-PORTS-SET
+               ELSE IF WS-ARG3 = "-v" OR WS-ARG3 = "--vcpu"
+                   MOVE SPACES TO WS-VCPU-STR
+                   ACCEPT WS-VCPU-STR FROM ARGUMENT-VALUE
+                       ON EXCEPTION MOVE SPACES TO WS-VCPU-STR
+                   END-ACCEPT
+                   EVALUATE FUNCTION TRIM(WS-VCPU-STR)
+                       WHEN "1" WHEN "2" WHEN "3" WHEN "4"
+                       WHEN "5" WHEN "6" WHEN "7" WHEN "8"
+                           MOVE FUNCTION NUMVAL(WS-VCPU-STR)
+                               TO WS-VCPU
+                       WHEN OTHER
+                           DISPLAY "Error: --vcpu must be 1-8"
+                               UPON SYSERR
+                           MOVE 2 TO RETURN-CODE
+                           STOP RUN
+                   END-EVALUATE
+               ELSE IF WS-ARG3 = "-n" OR WS-ARG3 = "--network"
+                   PERFORM PARSE-NETWORK-FLAG
+               ELSE IF WS-ARG3 = "--no-start"
+                   MOVE "Y" TO WS-FORK-NO-START
+               ELSE IF WS-ARG3 = "--json"
+                   MOVE "Y" TO WS-FORK-JSON
+               END-IF END-IF END-IF END-IF END-IF END-IF
+               MOVE "N" TO WS-ARG-EOF
+               MOVE SPACES TO WS-ARG3
+               ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+               END-ACCEPT
+           END-PERFORM.
+
+       SERVICE-FORK.
+           DISPLAY "UN_FORK_PORTS_SET" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-FORK-PORTS-SET UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_FORK_NO_START" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-FORK-NO-START UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_FORK_JSON" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-FORK-JSON UPON ENVIRONMENT-VALUE.
+           STRING "ID=$(printf %s ""$UN_ID"" | sed 's/ *$//'); "
+               "N=$(printf %s ""$UN_NAME"" | sed 's/ *$//'); "
+               "P=$(printf %s ""$UN_PORTS"" | sed 's/ *$//'); "
+               "NET=$(printf %s ""$UN_NETWORK"" | sed 's/ *$//'); "
+               "V=$(printf %s ""$UN_VCPU"" | sed 's/^0*//'); "
+               "[ -z ""$V"" ] && V=0; "
+               "BODY='{}'; "
+               "if [ -n ""$N"" ]; then "
+               "BODY=$(jq -cn --argjson b ""$BODY"" --arg n ""$N"" "
+               "'$b + {name: $n}'); fi; "
+               "if [ ""$UN_FORK_PORTS_SET"" = ""Y"" ] "
+               "|| [ -n ""$P"" ]; then "
+               "PJ=$(jq -cn --arg p ""$P"" "
+               "'($p | split("","")) as $parts | "
+               "if ($parts | length) == 0 then error(""bad"") else "
+               "[$parts[] | "
+               "gsub(""^[[:space:]]+|[[:space:]]+$""; """") | "
+               "if test(""^[0-9]+$"") then tonumber | "
+               "if . >= 1 and . <= 65535 then . else error(""bad"") end "
+               "else error(""bad"") end] end' 2>/dev/null) || "
+               "{ printf 'Error: invalid ports list\n' >&2; exit 2; }; "
+               "BODY=$(jq -cn --argjson b ""$BODY"" --argjson p ""$PJ"" "
+               "'$b + {ports: $p}'); fi; "
+               "if [ ""$V"" -ge 1 ] && [ ""$V"" -le 8 ]; then "
+               "BODY=$(jq -cn --argjson b ""$BODY"" --argjson v ""$V"" "
+               "'$b + {vcpu: $v}'); fi; "
+               "if [ -n ""$NET"" ]; then "
+               "case ""$NET"" in zerotrust|semitrusted) "
+               "BODY=$(jq -cn --argjson b ""$BODY"" --arg net ""$NET"" "
+               "'$b + {network_mode: $net}');; "
+               "*) printf 'Error: network must be zerotrust or "
+               "semitrusted\n' >&2; exit 2;; esac; fi; "
+               "if [ ""$UN_FORK_NO_START"" = ""Y"" ]; then "
+               "BODY=$(jq -cn --argjson b ""$BODY"" "
+               "'$b + {start: false}'); fi; "
+               "TS=$(date +%s); "
+               "SIG=$(printf %s ""$TS:POST:/services/$ID/fork:$BODY"" "
+               "| sh -c ""$UNSB_HMAC""); "
+               "RESP=$(printf %s ""$BODY"" | UNSB_TS=""$TS"" "
+               "UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" _ -X POST "
+               """$UN_API/services/$ID/fork"" "
+               "-H 'Content-Type: application/json' --data-binary @-) "
+               "|| exit 1; "
+               "if [ ""$UN_FORK_JSON"" = ""Y"" ]; then "
+               "printf '%s\n' ""$RESP""; "
+               "else printf 'Service forked\n'; "
+               "printf %s ""$RESP"" | jq -r --arg src ""$ID"" "
+               "'(.service // .) as $s | ["
+               "(if ($s.id // $s.service_id // """") != """" then "
+               """Service ID: \($s.id // $s.service_id)"" else empty end),"
+               "(if ($s.name // """") != """" then ""Name: \($s.name)"" "
+               "else empty end),"
+               """Forked from: \($s.forked_from // .forked_from // $src)"","
+               "(if ($s.state // $s.status // """") != """" then "
+               """State: \($s.state // $s.status)"" else empty end),"
+               "(if ($s.url // """") != """" then ""URL: \($s.url)"" "
+               "else empty end),"
+               "(if ($s.fork_ms // .fork_ms) != null then "
+               """Fork time: \($s.fork_ms // .fork_ms) ms"" else empty end)"
+               "] | .[]'; fi"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
            PERFORM RUN-SYSTEM-CMD.

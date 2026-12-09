@@ -196,6 +196,9 @@ type Args = {
     mutable ServiceDumpBootstrap: string option
     mutable ServiceDumpFile: string option
     mutable ServiceResize: string option
+    mutable ServiceFork: string option
+    mutable ServiceNoStart: bool
+    mutable ServiceJson: bool
     mutable ServiceRedeploy: string option
     mutable ServiceSetUnfreezeOnDemand: string option
     mutable ServiceUnfreezeOnDemandValue: string option
@@ -974,6 +977,55 @@ let updateServiceDomains (serviceId: string) (domains: string list) (action: str
     let boxed = domains |> List.map box
     let payload = [(key, box (ResizeArray<obj>(boxed)))]
     apiRequest (sprintf "/services/%s/domains" (validatePathId serviceId)) "PUT" (Some payload) publicKey secretKey
+
+let buildServiceForkPayload
+    (name: string option)
+    (ports: int list option)
+    (vcpu: int option)
+    (networkMode: string option)
+    (start: bool option) : (string * obj) list =
+    let mutable payload : (string * obj) list = []
+    match name with
+    | Some n when not (String.IsNullOrEmpty(n)) ->
+        payload <- payload @ [("name", box n)]
+    | _ -> ()
+    match ports with
+    | Some ps when not (List.isEmpty ps) ->
+        for p in ps do
+            if p < 1 || p > 65535 then
+                invalidArg "ports" (sprintf "invalid port %d (must be 1-65535)" p)
+        let boxed = ps |> List.map box |> List.toArray
+        payload <- payload @ [("ports", box boxed)]
+    | _ -> ()
+    match vcpu with
+    | Some v ->
+        if v < 1 || v > 8 then
+            invalidArg "vcpu" "vcpu must be between 1 and 8"
+        payload <- payload @ [("vcpu", box v)]
+    | None -> ()
+    match networkMode with
+    | Some net when not (String.IsNullOrEmpty(net)) ->
+        if net <> "zerotrust" && net <> "semitrusted" then
+            invalidArg "networkMode" "network_mode must be zerotrust or semitrusted"
+        payload <- payload @ [("network_mode", box net)]
+    | _ -> ()
+    match start with
+    | Some s -> payload <- payload @ [("start", box s)]
+    | None -> ()
+    payload
+
+let serviceFork
+    (serviceId: string)
+    (name: string option)
+    (ports: int list option)
+    (vcpu: int option)
+    (networkMode: string option)
+    (start: bool option)
+    (publicKey: string)
+    (secretKey: string) =
+    let sid = validatePathId serviceId
+    let payload = buildServiceForkPayload name ports vcpu networkMode start
+    apiRequest (sprintf "/services/%s/fork" sid) "POST" (Some payload) publicKey secretKey
 
 let cmdServiceEnv (args: Args) (publicKey: string) (secretKey: string) =
     match args.EnvAction with
@@ -2255,7 +2307,37 @@ let cmdSnapshot (args: Args) =
         eprintfn "%sError: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, --restore ID, or --clone ID --type TYPE%s" red reset
         exit 1
 
-let cmdService (args: Args) =
+let private cmdServiceFork (args: Args) =
+    let sid = validatePathId args.ServiceFork.Value
+    let forkPorts =
+        match args.ServicePorts with
+        | Some raw -> Some (parsePorts raw |> Array.map (fun x -> unbox<int> x) |> Array.toList)
+        | None -> None
+    let forkVcpu = if args.Vcpu > 0 then Some args.Vcpu else None
+    let forkNetwork =
+        match args.Network with
+        | Some net ->
+            if net <> "zerotrust" && net <> "semitrusted" then
+                eprintfn "%sError: --network must be zerotrust or semitrusted%s" red reset
+                exit 1
+            Some net
+        | None -> None
+    let forkStart = if args.ServiceNoStart then Some false else None
+    let payload = buildServiceForkPayload args.ServiceName forkPorts forkVcpu forkNetwork forkStart
+    let (publicKey, secretKey) = getApiKeys args.ApiKey args.AccountIndex
+    if args.ServiceJson then
+        let raw = apiRequestRaw (sprintf "/services/%s/fork" sid) "POST" (Some payload) publicKey secretKey
+        printfn "%s" raw
+    else
+        let result = serviceFork sid args.ServiceName forkPorts forkVcpu forkNetwork forkStart publicKey secretKey
+        let newId = defaultArg (firstOf result ["service_id"; "id"]) "N/A"
+        printfn "%sService forked: %s%s" green newId reset
+        match firstOf result ["name"] with | Some n -> printfn "Name: %s" n | None -> ()
+        match firstOf result ["forked_from"] with | Some f -> printfn "Forked from: %s" f | None -> ()
+        match firstOf result ["status"] with | Some s -> printfn "Status: %s" s | None -> ()
+        match firstOf result ["url"] with | Some u -> printfn "URL: %s" u | None -> ()
+
+let private cmdServiceActions (args: Args) =
     let (publicKey, secretKey) = getApiKeys args.ApiKey args.AccountIndex
 
     // Handle env subcommand
@@ -2507,6 +2589,15 @@ let cmdService (args: Args) =
         eprintfn "%sError: Specify --name to create a service, or use --list, --info, etc.%s" red reset
         exit 1
 
+let cmdService (args: Args) =
+    if args.ServiceNoStart && args.ServiceFork.IsNone then
+        eprintfn "%sError: --no-start applies to --fork%s" red reset
+        exit 1
+    if args.ServiceFork.IsSome then
+        cmdServiceFork args
+    else
+        cmdServiceActions args
+
 /// Validate a target OS name case-insensitively and return its canonical
 /// form, "linux" or "freebsd". Anything else (including "") fails.
 let normalizeOs (os: string) =
@@ -2568,6 +2659,9 @@ let parseArgs (argv: string[]) =
         ServiceDumpBootstrap = None
         ServiceDumpFile = None
         ServiceResize = None
+        ServiceFork = None
+        ServiceNoStart = false
+        ServiceJson = false
         ServiceRedeploy = None
         ServiceSetUnfreezeOnDemand = None
         ServiceUnfreezeOnDemandValue = None
@@ -2635,7 +2729,9 @@ let parseArgs (argv: string[]) =
         | "image" -> args.Command <- Some "image"
         | "key" -> args.Command <- Some "key"
         | "languages" -> args.Command <- Some "languages"
-        | "--json" when args.Command = Some "languages" -> args.LanguagesJson <- true
+        | "--json" ->
+            args.LanguagesJson <- true
+            args.ServiceJson <- true
         | "env" when args.Command = Some "service" ->
             // Parse: service env <action> <target>
             if i.Value + 1 < argv.Length && not (argv.[i.Value + 1].StartsWith("-")) then
@@ -2794,6 +2890,44 @@ let parseArgs (argv: string[]) =
         | "--unfreeze" -> args.ServiceWake <- Some (requireArg "--unfreeze")
         | "--destroy" -> args.ServiceDestroy <- Some (requireArg "--destroy")
         | "--resize" -> args.ServiceResize <- Some (requireArg "--resize")
+        | "--fork" ->
+            if i.Value + 1 >= argv.Length || String.IsNullOrEmpty(argv.[i.Value + 1]) || argv.[i.Value + 1].StartsWith("-") then
+                eprintfn "%sError: --fork requires a service ID%s" red reset
+                exit 1
+            i.Value <- i.Value + 1
+            args.ServiceFork <- Some argv.[i.Value]
+        | arg when arg.StartsWith("--fork=") ->
+            let forkVal = arg.Substring("--fork=".Length)
+            if String.IsNullOrEmpty(forkVal) then
+                eprintfn "%sError: --fork requires a service ID%s" red reset
+                exit 1
+            args.ServiceFork <- Some forkVal
+        | "--no-start" -> args.ServiceNoStart <- true
+        | arg when arg.StartsWith("--name=") ->
+            let value = arg.Substring("--name=".Length)
+            match args.Command with
+            | Some "snapshot" -> args.SnapshotName <- Some value
+            | Some "image" -> args.ImageName <- Some value
+            | _ -> args.ServiceName <- Some value
+        | arg when arg.StartsWith("--ports=") ->
+            let value = arg.Substring("--ports=".Length)
+            match args.Command with
+            | Some "snapshot" -> args.SnapshotPorts <- Some value
+            | Some "image" -> args.ImagePorts <- Some value
+            | _ -> args.ServicePorts <- Some value
+        | arg when arg.StartsWith("--network=") ->
+            args.Network <- Some (arg.Substring("--network=".Length))
+        | arg when arg.StartsWith("--vcpu=") ->
+            let raw = arg.Substring("--vcpu=".Length)
+            let isAsciiDigit (c: char) = c >= '0' && c <= '9'
+            if String.IsNullOrEmpty(raw) || not (Seq.forall isAsciiDigit raw) then
+                eprintfn "%sError: --vcpu must be an integer between 1 and 8%s" red reset
+                exit 1
+            match Int32.TryParse(raw) with
+            | true, n when n >= 1 && n <= 8 -> args.Vcpu <- n
+            | _ ->
+                eprintfn "%sError: --vcpu must be an integer between 1 and 8%s" red reset
+                exit 1
         | "--add-domain" -> args.ServiceAddDomain <- Some (requireArg "--add-domain")
         | "--remove-domain" -> args.ServiceRemoveDomain <- Some (requireArg "--remove-domain")
         | "--set-domains" -> args.ServiceSetDomains <- Some (requireArg "--set-domains")
@@ -2958,6 +3092,9 @@ let printHelp () =
     printfn "  --lock ID         Lock service to prevent deletion"
     printfn "  --unlock ID       Unlock service"
     printfn "  --resize ID       Resize service (requires --vcpu N)"
+    printfn "  --fork ID         Fork service into a new service"
+    printfn "  --no-start        Create fork without starting it (with --fork)"
+    printfn "  --json            Output raw JSON (with --fork)"
     printfn "  --add-domain ID   Add custom domains (requires --domains)"
     printfn "  --remove-domain ID  Remove custom domains (requires --domains)"
     printfn "  --set-domains ID  Replace all custom domains (requires --domains)"

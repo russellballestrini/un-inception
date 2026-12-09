@@ -1707,6 +1707,73 @@ variable uod-buf-len
     script-run
 ;
 
+\ Service fork: POST /services/ID/fork
+\ Handles --fork ID [--name NAME] [--ports PORTS] [-v|--vcpu N] [-n|--network MODE] [--no-start] [--json]
+: service-fork ( -- )
+    script-begin >r
+    s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
+    r@ write-network-init
+    s\" SERVICE_ID=''; FORK_NAME=''; FORK_PORTS=''; HAS_PORTS=0; FORK_VCPU=''; NO_START=0; AS_JSON=0" r@ write-line throw
+    2 r@ write-set-args
+    s\" while [ $# -gt 0 ]; do" r@ write-line throw
+    s\"   case \"$1\" in" r@ write-line throw
+    s\"     --fork)" r@ write-line throw
+    s\"       if [ $# -lt 2 ] || [ -z \"$2\" ] || [ \"${2#-}\" != \"$2\" ]; then" r@ write-line throw
+    s\"         printf '\\033[31mError: --fork requires a service ID\\033[0m\\n' >&2; exit 1" r@ write-line throw
+    s\"       fi" r@ write-line throw
+    s\"       SERVICE_ID=\"$2\"; shift 2 ;;" r@ write-line throw
+    s\"     --fork=*)" r@ write-line throw
+    s\"       SERVICE_ID=\"${1#--fork=}\"" r@ write-line throw
+    s\"       if [ -z \"$SERVICE_ID\" ] || [ \"${SERVICE_ID#-}\" != \"$SERVICE_ID\" ]; then" r@ write-line throw
+    s\"         printf '\\033[31mError: --fork requires a service ID\\033[0m\\n' >&2; exit 1" r@ write-line throw
+    s\"       fi" r@ write-line throw
+    s\"       shift ;;" r@ write-line throw
+    s\"     --name) if [ $# -lt 2 ]; then printf '\\033[31mError: --name requires a value\\033[0m\\n' >&2; exit 1; fi; FORK_NAME=\"$2\"; shift 2 ;;" r@ write-line throw
+    s\"     --name=*) FORK_NAME=\"${1#--name=}\"; shift ;;" r@ write-line throw
+    s\"     --ports) if [ $# -lt 2 ]; then printf '\\033[31mError: --ports requires a value\\033[0m\\n' >&2; exit 1; fi; FORK_PORTS=\"$2\"; HAS_PORTS=1; shift 2 ;;" r@ write-line throw
+    s\"     --ports=*) FORK_PORTS=\"${1#--ports=}\"; HAS_PORTS=1; shift ;;" r@ write-line throw
+    s\"     -v|--vcpu) if [ $# -lt 2 ]; then printf '\\033[31mError: %s requires an integer 1-8\\033[0m\\n' \"$1\" >&2; exit 1; fi; FORK_VCPU=\"$2\"; shift 2 ;;" r@ write-line throw
+    s\"     --vcpu=*) FORK_VCPU=\"${1#--vcpu=}\"; shift ;;" r@ write-line throw
+    s\"     -n|--network) if [ $# -lt 2 ]; then printf '\\033[31mError: -n/--network requires a value: zerotrust or semitrusted\\033[0m\\n' >&2; exit 1; fi; UN_NETWORK=\"$2\"; case \"$UN_NETWORK\" in zerotrust|semitrusted) ;; *) printf '\\033[31mError: invalid network mode %s (expected zerotrust or semitrusted)\\033[0m\\n' \"$UN_NETWORK\" >&2; exit 1 ;; esac; shift 2 ;;" r@ write-line throw
+    s\"     --network=*) UN_NETWORK=\"${1#--network=}\"; case \"$UN_NETWORK\" in zerotrust|semitrusted) ;; *) printf '\\033[31mError: invalid network mode %s (expected zerotrust or semitrusted)\\033[0m\\n' \"$UN_NETWORK\" >&2; exit 1 ;; esac; shift ;;" r@ write-line throw
+    s\"     --no-start) NO_START=1; shift ;;" r@ write-line throw
+    s\"     --json) AS_JSON=1; shift ;;" r@ write-line throw
+    s\"     *) shift ;;" r@ write-line throw
+    s\"   esac" r@ write-line throw
+    s\" done" r@ write-line throw
+    s\" if [ -z \"$SERVICE_ID\" ]; then printf '\\033[31mError: --fork requires a service ID\\033[0m\\n' >&2; exit 1; fi" r@ write-line throw
+    s\" unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
+    s\" if [ -n \"$FORK_VCPU\" ]; then case \"$FORK_VCPU\" in [1-8]) ;; *) printf '\\033[31mError: invalid --vcpu %s (expected integer 1-8)\\033[0m\\n' \"$FORK_VCPU\" >&2; exit 1 ;; esac; fi" r@ write-line throw
+    s\" if [ -n \"$UN_NETWORK\" ] && [ \"$UN_NETWORK\" != \"zerotrust\" ] && [ \"$UN_NETWORK\" != \"semitrusted\" ]; then printf '\\033[31mError: invalid --network %s (expected zerotrust or semitrusted)\\033[0m\\n' \"$UN_NETWORK\" >&2; exit 1; fi" r@ write-line throw
+    s\" BODY=$(jq -cn --arg name \"$FORK_NAME\" --arg ports \"$FORK_PORTS\" --arg has_ports \"$HAS_PORTS\" --arg vcpu \"$FORK_VCPU\" --arg net \"$UN_NETWORK\" --arg no_start \"$NO_START\" '{} + (if $name != \"\" then {name: $name} else {} end) + (if $has_ports == \"1\" then {ports: ($ports | split(\",\") | map(gsub(\"^[[:space:]]+|[[:space:]]+$\"; \"\")) | if length == 0 or any(. == \"\" or (test(\"^[0-9]{1,5}$\") | not) or (tonumber < 1) or (tonumber > 65535)) then error(\"bad_ports\") else map(tonumber) end)} else {} end) + (if $vcpu != \"\" then {vcpu: ($vcpu | tonumber)} else {} end) + (if $net != \"\" then {network_mode: $net} else {} end) + (if $no_start == \"1\" then {\"start\": false} else {} end)' 2>/dev/null) || { printf '\\033[31mError: invalid --ports value (expected comma-separated integers 1-65535)\\033[0m\\n' >&2; exit 1; }" r@ write-line throw
+    r@ write-sk
+    s\" if [ " r@ write-file throw  idx-str r@ write-file throw
+    s\"  -ge 0 ]; then R=$(unsb_csv " r@ write-file throw  idx-str r@ write-file throw
+    s\" ); PUBLIC_KEY=${R%%,*}; else PUBLIC_KEY=${UNSANDBOX_PUBLIC_KEY:-$UNSANDBOX_API_KEY}; fi" r@ write-line throw
+    s\" if [ -z \"$PUBLIC_KEY\" ]; then printf '\\033[31mError: UNSANDBOX_PUBLIC_KEY or UNSANDBOX_API_KEY not set\\033[0m\\n' >&2; exit 1; fi" r@ write-line throw
+    s\" TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\" MESSAGE=\"$TIMESTAMP:POST:/services/$SERVICE_ID/fork:$BODY\"" r@ write-line throw
+    s\" SIGNATURE=$(printf '%s' \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\" RESP=$(printf '%s' \"$BODY\" | curl -s -w '\\n%{http_code}' -X POST \"$UN_API/services/$SERVICE_ID/fork\" -H 'Content-Type: application/json' --un-auth --data-binary @-) || exit $?" r@ write-line throw
+    s\" HTTP_CODE=$(printf '%s\\n' \"$RESP\" | tail -n1)" r@ write-line throw
+    s\" RESP_BODY=$(printf '%s\\n' \"$RESP\" | sed '$d')" r@ write-line throw
+    s\" case \"$HTTP_CODE\" in" r@ write-line throw
+    s\"   2[0-9][0-9])" r@ write-line throw
+    s\"     if [ \"$AS_JSON\" = \"1\" ]; then printf '%s\\n' \"$RESP_BODY\";" r@ write-line throw
+    s\"     else" r@ write-line throw
+    s\"       NEW_ID=$(printf '%s' \"$RESP_BODY\" | jq -r '.id // .service_id // empty' 2>/dev/null)" r@ write-line throw
+    s\"       printf '\\033[32mService forked: %s\\033[0m\\n' \"$NEW_ID\"" r@ write-line throw
+    s\"       for fld in 'name:Name' 'forked_from:Forked from' 'url:URL' 'status:Status'; do" r@ write-line throw
+    s\"         k=${fld%%:*}; lbl=${fld#*:}; v=$(printf '%s' \"$RESP_BODY\" | jq -r --arg k \"$k\" '.[$k] // empty' 2>/dev/null)" r@ write-line throw
+    s\"         [ -n \"$v\" ] && printf '%s: %s\\n' \"$lbl\" \"$v\"" r@ write-line throw
+    s\"       done" r@ write-line throw
+    s\"     fi ;;" r@ write-line throw
+    s\"   *) printf '\\033[31mError: HTTP %s\\033[0m\\n' \"$HTTP_CODE\" >&2; [ -n \"$RESP_BODY\" ] && printf '%s\\n' \"$RESP_BODY\" >&2; exit 1 ;;" r@ write-line throw
+    s\" esac" r@ write-line throw
+    r> close-file throw
+    script-run
+;
+
 \ Snapshot a session or service: --snapshot ID [--snapshot-name NAME] [--hot]
 \ (--hot sends "hot": true for a live snapshot without freezing). kind is
 \ our literal sessions / services; options reach bash only as $1 $2 ...
@@ -2200,11 +2267,40 @@ variable rot-len
     last-rc @ (bye)
 ;
 
+variable svc-has-fork
+variable svc-has-no-start
+
 \ Handle service subcommand
 : handle-service ( -- )
     sargc 3 < if
         s\" Error: Use --name (create), --list, --info, --logs, --tail, --freeze, --unfreeze, --destroy, --lock, or --unlock" type cr
         1 (bye)
+    then
+
+    \ Scan all service args for --fork / --no-start before dispatching (--fork takes precedence over --name create)
+    0 svc-has-fork !
+    0 svc-has-no-start !
+    sargc 2 ?do
+        i sarg 2dup s\" --fork" compare 0= if
+            -1 svc-has-fork !
+        else
+            dup 7 >= if
+                over 7 s\" --fork=" compare 0= if
+                    -1 svc-has-fork !
+                then
+            then
+        then
+        s\" --no-start" compare 0= if
+            -1 svc-has-no-start !
+        then
+    loop
+    svc-has-no-start @ svc-has-fork @ 0= and if
+        s\" Error: --no-start applies to --fork" stderr write-line drop
+        1 (bye)
+    then
+    svc-has-fork @ if
+        service-fork
+        last-rc @ (bye)
     then
 
     2 sarg 2dup s\" --list" compare 0= if
@@ -2569,7 +2665,7 @@ variable rot-len
     then
 
     2drop
-    s\" Error: Use --name (create), --list, --info, --logs, --tail, --freeze, --unfreeze, --destroy, --lock, --unlock, --redeploy, --execute, --resize, --snapshot, --add-domain, --remove-domain, --set-domains, --show-freeze-page, --no-show-freeze-page, --auto-unfreeze, --no-auto-unfreeze, --dump-bootstrap, or env" stderr write-line drop
+    s\" Error: Use --name (create), --list, --info, --logs, --tail, --freeze, --unfreeze, --destroy, --lock, --unlock, --redeploy, --execute, --resize, --snapshot, --add-domain, --remove-domain, --set-domains, --show-freeze-page, --no-show-freeze-page, --auto-unfreeze, --no-auto-unfreeze, --fork, --dump-bootstrap, or env" stderr write-line drop
     1 (bye)
 ;
 
@@ -3660,6 +3756,7 @@ variable rot-len
     s\"        gforth un.forth session [options]" type cr
     s\"        gforth un.forth service [options]" type cr
     s\"          (--show-freeze-page ID, --no-show-freeze-page ID, --auto-unfreeze ID, --no-auto-unfreeze ID)" type cr
+    s\"          (--fork ID [--name NAME] [--ports PORTS] [-v|--vcpu N] [-n|--network MODE] [--no-start] [--json])" type cr
     s\"        gforth un.forth image [options]" type cr
     s\"        gforth un.forth key [options]" type cr
     s\"        gforth un.forth key --buy-credit (buy credit)" type cr

@@ -11568,6 +11568,15 @@ char *unsandbox_service_fork(const char *service_id,
         set_last_error("Invalid ports list");
         return NULL;
     }
+    if (vcpu < 0 || vcpu > 8) {
+        set_last_error("vcpu must be 0 (inherit) or 1-8");
+        return NULL;
+    }
+    if (network && *network &&
+        strcmp(network, "zerotrust") != 0 && strcmp(network, "semitrusted") != 0) {
+        set_last_error("network must be zerotrust or semitrusted");
+        return NULL;
+    }
     char *body = build_fork_body(name, ports, vcpu, network, start);
     if (!body) {
         set_last_error("Out of memory");
@@ -15379,7 +15388,13 @@ int main(int argc, char *argv[]) {
             } else if ((strcmp(argv[i], "-n") == 0 || strcmp(argv[i], "--network") == 0) && i + 1 < argc) {
                 i++;
                 network_mode = argv[i];
-            } else if (strcmp(argv[i], "--fork") == 0 && i + 1 < argc) {
+            } else if (strcmp(argv[i], "--fork") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: --fork requires a service ID\n");
+                    cli_free_input_files(service_input_files, &service_input_file_count);
+                    free(service_env_content);
+                    return 1;
+                }
                 do_fork = 1;
                 i++;
                 service_id = argv[i];

@@ -798,6 +798,66 @@
     (curl-patch api-key (str "/services/" (validate-resource-id! service-id)) json)
     (println (str green "Service show_freeze_page set to " (if enabled "true" "false") reset))))
 
+(defn service-fork
+  "Fork an existing service (POST /services/:id/fork). Only provided fields are sent."
+  ([service-id] (service-fork service-id {}))
+  ([service-id opts]
+   (let [valid-id (validate-resource-id! service-id)
+         name (:name opts)
+         ports (:ports opts)
+         vcpu (:vcpu opts)
+         network (or (:network-mode opts) (:network_mode opts) (:network opts))
+         start (:start opts)
+         parts (cond-> []
+                 (and name (not (str/blank? (str name))))
+                 (conj (str "\"name\":\"" (escape-json (str name)) "\""))
+
+                 (some? ports)
+                 (conj (str "\"ports\":[" (validate-ports! (if (sequential? ports) (str/join "," ports) (str ports))) "]"))
+
+                 (some? vcpu)
+                 (conj (let [v (validate-vcpu! vcpu)]
+                         (when (or (< v 1) (> v 8))
+                           (binding [*out* *err*]
+                             (println (str red "Error: invalid --vcpu '" vcpu "' (expected integer 1-8)" reset)))
+                           (System/exit 1))
+                         (str "\"vcpu\":" v)))
+
+                 (and network (not (str/blank? (str network))))
+                 (conj (let [nm (str network)]
+                         (when-not (or (= nm "zerotrust") (= nm "semitrusted"))
+                           (binding [*out* *err*]
+                             (println (str red "Error: invalid --network '" nm "' (expected zerotrust or semitrusted)" reset)))
+                           (System/exit 1))
+                         (str "\"network_mode\":\"" nm "\"")))
+
+                 (some? start)
+                 (conj (str "\"start\":" (if start "true" "false"))))
+         json (str "{" (str/join "," parts) "}")
+         api-key (get-api-key)]
+     (curl-post api-key (str "/services/" valid-id "/fork") json))))
+
+(defn cli-service-fork [service-id name ports vcpu network no-start as-json]
+  (let [opts (cond-> {}
+               (and name (not (str/blank? name))) (assoc :name name)
+               (some? ports) (assoc :ports ports)
+               (some? vcpu) (assoc :vcpu vcpu)
+               (and network (not (str/blank? network))) (assoc :network network)
+               no-start (assoc :start false))
+        response (service-fork service-id opts)]
+    (if as-json
+      (println response)
+      (let [new-id (or (extract-field "id" response) (extract-field "service_id" response) "")
+            new-name (extract-field "name" response)
+            forked-from (extract-field "forked_from" response)
+            url (extract-field "url" response)
+            status (extract-field "status" response)]
+        (println (str green "Service forked: " new-id reset))
+        (when (and new-name (not (str/blank? new-name))) (println (str "Name: " new-name)))
+        (when (and forked-from (not (str/blank? forked-from))) (println (str "Forked from: " forked-from)))
+        (when (and url (not (str/blank? url))) (println (str "URL: " url)))
+        (when (and status (not (str/blank? status))) (println (str "Status: " status)))))))
+
 (def max-env-content-size 65536)
 
 (defn read-env-file [path]
@@ -1232,6 +1292,9 @@
 
 ;; --domains a.com,b.com on service create, sent as "custom_domains"
 (def ^:private service-custom-domains (atom nil))
+(def ^:private service-fork-id (atom nil))
+(def ^:private service-fork-no-start (atom false))
+(def ^:private service-fork-json (atom false))
 
 (declare service-lock service-unlock)
 
@@ -2430,6 +2493,9 @@
 (defn parse-args [args]
   (reset! execute-input-files [])
   (reset! service-custom-domains nil)
+  (reset! service-fork-id nil)
+  (reset! service-fork-no-start false)
+  (reset! service-fork-json false)
   (loop [args args
          file nil
          env-vars []
@@ -2466,7 +2532,18 @@
       (empty? args)
       (case mode
         :session (session-command (or session-action :create) session-id session-shell network vcpu session-input-files)
-        :service (service-command (or service-action :create) service-id service-name service-ports service-bootstrap service-bootstrap-file service-type network vcpu service-input-files service-envs service-env-file service-unfreeze-on-demand)
+        :service (cond
+                   (and @service-fork-no-start (nil? @service-fork-id))
+                   (do
+                     (binding [*out* *err*]
+                       (println (str red "Error: --no-start applies to --fork" reset)))
+                     (System/exit 1))
+
+                   @service-fork-id
+                   (cli-service-fork @service-fork-id service-name service-ports vcpu network @service-fork-no-start @service-fork-json)
+
+                   :else
+                   (service-command (or service-action :create) service-id service-name service-ports service-bootstrap service-bootstrap-file service-type network vcpu service-input-files service-envs service-env-file service-unfreeze-on-demand))
         :key (key-command key-buy-credit)
         :languages (languages-command false)
         :image (image-command (or image-action :list) image-id image-source-type image-visibility image-name image-ports image-description image-key)
@@ -2476,7 +2553,7 @@
                        (println "  --os OS        Target OS: linux (default) or freebsd (execute, session, service)")
                        (println "       un.clj languages [--json]")
                        (println "       un.clj session [options]  (--list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID)")
-                       (println "       un.clj service [options]  (--list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID, --show-freeze-page ID, --no-show-freeze-page ID, --auto-unfreeze ID, --no-auto-unfreeze ID, --add-domain ID --domains D, --remove-domain ID --domains D, --set-domains ID --domains D, --dump-bootstrap ID [FILE], --dump-file FILE)")
+                       (println "       un.clj service [options]  (--list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID, --show-freeze-page ID, --no-show-freeze-page ID, --auto-unfreeze ID, --no-auto-unfreeze ID, --add-domain ID --domains D, --remove-domain ID --domains D, --set-domains ID --domains D, --fork ID [--name N] [--ports P] [-v N] [-n MODE] [--no-start] [--json], --dump-bootstrap ID [FILE], --dump-file FILE)")
                        (println "       un.clj service env <action> <service_id>")
                        (println "       un.clj image [options]")
                        (println "       un.clj key [options]")
@@ -2856,6 +2933,29 @@
           (System/exit 1))
         (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
                :no-auto-unfreeze (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
+      (and (= mode :service) (= (first args) "--fork"))
+      (if (or (< (count args) 2) (str/blank? (second args)) (.startsWith ^String (second args) "-"))
+        (do
+          (binding [*out* *err*]
+            (println (str red "Error: --fork requires a service ID" reset)))
+          (System/exit 1))
+        (do
+          (reset! service-fork-id (second args))
+          (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+                 service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)))
+
+      (and (= mode :service) (= (first args) "--no-start"))
+      (do
+        (reset! service-fork-no-start true)
+        (recur (rest args) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
+      (and (= mode :service) (= (first args) "--json"))
+      (do
+        (reset! service-fork-json true)
+        (recur (rest args) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--execute"))
       (let [[v1 v2] (require-two-args args)]

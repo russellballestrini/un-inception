@@ -579,7 +579,8 @@ def apiRequest(String endpoint, String method, data, String publicKey, String se
         def bodyFile = createPrivateFile(tmpDir, 'body.txt')
         def headerFile = createPrivateFile(tmpDir, 'headers.txt')
         def body = ""
-        if (data) {
+        boolean hasBody = (data instanceof Map) || (data != null && !data.toString().isEmpty())
+        if (hasBody) {
             body = data instanceof Map ? JsonOutput.toJson(data) : data.toString()
             tempFile.setText(body, 'UTF-8')
         }
@@ -594,7 +595,7 @@ def apiRequest(String endpoint, String method, data, String publicKey, String se
                        '-o', bodyFile.absolutePath,
                        '-D', headerFile.absolutePath]
 
-        if (data) {
+        if (hasBody) {
             curlCmd += ['--data-binary', "@${tempFile.absolutePath}"]
         }
 
@@ -1597,6 +1598,83 @@ def serviceResize(String serviceId, int vcpu, Map options = [:]) {
 }
 
 /**
+ * Fork a service into a new service (POST /services/{id}/fork).
+ */
+def serviceFork(String serviceId, Map options = [:]) {
+    def sid = pathId(serviceId, 'service ID')
+    def payload = [:]
+    if (options.containsKey('name') && options.name != null && !options.name.toString().isEmpty()) {
+        payload.name = options.name.toString()
+    }
+    if (options.containsKey('ports') && options.ports != null) {
+        def rawPorts = options.ports
+        if (rawPorts instanceof String) {
+            if (!rawPorts.isEmpty()) {
+                payload.ports = parsePorts(rawPorts)
+            }
+        } else if (rawPorts instanceof Collection) {
+            List<Integer> parsed = []
+            for (def item : rawPorts) {
+                if (item instanceof Boolean) {
+                    throw new IllegalArgumentException("invalid port '${item}' (expected integer in 1..65535)")
+                }
+                int port
+                if (item instanceof Integer || item instanceof Long) {
+                    port = ((Number) item).intValue()
+                } else if (item instanceof String) {
+                    String token = item.trim()
+                    if (!(token ==~ /^[0-9]+$/)) {
+                        throw new IllegalArgumentException("invalid port '${token}' (expected integer in 1..65535)")
+                    }
+                    port = Integer.parseInt(token)
+                } else {
+                    throw new IllegalArgumentException("invalid port '${item}' (expected integer in 1..65535)")
+                }
+                if (port < 1 || port > 65535) {
+                    throw new IllegalArgumentException("invalid port '${port}' (expected integer in 1..65535)")
+                }
+                parsed.add(port)
+            }
+            if (!parsed.isEmpty()) {
+                payload.ports = parsed
+            }
+        } else {
+            throw new IllegalArgumentException("ports must be a comma-separated string or list of integers")
+        }
+    }
+    if (options.containsKey('vcpu') && options.vcpu != null) {
+        def v = options.vcpu
+        if (v instanceof Boolean || !(v instanceof Integer || v instanceof Long)) {
+            throw new IllegalArgumentException("vcpu must be an integer between 1 and 8")
+        }
+        int vi = ((Number) v).intValue()
+        if (vi < 1 || vi > 8) {
+            throw new IllegalArgumentException("vcpu must be an integer between 1 and 8")
+        }
+        payload.vcpu = vi
+    }
+    def net = options.containsKey('network_mode') ? options.network_mode : options.network
+    if (net != null && !net.toString().isEmpty()) {
+        if (!(net instanceof String) || !(net in ['zerotrust', 'semitrusted'])) {
+            throw new IllegalArgumentException("network_mode must be zerotrust or semitrusted")
+        }
+        payload.network_mode = net
+    }
+    if (options.containsKey('start') && options.start != null) {
+        if (!(options.start instanceof Boolean)) {
+            throw new IllegalArgumentException("start must be a boolean")
+        }
+        payload.start = options.start
+    }
+    def (publicKey, secretKey) = getCredentials(
+        options.publicKey,
+        options.secretKey,
+        options.accountIndex != null ? options.accountIndex : -1
+    )
+    return apiRequest("/services/${sid}/fork", 'POST', payload, publicKey, secretKey)
+}
+
+/**
  * Update a service's custom domains (PUT /services/{id}/domains).
  *
  * @param action "custom_domains" (replace), "add" (merge), or "remove" (subtract)
@@ -2520,6 +2598,8 @@ class Args {
     String serviceDumpBootstrap = null
     String serviceDumpFile = null
     String serviceResize = null
+    String serviceFork = null
+    Boolean serviceNoStart = false
     String serviceSetUnfreezeOnDemand = null
     String serviceUnfreezeOnDemandValue = null
     String serviceSetShowFreezePage = null
@@ -3377,6 +3457,60 @@ def cmdKey(args) {
 }
 
 def cmdService(args) {
+    if (args.serviceNoStart && !args.serviceFork) {
+        System.err.println("${RED}Error: --no-start applies to --fork${RESET}")
+        System.exit(1)
+    }
+
+    if (args.serviceFork != null) {
+        try {
+            pathId(args.serviceFork, 'service ID')
+        } catch (IllegalArgumentException e) {
+            System.err.println("${RED}Error: ${e.message}${RESET}")
+            System.exit(1)
+        }
+        def forkOpts = [:]
+        if (args.serviceName != null && !args.serviceName.isEmpty()) {
+            forkOpts.name = args.serviceName
+        }
+        if (args.servicePorts != null) {
+            try {
+                forkOpts.ports = parsePorts(args.servicePorts)
+            } catch (IllegalArgumentException e) {
+                System.err.println("${RED}Error: ${e.message}${RESET}")
+                System.exit(1)
+            }
+        }
+        if (args.vcpuSpecified) {
+            forkOpts.vcpu = args.vcpu
+        }
+        if (args.network != null) {
+            if (!(args.network in ['zerotrust', 'semitrusted'])) {
+                System.err.println("${RED}Error: --network must be zerotrust or semitrusted${RESET}")
+                System.exit(1)
+            }
+            forkOpts.network_mode = args.network
+        }
+        if (args.serviceNoStart) {
+            forkOpts.start = false
+        }
+        def (publicKey, secretKey) = getApiKeys(args.apiKey, args.accountIndex ?: -1)
+        forkOpts.publicKey = publicKey
+        forkOpts.secretKey = secretKey
+        def output = serviceFork(args.serviceFork, forkOpts)
+        if (args.jsonOutput) {
+            println(JsonOutput.toJson(output))
+        } else {
+            def newId = firstId(output, ['service_id', 'id'])
+            println("${GREEN}Service forked: ${newId ?: 'N/A'}${RESET}")
+            if (output.name != null) println("Name: ${output.name}")
+            if (output.forked_from != null) println("Forked from: ${output.forked_from}")
+            if (output.status != null) println("Status: ${output.status}")
+            if (output.url != null) println("URL: ${output.url}")
+        }
+        return
+    }
+
     def (publicKey, secretKey) = getApiKeys(args.apiKey, args.accountIndex ?: -1)
 
     if (args.serviceSnapshot) {
@@ -3968,6 +4102,16 @@ def parseArgs(argv) {
             case '--resize':
                 args.serviceResize = requireArg(curFlag)
                 break
+            case '--fork':
+                if (i + 1 >= argv.size() || !argv[i + 1] || argv[i + 1].startsWith('-')) {
+                    System.err.println("${RED}Error: --fork requires a service ID${RESET}")
+                    System.exit(1)
+                }
+                args.serviceFork = argv[++i]
+                break
+            case '--no-start':
+                args.serviceNoStart = true
+                break
             case '--add-domain':
                 args.serviceAddDomain = requireArg(curFlag)
                 break
@@ -4041,6 +4185,38 @@ def parseArgs(argv) {
             default:
                 if (curFlag.startsWith('--os=')) {
                     args.targetOs = parseOsFlag(curFlag.substring('--os='.length()))
+                } else if (curFlag.startsWith('--fork=')) {
+                    def v = curFlag.substring('--fork='.length())
+                    if (!v) {
+                        System.err.println("${RED}Error: --fork requires a service ID${RESET}")
+                        System.exit(1)
+                    }
+                    args.serviceFork = v
+                } else if (curFlag.startsWith('--name=')) {
+                    def v = curFlag.substring('--name='.length())
+                    if (args.command == 'snapshot') args.snapshotName = v
+                    else if (args.command == 'image') args.imageName = v
+                    else args.serviceName = v
+                } else if (curFlag.startsWith('--ports=')) {
+                    def v = curFlag.substring('--ports='.length())
+                    if (args.command == 'snapshot') args.snapshotPorts = v
+                    else if (args.command == 'image') args.imagePorts = v
+                    else args.servicePorts = v
+                } else if (curFlag.startsWith('--network=')) {
+                    args.network = curFlag.substring('--network='.length())
+                } else if (curFlag.startsWith('--vcpu=')) {
+                    def rawVcpu = curFlag.substring('--vcpu='.length())
+                    if (!rawVcpu.isInteger()) {
+                        System.err.println("${RED}Error: vCPU must be an integer between 1 and 8${RESET}")
+                        System.exit(1)
+                    }
+                    def parsedVcpu = rawVcpu.toInteger()
+                    if (parsedVcpu < 1 || parsedVcpu > 8) {
+                        System.err.println("${RED}Error: vCPU must be an integer between 1 and 8${RESET}")
+                        System.exit(1)
+                    }
+                    args.vcpu = parsedVcpu
+                    args.vcpuSpecified = true
                 } else if (curFlag.startsWith('--account=')) {
                     def parsedAcct = parseAccountIndex(curFlag.substring('--account='.length()))
                     if (parsedAcct < 0) {
@@ -4114,6 +4290,9 @@ Service options:
   --destroy ID        Destroy service
   --redeploy ID       Redeploy service
   --resize ID         Resize service (requires --vcpu N)
+  --fork ID           Fork service into a new service
+  --no-start          Create fork without starting it (with --fork)
+  --json              Output raw JSON (with --fork)
   --add-domain ID     Add custom domains (requires --domains)
   --remove-domain ID  Remove custom domains (requires --domains)
   --set-domains ID    Replace all custom domains (requires --domains)

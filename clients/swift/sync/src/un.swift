@@ -1383,6 +1383,82 @@ func setShowFreezePage(_ serviceId: String, enabled: Bool, publicKey: String? = 
     return try makeRequest(method: "PATCH", path: "/services/\(sid)", publicKey: pk, secretKey: sk, data: ["show_freeze_page": enabled])
 }
 
+/// Parse a strict comma-separated port list (1..65535), rejecting empty tokens, non-digits, and out-of-range values
+func parseStrictPorts(_ raw: String) throws -> [Int] {
+    let trimmedAll = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedAll.isEmpty else {
+        throw UnsandboxError.invalidArgument("--ports must be comma-separated port numbers 1-65535 (got '\(raw)')")
+    }
+    var result: [Int] = []
+    for part in raw.split(separator: ",", omittingEmptySubsequences: false) {
+        let tok = part.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tok.isEmpty, tok.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }), let port = Int(tok), (1...65535).contains(port) else {
+            throw UnsandboxError.invalidArgument("--ports must be comma-separated port numbers 1-65535 (got '\(raw)')")
+        }
+        result.append(port)
+    }
+    return result
+}
+
+/// Build validated JSON body for POST /services/{id}/fork
+func buildServiceForkBody(
+    name: String? = nil,
+    ports: [Int]? = nil,
+    vcpu: Int? = nil,
+    networkMode: String? = nil,
+    start: Bool? = nil
+) throws -> [String: Any] {
+    if let v = vcpu, !(1...8).contains(v) {
+        throw UnsandboxError.invalidArgument("--vcpu must be between 1 and 8")
+    }
+    if let net = networkMode {
+        guard net == "zerotrust" || net == "semitrusted" else {
+            throw UnsandboxError.invalidArgument("--network must be zerotrust or semitrusted")
+        }
+    }
+    if let ps = ports {
+        for p in ps {
+            guard (1...65535).contains(p) else {
+                throw UnsandboxError.invalidArgument("invalid port: \(p) (must be 1-65535)")
+            }
+        }
+    }
+    var body: [String: Any] = [:]
+    if let n = name, !n.isEmpty {
+        body["name"] = n
+    }
+    if let ps = ports, !ps.isEmpty {
+        body["ports"] = ps
+    }
+    if let v = vcpu {
+        body["vcpu"] = v
+    }
+    if let net = networkMode {
+        body["network_mode"] = net
+    }
+    if let s = start {
+        body["start"] = s
+    }
+    return body
+}
+
+/// Fork a running service into a new service (POST /services/{id}/fork)
+func serviceFork(
+    _ serviceId: String,
+    name: String? = nil,
+    ports: [Int]? = nil,
+    vcpu: Int? = nil,
+    networkMode: String? = nil,
+    start: Bool? = nil,
+    publicKey: String? = nil,
+    secretKey: String? = nil
+) throws -> [String: Any] {
+    let sid = try validatePathSegment(serviceId, name: "serviceId")
+    let body = try buildServiceForkBody(name: name, ports: ports, vcpu: vcpu, networkMode: networkMode, start: start)
+    let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
+    return try makeRequest(method: "POST", path: "/services/\(sid)/fork", publicKey: pk, secretKey: sk, data: body)
+}
+
 /// Update custom domains for a service (PUT /services/{id}/domains)
 /// action must be "custom_domains", "add", or "remove"
 func updateServiceDomains(_ serviceId: String, action: String, domains: [String], publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
@@ -2090,6 +2166,9 @@ func printHelp() {
         --no-auto-unfreeze ID     Disable auto-unfreeze
         --show-freeze-page ID     Show freeze page when frozen (default)
         --no-show-freeze-page ID  Return JSON error when frozen
+        --fork ID                 Fork a running service into a new service
+        --no-start                Create the fork without starting it (with --fork)
+        --json                    Output raw JSON (with --fork)
         --destroy ID          Delete service
         --lock ID             Prevent deletion
         --unlock ID           Allow deletion
@@ -2221,6 +2300,8 @@ class CLIArgs {
     var unfreezeOnDemand: Bool = false
     var setUnfreezeOnDemand: (String, Bool)?
     var setShowFreezePage: (String, Bool)?
+    var fork: String?
+    var noStart: Bool = false
     var envFile: String?
 
     // Snapshot options
@@ -2354,7 +2435,13 @@ class CLIArgs {
                 if i < args.count {
                     networkMode = args[i]
                     networkModeExplicit = true
+                } else {
+                    networkMode = ""
+                    networkModeExplicit = true
                 }
+            case _ where arg.hasPrefix("--network="):
+                networkMode = String(arg.dropFirst("--network=".count))
+                networkModeExplicit = true
             case "--os":
                 // A missing value becomes "" so validation rejects it
                 i += 1
@@ -2367,8 +2454,17 @@ class CLIArgs {
                     fputs("Error: \(arg) requires an integer between 1 and 8\n", stderr)
                     exit(2)
                 }
-                guard let n = Int(args[i]), (1...8).contains(n) else {
-                    fputs("Error: invalid \(arg) '\(args[i])' (expected integer 1-8)\n", stderr)
+                let rawV = args[i]
+                guard !rawV.isEmpty, rawV.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }), let n = Int(rawV), (1...8).contains(n) else {
+                    fputs("Error: invalid \(arg) '\(rawV)' (expected integer 1-8)\n", stderr)
+                    exit(2)
+                }
+                vcpu = n
+                vcpuExplicit = true
+            case _ where arg.hasPrefix("--vcpu="):
+                let rawV = String(arg.dropFirst("--vcpu=".count))
+                guard !rawV.isEmpty, rawV.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }), let n = Int(rawV), (1...8).contains(n) else {
+                    fputs("Error: invalid --vcpu '\(rawV)' (expected integer 1-8)\n", stderr)
                     exit(2)
                 }
                 vcpu = n
@@ -2542,7 +2638,29 @@ class CLIArgs {
                 if i < args.count { name = args[i] }
             case "--ports":
                 i += 1
-                if i < args.count { ports = args[i] }
+                if i < args.count {
+                    ports = args[i]
+                } else {
+                    ports = ""
+                }
+            case _ where arg.hasPrefix("--ports="):
+                ports = String(arg.dropFirst("--ports=".count))
+            case "--fork":
+                i += 1
+                if i >= args.count || args[i].isEmpty || args[i].hasPrefix("-") {
+                    fputs("Error: --fork requires a service ID\n", stderr)
+                    exit(1)
+                }
+                fork = args[i]
+            case _ where arg.hasPrefix("--fork="):
+                let val = String(arg.dropFirst("--fork=".count))
+                if val.isEmpty {
+                    fputs("Error: --fork requires a service ID\n", stderr)
+                    exit(1)
+                }
+                fork = val
+            case "--no-start":
+                noStart = true
             case "--domains":
                 i += 1
                 if i >= args.count {
@@ -2862,6 +2980,48 @@ func handleSessionCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
 
 /// Handle service command
 func handleServiceCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
+    if args.noStart && args.fork == nil {
+        fputs("Error: --no-start applies to --fork\n", stderr)
+        exit(2)
+    }
+    if let forkId = args.fork {
+        let parsedPorts: [Int]? = try args.ports.map { try parseStrictPorts($0) }
+        let result = try serviceFork(
+            forkId,
+            name: args.name,
+            ports: parsedPorts,
+            vcpu: args.vcpuExplicit ? args.vcpu : nil,
+            networkMode: args.networkModeExplicit ? args.networkMode : nil,
+            start: args.noStart ? false : nil,
+            publicKey: pk,
+            secretKey: sk
+        )
+        if args.jsonOutput {
+            let jsonData = try JSONSerialization.data(withJSONObject: result)
+            print(String(data: jsonData, encoding: .utf8) ?? "{}")
+            return
+        }
+        let svc = (result["service"] as? [String: Any]) ?? result
+        print("Service forked")
+        if let sid = (svc["id"] as? String) ?? (svc["service_id"] as? String), !sid.isEmpty {
+            print("Service ID: \(sid)")
+        }
+        if let fname = svc["name"] as? String, !fname.isEmpty {
+            print("Name: \(fname)")
+        }
+        let from = (svc["forked_from"] as? String) ?? (result["forked_from"] as? String) ?? forkId
+        print("Forked from: \(from)")
+        if let st = (svc["state"] as? String) ?? (svc["status"] as? String), !st.isEmpty {
+            print("State: \(st)")
+        }
+        if let url = svc["url"] as? String, !url.isEmpty {
+            print("URL: \(url)")
+        }
+        if let ms = svc["fork_ms"] ?? result["fork_ms"], !(ms is NSNull) {
+            print("Fork time: \(ms) ms")
+        }
+        return
+    }
     if args.listFlag {
         let services = try listServices(publicKey: pk, secretKey: sk)
         print(formatListOutput(services, resourceType: "service"))
@@ -4101,6 +4261,30 @@ struct UnCLI {
             } catch {
                 fputs("Error: \(error)\n", stderr)
                 exit(2)
+            }
+        }
+
+        // Pre-validate service --fork / --no-start before credential resolution
+        if args.command == "service" {
+            if args.noStart && args.fork == nil {
+                fputs("Error: --no-start applies to --fork\n", stderr)
+                exit(2)
+            }
+            if let forkId = args.fork {
+                do {
+                    _ = try validatePathSegment(forkId, name: "serviceId")
+                    let parsedPorts: [Int]? = try args.ports.map { try parseStrictPorts($0) }
+                    _ = try buildServiceForkBody(
+                        name: args.name,
+                        ports: parsedPorts,
+                        vcpu: args.vcpuExplicit ? args.vcpu : nil,
+                        networkMode: args.networkModeExplicit ? args.networkMode : nil,
+                        start: args.noStart ? false : nil
+                    )
+                } catch {
+                    fputs("Error: \(error)\n", stderr)
+                    exit(2)
+                }
             }
         }
 

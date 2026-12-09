@@ -1214,6 +1214,106 @@ proc updateServiceDomains(serviceId, action, domains, publicKey, secretKey: stri
   let cmd = fmt"""curl -s -X PUT {apiUrl("/services/" & sid & "/domains")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
   return execCurlBody(cmd, json)
 
+proc parseStrictPortsJson(ports: string): string =
+  if ports.strip().len == 0:
+    stderr.writeLine(RED & "Error: --ports must be comma-separated port numbers 1-65535 (got '" & ports & "')" & RESET)
+    quit(1)
+  var nums: seq[string] = @[]
+  for raw in ports.split(','):
+    let tok = raw.strip()
+    if tok.len == 0 or tok.len > 5:
+      stderr.writeLine(RED & "Error: --ports must be comma-separated port numbers 1-65535 (got '" & ports & "')" & RESET)
+      quit(1)
+    for ch in tok:
+      if ch < '0' or ch > '9':
+        stderr.writeLine(RED & "Error: --ports must be comma-separated port numbers 1-65535 (got '" & ports & "')" & RESET)
+        quit(1)
+    let v = parseInt(tok)
+    if v < 1 or v > 65535:
+      stderr.writeLine(RED & "Error: --ports must be comma-separated port numbers 1-65535 (got '" & ports & "')" & RESET)
+      quit(1)
+    nums.add($v)
+  return "[" & nums.join(",") & "]"
+
+proc buildServiceForkBody(name = "", ports = "", vcpu = 0, network = "", start = -1,
+                          portsSet = false, networkSet = false): string =
+  if vcpu != 0 and (vcpu < 1 or vcpu > 8):
+    stderr.writeLine(RED & "Error: --vcpu must be between 1 and 8" & RESET)
+    quit(1)
+  if (networkSet or network != "") and network != "zerotrust" and network != "semitrusted":
+    stderr.writeLine(RED & "Error: --network must be zerotrust or semitrusted" & RESET)
+    quit(1)
+  var fields: seq[string] = @[]
+  if name != "":
+    fields.add("\"name\":\"" & escapeJson(name) & "\"")
+  if portsSet or ports != "":
+    fields.add("\"ports\":" & parseStrictPortsJson(ports))
+  if vcpu > 0:
+    fields.add("\"vcpu\":" & $vcpu)
+  if network != "":
+    fields.add("\"network_mode\":\"" & escapeJson(network) & "\"")
+  if start == 0:
+    fields.add("\"start\":false")
+  elif start == 1:
+    fields.add("\"start\":true")
+  return "{" & fields.join(",") & "}"
+
+proc serviceFork*(serviceId: string, name = "", ports = "", vcpu = 0, network = "", start = -1,
+                  publicKey = "", secretKey = ""): string =
+  let sid = pathId(serviceId)
+  let body = buildServiceForkBody(name, ports, vcpu, network, start)
+  let path = fmt"/services/{sid}/fork"
+  let authHeaders = buildAuthHeaders("POST", path, body, publicKey, secretKey)
+  let cmd = fmt"""curl -s -X POST {apiUrl(path)} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
+  return execCurlBody(cmd, body)
+
+proc cmdServiceFork(serviceId, name, ports: string, portsSet: bool, vcpu: int,
+                    network: string, networkSet: bool, start: int, jsonOut: bool,
+                    publicKey, secretKey: string) =
+  let sid = pathId(serviceId)
+  let body = buildServiceForkBody(name, ports, vcpu, network, start, portsSet, networkSet)
+  let path = fmt"/services/{sid}/fork"
+  let authHeaders = buildAuthHeaders("POST", path, body, publicKey, secretKey)
+  let cmd = fmt"""curl -s -X POST {apiUrl(path)} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
+  let resp = execCurlBody(cmd, body)
+  if jsonOut:
+    echo resp
+    return
+  echo GREEN & "Service forked" & RESET
+  try:
+    let root = parseJson(resp)
+    let svc = if root.kind == JObject and root.hasKey("service") and root["service"].kind == JObject:
+                root["service"]
+              else:
+                root
+    if svc.kind == JObject:
+      var fid = ""
+      if svc.hasKey("id") and svc["id"].kind == JString: fid = svc["id"].getStr()
+      elif svc.hasKey("service_id") and svc["service_id"].kind == JString: fid = svc["service_id"].getStr()
+      if fid != "": echo "Service ID: " & fid
+      if svc.hasKey("name") and svc["name"].kind == JString and svc["name"].getStr() != "":
+        echo "Name: " & svc["name"].getStr()
+      var fromId = serviceId
+      if svc.hasKey("forked_from") and svc["forked_from"].kind == JString and svc["forked_from"].getStr() != "":
+        fromId = svc["forked_from"].getStr()
+      elif root.kind == JObject and root.hasKey("forked_from") and root["forked_from"].kind == JString and root["forked_from"].getStr() != "":
+        fromId = root["forked_from"].getStr()
+      echo "Forked from: " & fromId
+      var st = ""
+      if svc.hasKey("state") and svc["state"].kind == JString: st = svc["state"].getStr()
+      elif svc.hasKey("status") and svc["status"].kind == JString: st = svc["status"].getStr()
+      if st != "": echo "State: " & st
+      if svc.hasKey("url") and svc["url"].kind == JString and svc["url"].getStr() != "":
+        echo "URL: " & svc["url"].getStr()
+      if svc.hasKey("fork_ms") and svc["fork_ms"].kind == JInt:
+        echo "Fork time: " & $svc["fork_ms"].getInt() & " ms"
+      elif root.kind == JObject and root.hasKey("fork_ms") and root["fork_ms"].kind == JInt:
+        echo "Fork time: " & $root["fork_ms"].getInt() & " ms"
+    else:
+      echo "Forked from: " & serviceId
+  except CatchableError:
+    echo "Forked from: " & serviceId
+
 proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list: bool, info, logs, tail, sleep, wake, destroy, resize: string, resizeVcpu: int, execute, command, dumpBootstrap, dumpFile, network: string, vcpu: int, unfreezeOnDemand: bool, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy: string, inputFiles: seq[string], svcEnvs: seq[string], svcEnvFile, envAction, envTarget: string, publicKey: string, secretKey: string, domains = "", inputFilesPath: seq[string] = @[], addDomain = "", removeDomain = "", setDomains = "", domainsSet = false, setShowFreezePage = "", setShowFreezePageEnabled = false) =
   # Handle env subcommand
   if envAction != "":
@@ -2613,6 +2713,9 @@ proc main() =
     stderr.writeLine("  --auto-unfreeze ID        Enable auto-unfreeze on HTTP request")
     stderr.writeLine("  --no-auto-unfreeze ID     Disable auto-unfreeze on HTTP request")
     stderr.writeLine("  --set-unfreeze-on-demand ID true|false  Set unfreeze_on_demand for service")
+    stderr.writeLine("  --fork ID                 Fork a running service into a new service")
+    stderr.writeLine("  --no-start                Create the fork without starting it (with --fork)")
+    stderr.writeLine("  --json                    Output raw JSON (with --fork)")
     stderr.writeLine("  -e KEY=VALUE        Set environment variable (for vault)")
     stderr.writeLine("  --env-file FILE     Load env vars from file (for vault)")
     stderr.writeLine("")
@@ -2621,6 +2724,67 @@ proc main() =
     stderr.writeLine("  -k SECRET_KEY       Explicit secret key")
     stderr.writeLine("  --account N         Use row N from accounts.csv (bypasses env vars)")
     quit(1)
+
+  # Pre-validate service --fork / --no-start flags before credential resolution
+  if args[0] == "service":
+    var preFork = ""
+    var preNoStart = false
+    var prePorts = ""
+    var prePortsSet = false
+    var preNet = ""
+    var preNetSet = false
+    var preVcpu = 0
+    var pi = 1
+    while pi < args.len:
+      let a = args[pi]
+      if a == "--fork":
+        if pi + 1 >= args.len or args[pi + 1].len == 0 or args[pi + 1][0] == '-':
+          stderr.writeLine(RED & "Error: --fork requires a service ID" & RESET)
+          quit(1)
+        inc pi
+        preFork = args[pi]
+      elif a.startsWith("--fork="):
+        let val = a[7 .. ^1]
+        if val.len == 0:
+          stderr.writeLine(RED & "Error: --fork requires a service ID" & RESET)
+          quit(1)
+        preFork = val
+      elif a == "--no-start":
+        preNoStart = true
+      elif a == "--ports":
+        prePorts = requireArg(args, pi, a)
+        prePortsSet = true
+      elif a.startsWith("--ports="):
+        prePorts = a[8 .. ^1]
+        prePortsSet = true
+      elif a == "-n" or a == "--network":
+        preNet = requireArg(args, pi, a)
+        preNetSet = true
+      elif a.startsWith("--network="):
+        preNet = a[10 .. ^1]
+        preNetSet = true
+      elif a == "-v" or a == "--vcpu":
+        preVcpu = parseVcpuArg(args, pi)
+      elif a.startsWith("--vcpu="):
+        let rawV = a[7 .. ^1]
+        var ok = rawV.len > 0
+        for ch in rawV:
+          if ch < '0' or ch > '9': ok = false
+        if not ok:
+          stderr.writeLine(RED & "Error: --vcpu must be an integer between 1 and 8" & RESET)
+          quit(1)
+        let pv = parseInt(rawV)
+        if pv < 1 or pv > 8:
+          stderr.writeLine(RED & "Error: --vcpu must be between 1 and 8" & RESET)
+          quit(1)
+        preVcpu = pv
+      inc pi
+    if preNoStart and preFork == "":
+      stderr.writeLine(RED & "Error: --no-start applies to --fork" & RESET)
+      quit(1)
+    if preFork != "":
+      discard pathId(preFork)
+      discard buildServiceForkBody("", prePorts, preVcpu, preNet, if preNoStart: 0 else: -1, prePortsSet, preNetSet)
 
   let credsCsv = credentialsCsvPath(argPublicKey, argSecretKey, accountIndex)
   let resolved = resolveCredentials(argPublicKey, argSecretKey, accountIndex)
@@ -2826,6 +2990,11 @@ proc main() =
     var setUnfreezeOnDemand, setUnfreezeOnDemandEnabled = ""
     var setShowFreezePage = ""
     var setShowFreezePageEnabled = false
+    var forkId = ""
+    var noStart = false
+    var serviceJson = false
+    var portsSet = false
+    var networkSet = false
     var inputFiles: seq[string] = @[]
     var inputFilesPath: seq[string] = @[]
     var svcEnvs: seq[string] = @[]
@@ -2857,7 +3026,17 @@ proc main() =
     while i < args.len:
       case args[i]
       of "--name": name = requireArg(args, i, args[i])
-      of "--ports": ports = requireArg(args, i, args[i])
+      of "--ports":
+        ports = requireArg(args, i, args[i])
+        portsSet = true
+      of "--fork":
+        if i + 1 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-':
+          stderr.writeLine(RED & "Error: --fork requires a service ID" & RESET)
+          quit(1)
+        inc i
+        forkId = args[i]
+      of "--no-start": noStart = true
+      of "--json": serviceJson = true
       of "--domains":
         domains = requireArg(args, i, args[i])
         domainsSet = true
@@ -2885,7 +3064,9 @@ proc main() =
       of "--snapshot": snapshotId = requireArg(args, i, args[i])
       of "--snapshot-name": snapshotName = requireArg(args, i, args[i])
       of "--hot": hot = true
-      of "-n", "--network": network = requireArg(args, i, args[i])
+      of "-n", "--network":
+        network = requireArg(args, i, args[i])
+        networkSet = true
       of "-v", "--vcpu": vcpu = parseVcpuArg(args, i); resizeVcpu = vcpu
       of "-k":
         let val = requireArg(args, i, args[i])
@@ -2937,8 +3118,41 @@ proc main() =
         else:
           stderr.writeLine("Error: File not found: " & file)
           quit(1)
-      else: discard
+      else:
+        if args[i].startsWith("--fork="):
+          let val = args[i][7 .. ^1]
+          if val.len == 0:
+            stderr.writeLine(RED & "Error: --fork requires a service ID" & RESET)
+            quit(1)
+          forkId = val
+        elif args[i].startsWith("--ports="):
+          ports = args[i][8 .. ^1]
+          portsSet = true
+        elif args[i].startsWith("--network="):
+          network = args[i][10 .. ^1]
+          networkSet = true
+        elif args[i].startsWith("--vcpu="):
+          let rawV = args[i][7 .. ^1]
+          var ok = rawV.len > 0
+          for ch in rawV:
+            if ch < '0' or ch > '9': ok = false
+          if not ok:
+            stderr.writeLine(RED & "Error: --vcpu must be an integer between 1 and 8" & RESET)
+            quit(1)
+          let pv = parseInt(rawV)
+          if pv < 1 or pv > 8:
+            stderr.writeLine(RED & "Error: --vcpu must be between 1 and 8" & RESET)
+            quit(1)
+          vcpu = pv
+          resizeVcpu = pv
       inc i
+    if noStart and forkId == "":
+      stderr.writeLine(RED & "Error: --no-start applies to --fork" & RESET)
+      quit(1)
+    if forkId != "":
+      cmdServiceFork(forkId, name, ports, portsSet, vcpu, network, networkSet,
+                     if noStart: 0 else: -1, serviceJson, publicKey, secretKey)
+      return
     if snapshotId != "":
       cmdSnapshot(false, "", "", snapshotId, "", "", "", "", "", "", snapshotName, "", "", hot, publicKey, secretKey)
       return

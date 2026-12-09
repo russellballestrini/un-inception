@@ -1635,6 +1635,118 @@ fn update_service_domains(service_id string, action string, domains string, pub_
 	return exec_curl_body(cmd, json)
 }
 
+fn strict_json_ports(ports string) string {
+	if ports.trim_space() == '' {
+		eprintln('${red}Error: --ports must be comma-separated port numbers 1-65535 (got \'${ports}\')${reset}')
+		exit(1)
+	}
+	mut out := []string{}
+	for raw in ports.split(',') {
+		p := raw.trim_space()
+		if p == '' || p.len > 5 {
+			eprintln('${red}Error: --ports must be comma-separated port numbers 1-65535 (got \'${ports}\')${reset}')
+			exit(1)
+		}
+		for ch in p {
+			if !ch.is_digit() {
+				eprintln('${red}Error: --ports must be comma-separated port numbers 1-65535 (got \'${ports}\')${reset}')
+				exit(1)
+			}
+		}
+		n := p.int()
+		if n < 1 || n > 65535 {
+			eprintln('${red}Error: --ports must be comma-separated port numbers 1-65535 (got \'${ports}\')${reset}')
+			exit(1)
+		}
+		out << n.str()
+	}
+	return '[' + out.join(',') + ']'
+}
+
+fn build_service_fork_body(name string, ports string, ports_set bool, vcpu int, network string, network_set bool, start int) string {
+	if vcpu != 0 && (vcpu < 1 || vcpu > 8) {
+		eprintln('${red}Error: --vcpu must be between 1 and 8${reset}')
+		exit(1)
+	}
+	if (network_set || network != '') && network != 'zerotrust' && network != 'semitrusted' {
+		eprintln('${red}Error: --network must be zerotrust or semitrusted${reset}')
+		exit(1)
+	}
+	mut fields := []string{}
+	if name != '' {
+		fields << '"name":"${escape_json(name)}"'
+	}
+	if ports_set || ports != '' {
+		fields << '"ports":${strict_json_ports(ports)}'
+	}
+	if vcpu > 0 {
+		fields << '"vcpu":${vcpu}'
+	}
+	if network != '' {
+		fields << '"network_mode":"${escape_json(network)}"'
+	}
+	if start == 0 {
+		fields << '"start":false'
+	} else if start == 1 {
+		fields << '"start":true'
+	}
+	return '{' + fields.join(',') + '}'
+}
+
+fn service_fork(service_id string, name string, ports string, vcpu int, network string, start int, pub_key string, secret_key string) string {
+	require_path_ids([service_id])
+	body := build_service_fork_body(name, ports, false, vcpu, network, false, start)
+	endpoint := '/services/${service_id}/fork'
+	sig_prefix := signed_shell_prefix('POST', endpoint, body, secret_key)
+	cmd := sig_prefix + curl_base('POST', endpoint, pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
+	return exec_curl_body(cmd, body)
+}
+
+fn cmd_service_fork(service_id string, name string, ports string, ports_set bool, vcpu int, network string, network_set bool, start int, json_out bool, api_key string) {
+	require_path_ids([service_id])
+	body := build_service_fork_body(name, ports, ports_set, vcpu, network, network_set, start)
+	pub_key := public_key_for(api_key)
+	secret_key := get_secret_key()
+	endpoint := '/services/${service_id}/fork'
+	sig_prefix := signed_shell_prefix('POST', endpoint, body, secret_key)
+	cmd := sig_prefix + curl_base('POST', endpoint, pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
+	resp := exec_curl_body(cmd, body)
+	if json_out {
+		println(resp)
+		return
+	}
+	println('${green}Service forked${reset}')
+	mut sid := extract_json_string(resp, 'id')
+	if sid == '' {
+		sid = extract_json_string(resp, 'service_id')
+	}
+	if sid != '' {
+		println('Service ID: ${sid}')
+	}
+	fname := extract_json_string(resp, 'name')
+	if fname != '' {
+		println('Name: ${fname}')
+	}
+	from := extract_json_string(resp, 'forked_from')
+	forked_from := if from != '' { from } else { service_id }
+	println('Forked from: ${forked_from}')
+	mut st := extract_json_string(resp, 'state')
+	if st == '' {
+		st = extract_json_string(resp, 'status')
+	}
+	if st != '' {
+		println('State: ${st}')
+	}
+	url := extract_json_string(resp, 'url')
+	if url != '' {
+		println('URL: ${url}')
+	}
+	ms := extract_json_bare(resp, 'fork_ms')
+	if ms != '' {
+		println('Fork time: ${ms} ms')
+	}
+}
+
 fn cmd_service(name string, ports string, service_type string, bootstrap string, bootstrap_file string, list bool, info string, logs string, tail string, sleep string, wake string, destroy string, lock_id string, unlock_id string, resize string, redeploy string, execute string, command string, dump_bootstrap string, dump_file string, network string, vcpu int, target_os string, input_files []string, input_files_path []string, svc_envs []string, svc_env_file string, unfreeze_on_demand bool, set_unfreeze_on_demand_id string, set_unfreeze_on_demand_enabled string, show_freeze_page_id string, show_freeze_page_enabled string, api_key string, domains string, add_domain_id string, remove_domain_id string, set_domains_id string, domains_set bool) {
 	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
@@ -3380,6 +3492,7 @@ fn main() {
 		eprintln('  service --no-show-freeze-page ID        Hide freeze page when frozen')
 		eprintln('  service --auto-unfreeze ID              Enable auto-unfreeze on HTTP request')
 		eprintln('  service --no-auto-unfreeze ID           Disable auto-unfreeze on HTTP request')
+		eprintln('  service --fork ID [--name N] [--ports P] [-v N] [-n MODE] [--no-start] [--json]  Fork a service')
 		eprintln('')
 		eprintln('Image commands:')
 		eprintln('  image --list              List all images')
@@ -3396,6 +3509,66 @@ fn main() {
 		eprintln('  image --clone ID --name NAME  Clone an image')
 		eprintln('  --description TEXT        Description for published or cloned image')
 		exit(1)
+	}
+
+	// Pre-validate service --fork / --no-start before credential resolution
+	if args[1] == 'service' {
+		mut pre_fork := ''
+		mut pre_no_start := false
+		mut pre_ports := ''
+		mut pre_ports_set := false
+		mut pre_net := ''
+		mut pre_net_set := false
+		mut pre_vcpu := 0
+		mut pi := 2
+		for pi < args.len {
+			a := args[pi]
+			if a == '--fork' {
+				if pi + 1 >= args.len || args[pi + 1].len == 0 || args[pi + 1].starts_with('-') {
+					eprintln('${red}Error: --fork requires a service ID${reset}')
+					exit(1)
+				}
+				pi++
+				pre_fork = args[pi]
+			} else if a.starts_with('--fork=') {
+				val := a['--fork='.len..]
+				if val.len == 0 {
+					eprintln('${red}Error: --fork requires a service ID${reset}')
+					exit(1)
+				}
+				pre_fork = val
+			} else if a == '--no-start' {
+				pre_no_start = true
+			} else if a == '--ports' {
+				pre_ports = require_arg(args, pi, '--ports')
+				pre_ports_set = true
+				pi++
+			} else if a.starts_with('--ports=') {
+				pre_ports = a['--ports='.len..]
+				pre_ports_set = true
+			} else if a == '-n' || a == '--network' {
+				pre_net = require_arg(args, pi, a)
+				pre_net_set = true
+				pi++
+			} else if a.starts_with('--network=') {
+				pre_net = a['--network='.len..]
+				pre_net_set = true
+			} else if a == '-v' || a == '--vcpu' {
+				pre_vcpu = parse_vcpu_arg(require_arg(args, pi, a))
+				pi++
+			} else if a.starts_with('--vcpu=') {
+				pre_vcpu = parse_vcpu_arg(a['--vcpu='.len..])
+			}
+			pi++
+		}
+		if pre_no_start && pre_fork == '' {
+			eprintln('${red}Error: --no-start applies to --fork${reset}')
+			exit(1)
+		}
+		if pre_fork != '' {
+			require_path_ids([pre_fork])
+			build_service_fork_body('', pre_ports, pre_ports_set, pre_vcpu, pre_net, pre_net_set, if pre_no_start { 0 } else { -1 })
+		}
 	}
 
 	creds_csv := credentials_csv_path(account_index, explicit_pub_key)
@@ -3609,6 +3782,11 @@ fn main() {
 		mut set_unfreeze_on_demand_enabled := ''
 		mut show_freeze_page_id := ''
 		mut show_freeze_page_enabled := ''
+		mut fork_id := ''
+		mut no_start := false
+		mut service_json := false
+		mut ports_set := false
+		mut network_set := false
 		mut domains := ''
 		mut domains_set := false
 		mut add_domain_id := ''
@@ -3642,8 +3820,19 @@ fn main() {
 				}
 				'--ports' {
 					ports = require_arg(args, i, '--ports')
+					ports_set = true
 					i++
 				}
+				'--fork' {
+					if i + 1 >= args.len || args[i + 1].len == 0 || args[i + 1].starts_with('-') {
+						eprintln('${red}Error: --fork requires a service ID${reset}')
+						exit(1)
+					}
+					fork_id = args[i + 1]
+					i++
+				}
+				'--no-start' { no_start = true }
+				'--json' { service_json = true }
 				'--type' {
 					service_type = require_arg(args, i, '--type')
 					i++
@@ -3798,6 +3987,7 @@ fn main() {
 					}
 					i++
 					network = args[i]
+					network_set = true
 				}
 				'-v', '--vcpu' {
 					vcpu = parse_vcpu_arg(require_arg(args, i, args[i]))
@@ -3855,7 +4045,24 @@ fn main() {
 						exit(1)
 					}
 				}
-				else {}
+				else {
+					if args[i].starts_with('--fork=') {
+						val := args[i]['--fork='.len..]
+						if val.len == 0 {
+							eprintln('${red}Error: --fork requires a service ID${reset}')
+							exit(1)
+						}
+						fork_id = val
+					} else if args[i].starts_with('--ports=') {
+						ports = args[i]['--ports='.len..]
+						ports_set = true
+					} else if args[i].starts_with('--network=') {
+						network = args[i]['--network='.len..]
+						network_set = true
+					} else if args[i].starts_with('--vcpu=') {
+						vcpu = parse_vcpu_arg(args[i]['--vcpu='.len..])
+					}
+				}
 			}
 			i++
 		}
@@ -3863,6 +4070,15 @@ fn main() {
 		// Handle env subcommand
 		if env_action != '' && env_target != '' {
 			cmd_service_env(env_action, env_target, svc_envs, svc_env_file, api_key)
+			return
+		}
+
+		if no_start && fork_id == '' {
+			eprintln('${red}Error: --no-start applies to --fork${reset}')
+			exit(1)
+		}
+		if fork_id != '' {
+			cmd_service_fork(fork_id, name, ports, ports_set, vcpu, network, network_set, if no_start { 0 } else { -1 }, service_json, api_key)
 			return
 		}
 

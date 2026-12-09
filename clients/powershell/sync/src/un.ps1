@@ -570,6 +570,91 @@ function Invoke-ServiceUpdateDomains {
     return Invoke-Api -Endpoint "/services/$safeId/domains" -Method "PUT" -Body $body
 }
 
+function Invoke-ServiceFork {
+    param(
+        [Parameter(Mandatory=$true)][string]$ServiceId,
+        [string]$Name = $null,
+        $Ports = $null,
+        $Vcpu = $null,
+        [string]$NetworkMode = $null,
+        $Start = $null
+    )
+
+    if ([string]::IsNullOrEmpty($ServiceId) -or $ServiceId.Length -gt 256 -or $ServiceId.Contains("..") -or $ServiceId -cnotmatch '^[A-Za-z0-9._-]+\z') {
+        throw "Invalid service ID: $ServiceId"
+    }
+
+    $payload = @{}
+    if (-not [string]::IsNullOrEmpty($Name)) {
+        $payload["name"] = $Name
+    }
+    if ($null -ne $Ports) {
+        $portList = @()
+        if ($Ports -is [string]) {
+            if ($Ports.Length -gt 0) {
+                foreach ($tok in ($Ports -split ",")) {
+                    $t = $tok.Trim()
+                    if ($t -notmatch '^[0-9]{1,5}\z' -or [int]$t -lt 1 -or [int]$t -gt 65535) {
+                        throw "Invalid ports list: $Ports"
+                    }
+                    $portList += [int]$t
+                }
+            }
+        } elseif ($Ports -is [System.Collections.IEnumerable]) {
+            foreach ($item in $Ports) {
+                if ($item -is [bool]) {
+                    throw "Invalid port: $item"
+                }
+                if ($item -is [int] -or $item -is [long]) {
+                    $p = [int]$item
+                } elseif ($item -is [string]) {
+                    $t = $item.Trim()
+                    if ($t -notmatch '^[0-9]{1,5}\z') {
+                        throw "Invalid port: $item"
+                    }
+                    $p = [int]$t
+                } else {
+                    throw "Invalid port: $item"
+                }
+                if ($p -lt 1 -or $p -gt 65535) {
+                    throw "Invalid port (must be 1-65535): $p"
+                }
+                $portList += $p
+            }
+        } else {
+            throw "Invalid ports: must be comma-separated string or integer array"
+        }
+        if ($portList.Count -gt 0) {
+            $payload["ports"] = @($portList)
+        }
+    }
+    if ($null -ne $Vcpu) {
+        if ($Vcpu -is [bool] -or -not ($Vcpu -is [int] -or $Vcpu -is [long])) {
+            throw "vcpu must be an integer between 1 and 8"
+        }
+        $vInt = [int]$Vcpu
+        if ($vInt -lt 1 -or $vInt -gt 8) {
+            throw "vcpu must be an integer between 1 and 8"
+        }
+        $payload["vcpu"] = $vInt
+    }
+    if (-not [string]::IsNullOrEmpty($NetworkMode)) {
+        if ($NetworkMode -cne "zerotrust" -and $NetworkMode -cne "semitrusted") {
+            throw "network_mode must be zerotrust or semitrusted"
+        }
+        $payload["network_mode"] = $NetworkMode
+    }
+    if ($null -ne $Start) {
+        if (-not ($Start -is [bool])) {
+            throw "start must be a boolean"
+        }
+        $payload["start"] = $Start
+    }
+
+    $body = if ($payload.Count -gt 0) { $payload | ConvertTo-Json -Depth 10 -Compress } else { "{}" }
+    return Invoke-Api -Endpoint "/services/$ServiceId/fork" -Method "POST" -Body $body
+}
+
 function Invoke-ServiceEnvStatus {
     param($ServiceId)
 
@@ -2108,6 +2193,8 @@ function Resolve-ServiceExecResult {
 function Invoke-Service {
     param($CmdArgs)
 
+    $CmdArgs = @($CmdArgs)
+
     # Parse env subcommand and -e/--env-file
     $envAction = $null
     $envTarget = $null
@@ -2140,6 +2227,146 @@ function Invoke-Service {
     # Handle env subcommand
     if ($envAction) {
         Invoke-ServiceEnv -Action $envAction -Target $envTarget -Envs $envs -EnvFile $envFile
+        return
+    }
+
+    # Check --fork / --no-start before any network/auth or --name service creation
+    $hasForkFlag = $false
+    $hasNoStartFlag = $false
+    for ($fi = 0; $fi -lt $CmdArgs.Count; $fi++) {
+        $fa = "$($CmdArgs[$fi])"
+        if ($fa -ceq "--fork" -or $fa.StartsWith("--fork=")) {
+            $hasForkFlag = $true
+        } elseif ($fa -ceq "--no-start") {
+            $hasNoStartFlag = $true
+        }
+    }
+
+    if ($hasNoStartFlag -and -not $hasForkFlag) {
+        [Console]::Error.WriteLine("Error: --no-start applies to --fork")
+        exit 1
+    }
+
+    if ($hasForkFlag) {
+        $forkId = $null
+        $forkName = $null
+        $forkPorts = $null
+        $hasForkPorts = $false
+        $forkVcpu = $null
+        $forkNetwork = $null
+        $hasForkNetwork = $false
+        $forkNoStart = $false
+        $forkJson = $false
+
+        for ($idx = 0; $idx -lt $CmdArgs.Count; $idx++) {
+            $tok = "$($CmdArgs[$idx])"
+            if ($tok -ceq "--fork") {
+                if (($idx + 1) -ge $CmdArgs.Count -or [string]::IsNullOrEmpty("$($CmdArgs[$idx + 1])") -or "$($CmdArgs[$idx + 1])".StartsWith("-")) {
+                    [Console]::Error.WriteLine("Error: --fork requires a service ID")
+                    exit 1
+                }
+                $idx++
+                $forkId = "$($CmdArgs[$idx])"
+            } elseif ($tok.StartsWith("--fork=")) {
+                $forkId = $tok.Substring(7)
+                if ([string]::IsNullOrEmpty($forkId)) {
+                    [Console]::Error.WriteLine("Error: --fork requires a service ID")
+                    exit 1
+                }
+            } elseif ($tok -ceq "--name") {
+                if (($idx + 1) -ge $CmdArgs.Count) {
+                    [Console]::Error.WriteLine("Error: --name requires a value")
+                    exit 1
+                }
+                $idx++
+                $forkName = "$($CmdArgs[$idx])"
+            } elseif ($tok.StartsWith("--name=")) {
+                $forkName = $tok.Substring(7)
+            } elseif ($tok -ceq "--ports") {
+                if (($idx + 1) -ge $CmdArgs.Count) {
+                    [Console]::Error.WriteLine("Error: --ports requires a value")
+                    exit 1
+                }
+                $idx++
+                $forkPorts = "$($CmdArgs[$idx])"
+                $hasForkPorts = $true
+            } elseif ($tok.StartsWith("--ports=")) {
+                $forkPorts = $tok.Substring(8)
+                $hasForkPorts = $true
+            } elseif ($tok -ceq "-v" -or $tok -ceq "--vcpu") {
+                if (($idx + 1) -ge $CmdArgs.Count) {
+                    [Console]::Error.WriteLine("Error: $tok requires an integer between 1 and 8")
+                    exit 1
+                }
+                $idx++
+                $vRaw = "$($CmdArgs[$idx])"
+                if ($vRaw -notmatch '^[0-9]+\z' -or [int]$vRaw -lt 1 -or [int]$vRaw -gt 8) {
+                    [Console]::Error.WriteLine("Error: --vcpu must be an integer between 1 and 8")
+                    exit 1
+                }
+                $forkVcpu = [int]$vRaw
+            } elseif ($tok.StartsWith("--vcpu=")) {
+                $vRaw = $tok.Substring(7)
+                if ($vRaw -notmatch '^[0-9]+\z' -or [int]$vRaw -lt 1 -or [int]$vRaw -gt 8) {
+                    [Console]::Error.WriteLine("Error: --vcpu must be an integer between 1 and 8")
+                    exit 1
+                }
+                $forkVcpu = [int]$vRaw
+            } elseif ($tok -ceq "-n" -or $tok -ceq "--network") {
+                if (($idx + 1) -ge $CmdArgs.Count) {
+                    [Console]::Error.WriteLine("Error: $tok requires an argument")
+                    exit 1
+                }
+                $idx++
+                $forkNetwork = "$($CmdArgs[$idx])"
+                $hasForkNetwork = $true
+            } elseif ($tok.StartsWith("--network=")) {
+                $forkNetwork = $tok.Substring(10)
+                $hasForkNetwork = $true
+            } elseif ($tok -ceq "--no-start") {
+                $forkNoStart = $true
+            } elseif ($tok -ceq "--json") {
+                $forkJson = $true
+            }
+        }
+
+        if ([string]::IsNullOrEmpty($forkId)) {
+            [Console]::Error.WriteLine("Error: --fork requires a service ID")
+            exit 1
+        }
+        if ($hasForkPorts -and [string]::IsNullOrEmpty($forkPorts)) {
+            [Console]::Error.WriteLine("Error: --ports must be comma-separated port numbers 1-65535")
+            exit 1
+        }
+        if ($hasForkNetwork -and ($forkNetwork -cne "zerotrust" -and $forkNetwork -cne "semitrusted")) {
+            [Console]::Error.WriteLine("Error: --network must be zerotrust or semitrusted")
+            exit 1
+        }
+
+        $forkParams = @{ ServiceId = $forkId }
+        if (-not [string]::IsNullOrEmpty($forkName)) { $forkParams["Name"] = $forkName }
+        if ($hasForkPorts) { $forkParams["Ports"] = $forkPorts }
+        if ($null -ne $forkVcpu) { $forkParams["Vcpu"] = $forkVcpu }
+        if ($hasForkNetwork) { $forkParams["NetworkMode"] = $forkNetwork }
+        if ($forkNoStart) { $forkParams["Start"] = $false }
+
+        try {
+            $result = Invoke-ServiceFork @forkParams
+        } catch {
+            [Console]::Error.WriteLine("Error: $_")
+            exit 1
+        }
+
+        if ($forkJson) {
+            $result | ConvertTo-Json -Depth 10 -Compress
+        } else {
+            $newId = if ($result.service_id) { $result.service_id } elseif ($result.id) { $result.id } else { "N/A" }
+            Write-Host "`e[32mService forked: $newId`e[0m"
+            if ($result.name) { Write-Host "Name: $($result.name)" }
+            if ($result.forked_from) { Write-Host "Forked from: $($result.forked_from)" }
+            if ($result.status) { Write-Host "Status: $($result.status)" }
+            if ($result.url) { Write-Host "URL: $($result.url)" }
+        }
         return
     }
 
@@ -3172,6 +3399,9 @@ Service options:
   --domains DOMAINS    Custom domains (comma-separated)
   --redeploy ID        Redeploy service (re-run bootstrap; optional --bootstrap CMD)
   --resize ID          Resize service (requires --vcpu or -v)
+  --fork ID            Fork service into a new service
+  --no-start           Create fork without starting it (with --fork)
+  --json               Output raw JSON (with --fork)
   --set-unfreeze-on-demand ID true|false  Enable/disable unfreeze-on-demand
   --show-freeze-page ID      Show freeze page when service is frozen
   --no-show-freeze-page ID   Hide freeze page when service is frozen

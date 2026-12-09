@@ -282,6 +282,8 @@ data class Args(
     var serviceDumpBootstrap: String? = null,
     var serviceDumpFile: String? = null,
     var serviceResize: String? = null,
+    var serviceFork: String? = null,
+    var serviceNoStart: Boolean = false,
     var serviceUnfreezeOnDemand: String? = null,
     var serviceUnfreezeOnDemandValue: Boolean? = null,
     var serviceCreateUnfreezeOnDemand: Boolean = false,
@@ -609,6 +611,58 @@ fun cmdSession(args: Args) {
 }
 
 fun cmdService(args: Args) {
+    if (args.serviceNoStart && args.serviceFork == null) {
+        System.err.println("${RED}Error: --no-start applies to --fork${RESET}")
+        exitProcess(1)
+    }
+
+    if (args.serviceFork != null) {
+        val forkId = args.serviceFork!!
+        try {
+            pathSeg(forkId)
+        } catch (e: IllegalArgumentException) {
+            System.err.println("${RED}Error: ${e.message}${RESET}")
+            exitProcess(1)
+        }
+        val forkPorts: List<Int>? = if (args.servicePorts != null) {
+            try {
+                parsePorts(args.servicePorts!!)
+            } catch (e: IllegalArgumentException) {
+                System.err.println("${RED}Error: ${e.message}${RESET}")
+                exitProcess(1)
+            }
+        } else null
+        val forkVcpu: Int? = if (args.vcpuSpecified) args.vcpu else null
+        val forkNetwork: String? = args.network
+        if (forkNetwork != null && forkNetwork != "zerotrust" && forkNetwork != "semitrusted") {
+            System.err.println("${RED}Error: --network must be zerotrust or semitrusted${RESET}")
+            exitProcess(1)
+        }
+        val forkStart: Boolean? = if (args.serviceNoStart) false else null
+        val (publicKey, secretKey) = getApiKeys(args.apiKey, args.accountIndex)
+        val result = serviceFork(
+            forkId,
+            name = args.serviceName,
+            ports = forkPorts,
+            vcpu = forkVcpu,
+            networkMode = forkNetwork,
+            start = forkStart,
+            publicKey = publicKey,
+            secretKey = secretKey
+        )
+        if (args.jsonOutput) {
+            println(toJson(result))
+        } else {
+            val newId = firstId(result, "service_id", "id")
+            println("${GREEN}Service forked: ${newId ?: "N/A"}${RESET}")
+            if (result.containsKey("name")) println("Name: ${result["name"]}")
+            if (result.containsKey("forked_from")) println("Forked from: ${result["forked_from"]}")
+            if (result.containsKey("status")) println("Status: ${result["status"]}")
+            if (result.containsKey("url")) println("URL: ${result["url"]}")
+        }
+        return
+    }
+
     val (publicKey, secretKey) = getApiKeys(args.apiKey, args.accountIndex)
 
     // Handle env subcommand
@@ -2384,6 +2438,14 @@ fun parseArgs(args: Array<String>): Args {
             "--destroy" -> result.serviceDestroy = requireArg(flag)
             "--redeploy" -> result.serviceRedeploy = requireArg(flag)
             "--resize" -> result.serviceResize = requireArg(flag)
+            "--fork" -> {
+                if (i + 1 >= args.size || args[i + 1].isEmpty() || args[i + 1].startsWith("-")) {
+                    System.err.println("${RED}Error: --fork requires a service ID${RESET}")
+                    exitProcess(1)
+                }
+                result.serviceFork = args[++i]
+            }
+            "--no-start" -> result.serviceNoStart = true
             "--add-domain" -> result.serviceAddDomain = requireArg(flag)
             "--remove-domain" -> result.serviceRemoveDomain = requireArg(flag)
             "--set-domains" -> result.serviceSetDomains = requireArg(flag)
@@ -2551,6 +2613,38 @@ fun parseArgs(args: Array<String>): Args {
             else -> {
                 if (flag.startsWith("--os=")) {
                     result.targetOs = parseOsFlag(flag.substring("--os=".length))
+                } else if (flag.startsWith("--fork=")) {
+                    val v = flag.substring("--fork=".length)
+                    if (v.isEmpty()) {
+                        System.err.println("${RED}Error: --fork requires a service ID${RESET}")
+                        exitProcess(1)
+                    }
+                    result.serviceFork = v
+                } else if (flag.startsWith("--name=")) {
+                    val v = flag.substring("--name=".length)
+                    when (result.command) {
+                        "image" -> result.imageName = v
+                        "snapshot" -> result.snapshotName = v
+                        else -> result.serviceName = v
+                    }
+                } else if (flag.startsWith("--ports=")) {
+                    val v = flag.substring("--ports=".length)
+                    when (result.command) {
+                        "image" -> result.imagePorts = v
+                        "snapshot" -> result.snapshotPorts = v
+                        else -> result.servicePorts = v
+                    }
+                } else if (flag.startsWith("--network=")) {
+                    result.network = flag.substring("--network=".length)
+                } else if (flag.startsWith("--vcpu=")) {
+                    val raw = flag.substring("--vcpu=".length)
+                    val parsedVcpu = if (raw.isNotEmpty() && raw.all { it in '0'..'9' }) raw.toIntOrNull() else null
+                    if (parsedVcpu == null || parsedVcpu < 1 || parsedVcpu > 8) {
+                        System.err.println("${RED}Error: vCPU must be an integer between 1 and 8${RESET}")
+                        exitProcess(1)
+                    }
+                    result.vcpu = parsedVcpu
+                    result.vcpuSpecified = true
                 } else if (flag.startsWith("--account=")) {
                     val parsedAccount = parseAccountIndex(flag.substring("--account=".length))
                     if (parsedAccount == null) {
@@ -2959,6 +3053,74 @@ fun serviceEnvExport(serviceId: String, publicKey: String? = null, secretKey: St
 fun serviceResize(serviceId: String, vcpu: Int, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
     return apiRequestPatch("/services/${pathSeg(serviceId)}", mapOf("vcpu" to vcpu), pk, sk)
+}
+
+fun serviceFork(
+    serviceId: String,
+    name: String? = null,
+    ports: Any? = null,
+    vcpu: Int? = null,
+    networkMode: String? = null,
+    start: Boolean? = null,
+    publicKey: String? = null,
+    secretKey: String? = null
+): Map<String, Any> {
+    val sid = pathSeg(serviceId)
+    val payload = mutableMapOf<String, Any>()
+    if (!name.isNullOrEmpty()) {
+        payload["name"] = name
+    }
+    if (ports != null) {
+        when (ports) {
+            is String -> {
+                if (ports.isNotEmpty()) {
+                    payload["ports"] = parsePorts(ports)
+                }
+            }
+            is Collection<*> -> {
+                val parsed = mutableListOf<Int>()
+                for (item in ports) {
+                    val p = when (item) {
+                        is Int -> item
+                        is Long -> if (item in 1..65535) item.toInt() else throw IllegalArgumentException("invalid port '$item' (must be 1-65535)")
+                        is String -> {
+                            val t = item.trim()
+                            if (t.isEmpty() || !t.all { it in '0'..'9' }) {
+                                throw IllegalArgumentException("invalid port '$t' (must be 1-65535)")
+                            }
+                            t.toIntOrNull() ?: throw IllegalArgumentException("invalid port '$t' (must be 1-65535)")
+                        }
+                        else -> throw IllegalArgumentException("invalid port '$item' (must be 1-65535)")
+                    }
+                    if (p !in 1..65535) {
+                        throw IllegalArgumentException("invalid port '$p' (must be 1-65535)")
+                    }
+                    parsed.add(p)
+                }
+                if (parsed.isNotEmpty()) {
+                    payload["ports"] = parsed
+                }
+            }
+            else -> throw IllegalArgumentException("ports must be a comma-separated string or list of integers")
+        }
+    }
+    if (vcpu != null) {
+        if (vcpu !in 1..8) {
+            throw IllegalArgumentException("vcpu must be between 1 and 8")
+        }
+        payload["vcpu"] = vcpu
+    }
+    if (!networkMode.isNullOrEmpty()) {
+        if (networkMode != "zerotrust" && networkMode != "semitrusted") {
+            throw IllegalArgumentException("network_mode must be zerotrust or semitrusted")
+        }
+        payload["network_mode"] = networkMode
+    }
+    if (start != null) {
+        payload["start"] = start
+    }
+    val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
+    return apiRequest("/services/$sid/fork", "POST", payload, pk, sk)
 }
 
 fun updateServiceDomains(serviceId: String, domains: List<String>, action: String = "custom_domains", publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
@@ -3455,6 +3617,9 @@ Service options:
   --unlock ID       Unlock service
   --destroy ID      Destroy service
   --resize ID       Resize service (requires --vcpu N)
+  --fork ID         Fork service into a new service
+  --no-start        Create fork without starting it (with --fork)
+  --json            Output raw JSON (with --fork)
   --add-domain ID   Add custom domains (requires --domains)
   --remove-domain ID  Remove custom domains (requires --domains)
   --set-domains ID  Replace all custom domains (requires --domains)

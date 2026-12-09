@@ -1463,6 +1463,17 @@ NSString* UNDetectLanguage(NSString* filename) {
 - (NSDictionary*)updateServiceDomains:(NSString*)serviceId action:(NSString*)action domains:(NSArray*)domains;
 
 /**
+ * Fork a running service into a new service (POST /services/:id/fork).
+ */
+- (NSDictionary*)serviceFork:(NSString*)serviceId;
+- (NSDictionary*)serviceFork:(NSString*)serviceId
+                        name:(NSString*)name
+                       ports:(NSArray*)ports
+                        vcpu:(NSNumber*)vcpu
+                 networkMode:(NSString*)networkMode
+                       start:(NSNumber*)start;
+
+/**
  * Execute a shell command inside a running service (POST /services/:id/execute).
  * Polls GET /jobs/:id if the server returns HTTP 202 / job_id.
  *
@@ -1910,6 +1921,118 @@ NSString* UNDetectLanguage(NSString* filename) {
     NSString* endpoint = [NSString stringWithFormat:@"/services/%@/domains", serviceId];
     NSDictionary* payload = [NSDictionary dictionaryWithObjectsAndKeys:cleaned, action, nil];
     return [self apiRequest:endpoint method:@"PUT" data:payload];
+}
+
+static NSArray* UNParseStrictPorts(NSString* raw, NSString** errorOut) {
+    NSCharacterSet* ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    if (!raw || [[raw stringByTrimmingCharactersInSet:ws] length] == 0) {
+        if (errorOut) {
+            *errorOut = [NSString stringWithFormat:@"--ports must be comma-separated port numbers 1-65535 (got '%@')", raw ? raw : @""];
+        }
+        return nil;
+    }
+    NSArray* parts = [raw componentsSeparatedByString:@","];
+    NSMutableArray* result = [NSMutableArray array];
+    {
+        NSUInteger i;
+        for (i = 0; i < [parts count]; i++) {
+            NSString* tok = [[parts objectAtIndex:i] stringByTrimmingCharactersInSet:ws];
+            const char* s = [tok UTF8String];
+            size_t len = s ? strlen(s) : 0;
+            if (len == 0 || len > 5) {
+                if (errorOut) {
+                    *errorOut = [NSString stringWithFormat:@"--ports must be comma-separated port numbers 1-65535 (got '%@')", raw];
+                }
+                return nil;
+            }
+            size_t j;
+            long val = 0;
+            for (j = 0; j < len; j++) {
+                if (s[j] < '0' || s[j] > '9') {
+                    if (errorOut) {
+                        *errorOut = [NSString stringWithFormat:@"--ports must be comma-separated port numbers 1-65535 (got '%@')", raw];
+                    }
+                    return nil;
+                }
+                val = val * 10 + (s[j] - '0');
+            }
+            if (val < 1 || val > 65535) {
+                if (errorOut) {
+                    *errorOut = [NSString stringWithFormat:@"--ports must be comma-separated port numbers 1-65535 (got '%@')", raw];
+                }
+                return nil;
+            }
+            [result addObject:[NSNumber numberWithInt:(int)val]];
+        }
+    }
+    return result;
+}
+
+static NSMutableDictionary* UNBuildServiceForkBody(NSString* name, NSArray* ports, NSNumber* vcpu,
+                                                   NSString* networkMode, NSNumber* start, NSString** errorOut) {
+    if (vcpu) {
+        int v = [vcpu intValue];
+        if (v < 1 || v > 8) {
+            if (errorOut) *errorOut = @"--vcpu must be between 1 and 8";
+            return nil;
+        }
+    }
+    if (networkMode) {
+        if (![networkMode isEqualToString:@"zerotrust"] && ![networkMode isEqualToString:@"semitrusted"]) {
+            if (errorOut) *errorOut = @"--network must be zerotrust or semitrusted";
+            return nil;
+        }
+    }
+    if (ports) {
+        NSUInteger i;
+        for (i = 0; i < [ports count]; i++) {
+            int p = [[ports objectAtIndex:i] intValue];
+            if (p < 1 || p > 65535) {
+                if (errorOut) *errorOut = @"--ports must be comma-separated port numbers 1-65535";
+                return nil;
+            }
+        }
+    }
+    NSMutableDictionary* body = [NSMutableDictionary dictionary];
+    if (name && [name length] > 0) {
+        [body setObject:name forKey:@"name"];
+    }
+    if (ports && [ports count] > 0) {
+        [body setObject:ports forKey:@"ports"];
+    }
+    if (vcpu) {
+        [body setObject:vcpu forKey:@"vcpu"];
+    }
+    if (networkMode && [networkMode length] > 0) {
+        [body setObject:networkMode forKey:@"network_mode"];
+    }
+    if (start) {
+        [body setObject:start forKey:@"start"];
+    }
+    return body;
+}
+
+- (NSDictionary*)serviceFork:(NSString*)serviceId {
+    return [self serviceFork:serviceId name:nil ports:nil vcpu:nil networkMode:nil start:nil];
+}
+
+- (NSDictionary*)serviceFork:(NSString*)serviceId
+                        name:(NSString*)name
+                       ports:(NSArray*)ports
+                        vcpu:(NSNumber*)vcpu
+                 networkMode:(NSString*)networkMode
+                       start:(NSNumber*)start {
+    NSDictionary* idError = UNPathIdError(serviceId);
+    if (idError) return idError;
+    NSString* errMsg = nil;
+    NSMutableDictionary* payload = UNBuildServiceForkBody(name, ports, vcpu, networkMode, start, &errMsg);
+    if (!payload) {
+        return [NSDictionary dictionaryWithObjectsAndKeys:
+                errMsg ? errMsg : @"invalid fork options", @"error",
+                [NSNumber numberWithBool:NO], @"success", nil];
+    }
+    NSString* endpoint = [NSString stringWithFormat:@"/services/%@/fork", serviceId];
+    return [self apiRequest:endpoint method:@"POST" data:payload];
 }
 
 - (NSDictionary*)serviceExecute:(NSString*)serviceId command:(NSString*)command {
@@ -3043,8 +3166,8 @@ void setServiceShowFreezePage(NSString* serviceId, BOOL enabled, NSString* publi
 }
 
 void cmdService(NSArray* args) {
-    NSString* publicKey, *secretKey;
-    UNGetApiKeysCLI(&publicKey, &secretKey);
+    NSString* publicKey = nil;
+    NSString* secretKey = nil;
     BOOL listMode = NO;
     NSString* infoId = nil;
     NSString* logsId = nil;
@@ -3079,6 +3202,11 @@ void cmdService(NSArray* args) {
     BOOL setUnfreezeOnDemandEnabled = NO;
     NSString* showFreezePageId = nil;
     BOOL showFreezePageEnabled = NO;
+    NSString* forkId = nil;
+    BOOL noStart = NO;
+    BOOL jsonOut = NO;
+    BOOL portsSpecified = NO;
+    BOOL networkSpecified = NO;
     NSMutableArray* inputFiles = [NSMutableArray array];
     NSMutableArray* inputFilesPath = [NSMutableArray array];
     NSMutableArray* envVars = [NSMutableArray array];
@@ -3090,6 +3218,7 @@ void cmdService(NSArray* args) {
             fprintf(stderr, "Usage: un.m service env <status|set|export|delete> <service_id> [options]\n");
             exit(1);
         }
+        UNGetApiKeysCLI(&publicKey, &secretKey);
         NSString* envAction = [args objectAtIndex:1];
         NSString* envTarget = [args objectAtIndex:2];
 
@@ -3214,8 +3343,33 @@ void cmdService(NSArray* args) {
                 dumpFile = val;
             } else if ([arg isEqualToString:@"--name"] && i + 1 < [args count]) {
                 name = [args objectAtIndex:++i];
-            } else if ([arg isEqualToString:@"--ports"] && i + 1 < [args count]) {
-                ports = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--ports"]) {
+                portsSpecified = YES;
+                if (i + 1 < [args count]) {
+                    ports = [args objectAtIndex:++i];
+                } else {
+                    ports = @"";
+                }
+            } else if ([arg hasPrefix:@"--ports="]) {
+                portsSpecified = YES;
+                ports = [arg substringFromIndex:[@"--ports=" length]];
+            } else if ([arg isEqualToString:@"--fork"]) {
+                if (i + 1 >= [args count] || [[args objectAtIndex:i + 1] length] == 0 || [[args objectAtIndex:i + 1] hasPrefix:@"-"]) {
+                    fprintf(stderr, "%sError: --fork requires a service ID%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                forkId = [args objectAtIndex:++i];
+            } else if ([arg hasPrefix:@"--fork="]) {
+                NSString* val = [arg substringFromIndex:[@"--fork=" length]];
+                if ([val length] == 0) {
+                    fprintf(stderr, "%sError: --fork requires a service ID%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                forkId = val;
+            } else if ([arg isEqualToString:@"--no-start"]) {
+                noStart = YES;
+            } else if ([arg isEqualToString:@"--json"]) {
+                jsonOut = YES;
             } else if ([arg isEqualToString:@"--domains"]) {
                 if (i + 1 >= [args count]) {
                     fprintf(stderr, "%sError: --domains requires a value%s\n", [RED UTF8String], [RESET UTF8String]);
@@ -3244,10 +3398,23 @@ void cmdService(NSArray* args) {
                 [envVars addObject:[args objectAtIndex:++i]];
             } else if ([arg isEqualToString:@"--env-file"] && i + 1 < [args count]) {
                 envFile = [args objectAtIndex:++i];
-            } else if (([arg isEqualToString:@"-n"] || [arg isEqualToString:@"--network"]) && i + 1 < [args count]) {
-                network = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"-n"] || [arg isEqualToString:@"--network"]) {
+                networkSpecified = YES;
+                if (i + 1 < [args count]) {
+                    network = [args objectAtIndex:++i];
+                } else {
+                    network = @"";
+                }
+            } else if ([arg hasPrefix:@"--network="]) {
+                networkSpecified = YES;
+                network = [arg substringFromIndex:[@"--network=" length]];
             } else if ([arg isEqualToString:@"-v"] || [arg isEqualToString:@"--vcpu"]) {
                 vcpu = UNParseVcpuCLI(arg, args, &i);
+            } else if ([arg hasPrefix:@"--vcpu="]) {
+                NSString* rawV = [arg substringFromIndex:[@"--vcpu=" length]];
+                NSArray* tmpArgs = [NSArray arrayWithObjects:@"--vcpu", rawV, nil];
+                NSUInteger tmpIdx = 0;
+                vcpu = UNParseVcpuCLI(@"--vcpu", tmpArgs, &tmpIdx);
             } else if ([arg isEqualToString:@"--unfreeze-on-demand"]) {
                 unfreezeOnDemand = YES;
             } else if ([arg isEqualToString:@"--set-unfreeze-on-demand"]) {
@@ -3301,6 +3468,91 @@ void cmdService(NSArray* args) {
                 showFreezePageEnabled = NO;
             }
         }
+    }
+
+    if (noStart && !forkId) {
+        fprintf(stderr, "%sError: --no-start applies to --fork%s\n", [RED UTF8String], [RESET UTF8String]);
+        exit(1);
+    }
+
+    NSMutableDictionary* forkPayload = nil;
+    if (forkId) {
+        UNRequirePathId(forkId);
+        NSString* errMsg = nil;
+        NSArray* parsedPorts = nil;
+        if (portsSpecified || ports) {
+            parsedPorts = UNParseStrictPorts(ports, &errMsg);
+            if (!parsedPorts) {
+                fprintf(stderr, "%sError: %s%s\n", [RED UTF8String], [errMsg UTF8String], [RESET UTF8String]);
+                exit(1);
+            }
+        }
+        NSNumber* vcpuNum = (vcpu > 0) ? [NSNumber numberWithInt:vcpu] : nil;
+        NSString* netArg = networkSpecified ? (network ? network : @"") : nil;
+        NSNumber* startNum = noStart ? [NSNumber numberWithBool:NO] : nil;
+        forkPayload = UNBuildServiceForkBody(name, parsedPorts, vcpuNum, netArg, startNum, &errMsg);
+        if (!forkPayload) {
+            fprintf(stderr, "%sError: %s%s\n", [RED UTF8String], [errMsg UTF8String], [RESET UTF8String]);
+            exit(1);
+        }
+    }
+
+    UNGetApiKeysCLI(&publicKey, &secretKey);
+
+    if (forkId) {
+        NSString* endpoint = [NSString stringWithFormat:@"/services/%@/fork", forkId];
+        NSDictionary* result = apiRequestCLI(endpoint, @"POST", forkPayload, publicKey, secretKey);
+        if (jsonOut) {
+            NSError* jErr = nil;
+            NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:0 error:&jErr];
+            if (jsonData) {
+                NSString* jsonStr = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
+                printf("%s\n", [jsonStr UTF8String]);
+            } else {
+                printf("{}\n");
+            }
+            return;
+        }
+        id nested = [result objectForKey:@"service"];
+        NSDictionary* svc = [nested isKindOfClass:[NSDictionary class]] ? (NSDictionary*)nested : result;
+        printf("%sService forked%s\n", [GREEN UTF8String], [RESET UTF8String]);
+        id sidObj = [svc objectForKey:@"id"];
+        if (![sidObj isKindOfClass:[NSString class]] || [(NSString*)sidObj length] == 0) {
+            sidObj = [svc objectForKey:@"service_id"];
+        }
+        if ([sidObj isKindOfClass:[NSString class]] && [(NSString*)sidObj length] > 0) {
+            printf("Service ID: %s\n", [(NSString*)sidObj UTF8String]);
+        }
+        id fnameObj = [svc objectForKey:@"name"];
+        if ([fnameObj isKindOfClass:[NSString class]] && [(NSString*)fnameObj length] > 0) {
+            printf("Name: %s\n", [(NSString*)fnameObj UTF8String]);
+        }
+        id fromObj = [svc objectForKey:@"forked_from"];
+        if (![fromObj isKindOfClass:[NSString class]] || [(NSString*)fromObj length] == 0) {
+            fromObj = [result objectForKey:@"forked_from"];
+        }
+        NSString* fromStr = ([fromObj isKindOfClass:[NSString class]] && [(NSString*)fromObj length] > 0)
+            ? (NSString*)fromObj : forkId;
+        printf("Forked from: %s\n", [fromStr UTF8String]);
+        id stObj = [svc objectForKey:@"state"];
+        if (![stObj isKindOfClass:[NSString class]] || [(NSString*)stObj length] == 0) {
+            stObj = [svc objectForKey:@"status"];
+        }
+        if ([stObj isKindOfClass:[NSString class]] && [(NSString*)stObj length] > 0) {
+            printf("State: %s\n", [(NSString*)stObj UTF8String]);
+        }
+        id urlObj = [svc objectForKey:@"url"];
+        if ([urlObj isKindOfClass:[NSString class]] && [(NSString*)urlObj length] > 0) {
+            printf("URL: %s\n", [(NSString*)urlObj UTF8String]);
+        }
+        id msObj = [svc objectForKey:@"fork_ms"];
+        if (!msObj || msObj == [NSNull null]) {
+            msObj = [result objectForKey:@"fork_ms"];
+        }
+        if (msObj && msObj != [NSNull null]) {
+            printf("Fork time: %s ms\n", [[msObj description] UTF8String]);
+        }
+        return;
     }
 
     if (setUnfreezeOnDemandId) {
@@ -5163,6 +5415,9 @@ void showHelp(void) {
     printf("  --no-auto-unfreeze ID     Disable auto-unfreeze\n");
     printf("  --show-freeze-page ID     Show freeze page when frozen (default)\n");
     printf("  --no-show-freeze-page ID  Return JSON error when frozen\n");
+    printf("  --fork ID                 Fork a running service into a new service\n");
+    printf("  --no-start                Create the fork without starting it (with --fork)\n");
+    printf("  --json                    Output raw JSON (with --fork)\n");
     printf("  --domains DOMAINS   Comma-separated custom domains\n");
     printf("  --name NAME     Create service with name\n");
     printf("  --ports PORTS   Comma-separated ports\n");

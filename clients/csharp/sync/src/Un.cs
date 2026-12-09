@@ -1318,6 +1318,51 @@ class Un
 
     static void CmdService(Args args)
     {
+        if (args.ServiceNoStart && args.ServiceFork == null)
+        {
+            Console.Error.WriteLine($"{RED}Error: --no-start applies to --fork{RESET}");
+            Environment.Exit(1);
+        }
+
+        if (args.ServiceFork != null)
+        {
+            Un.Seg(args.ServiceFork);
+            if (args.ServicePorts != null)
+            {
+                ParsePorts(args.ServicePorts);
+            }
+            if (args.Network != null && args.Network != "zerotrust" && args.Network != "semitrusted")
+            {
+                Console.Error.WriteLine($"{RED}Error: --network must be zerotrust or semitrusted{RESET}");
+                Environment.Exit(1);
+            }
+            var (forkPk, forkSk) = GetApiKeys(args.ApiKey, args.Account);
+            var forkResult = Unsandbox.ServiceFork(
+                args.ServiceFork,
+                args.ServiceName,
+                args.ServicePorts,
+                args.VcpuSpecified ? (int?)args.Vcpu : null,
+                args.Network,
+                args.ServiceNoStart ? (bool?)false : null,
+                forkPk,
+                forkSk);
+            if (args.LanguagesJson)
+            {
+                Console.WriteLine(ToJson(forkResult));
+            }
+            else
+            {
+                string newId = forkResult.ContainsKey("service_id") ? forkResult["service_id"]?.ToString()
+                    : (forkResult.ContainsKey("id") ? forkResult["id"]?.ToString() : "N/A");
+                Console.WriteLine($"{GREEN}Service forked: {newId}{RESET}");
+                if (forkResult.ContainsKey("name")) Console.WriteLine($"Name: {forkResult["name"]}");
+                if (forkResult.ContainsKey("forked_from")) Console.WriteLine($"Forked from: {forkResult["forked_from"]}");
+                if (forkResult.ContainsKey("status")) Console.WriteLine($"Status: {forkResult["status"]}");
+                if (forkResult.ContainsKey("url")) Console.WriteLine($"URL: {forkResult["url"]}");
+            }
+            return;
+        }
+
         var (publicKey, secretKey) = GetApiKeys(args.ApiKey, args.Account);
 
         // Handle env subcommand
@@ -2495,6 +2540,8 @@ class Un
         public string ServiceWake = null;
         public string ServiceDestroy = null;
         public string ServiceResize = null;
+        public string ServiceFork = null;
+        public bool ServiceNoStart = false;
         public string ServiceType = null;
         public string ServiceExecute = null;
         public string ServiceCommand = null;
@@ -2773,6 +2820,40 @@ class Un
             else if (arg == "--unfreeze") result.ServiceWake = RequireArg(args, ref i, arg);
             else if (arg == "--destroy") result.ServiceDestroy = RequireArg(args, ref i, arg);
             else if (arg == "--resize") result.ServiceResize = RequireArg(args, ref i, arg);
+            else if (arg == "--fork")
+            {
+                if (i + 1 >= args.Length || string.IsNullOrEmpty(args[i + 1]) || args[i + 1].StartsWith("-"))
+                {
+                    Console.Error.WriteLine($"{RED}Error: --fork requires a service ID{RESET}");
+                    Environment.Exit(1);
+                }
+                result.ServiceFork = args[++i];
+            }
+            else if (arg.StartsWith("--fork="))
+            {
+                string forkVal = arg.Substring("--fork=".Length);
+                if (string.IsNullOrEmpty(forkVal))
+                {
+                    Console.Error.WriteLine($"{RED}Error: --fork requires a service ID{RESET}");
+                    Environment.Exit(1);
+                }
+                result.ServiceFork = forkVal;
+            }
+            else if (arg == "--no-start") result.ServiceNoStart = true;
+            else if (arg.StartsWith("--name=")) result.ServiceName = arg.Substring("--name=".Length);
+            else if (arg.StartsWith("--ports=")) result.ServicePorts = arg.Substring("--ports=".Length);
+            else if (arg.StartsWith("--network=")) result.Network = arg.Substring("--network=".Length);
+            else if (arg.StartsWith("--vcpu="))
+            {
+                int parsedVcpu;
+                if (!int.TryParse(arg.Substring("--vcpu=".Length), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out parsedVcpu) || parsedVcpu < 1 || parsedVcpu > 8)
+                {
+                    Console.Error.WriteLine($"{RED}Error: vCPU must be an integer between 1 and 8{RESET}");
+                    Environment.Exit(1);
+                }
+                result.Vcpu = parsedVcpu;
+                result.VcpuSpecified = true;
+            }
             else if (arg == "--add-domain") result.ServiceAddDomain = RequireArg(args, ref i, arg);
             else if (arg == "--remove-domain") result.ServiceRemoveDomain = RequireArg(args, ref i, arg);
             else if (arg == "--set-domains") result.ServiceSetDomains = RequireArg(args, ref i, arg);
@@ -3353,6 +3434,9 @@ Service options:
   --unfreeze-on-demand      Enable unfreeze-on-demand when creating service (alias: --with-unfreeze-on-demand)
   --destroy ID      Destroy service
   --resize ID       Resize service (requires --vcpu N)
+  --fork ID         Fork service into a new service
+  --no-start        Create fork without starting it (with --fork)
+  --json            Output raw JSON (with --fork)
   --add-domain ID   Add custom domains (requires --domains)
   --remove-domain ID  Remove custom domains (requires --domains)
   --set-domains ID  Replace all custom domains (requires --domains)
@@ -4032,6 +4116,78 @@ public static class Unsandbox
         // PATCH /services/:id with {"vcpu": N} (there is no /resize route)
         try { ApiCall($"/services/{Un.Seg(serviceId)}", "PATCH", payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static Dictionary<string, object> ServiceFork(
+        string serviceId,
+        string name = null,
+        string ports = null,
+        int? vcpu = null,
+        string networkMode = null,
+        bool? start = null,
+        string publicKey = null,
+        string secretKey = null)
+    {
+        string sid = Un.Seg(serviceId);
+        var payload = new Dictionary<string, object>();
+        if (!string.IsNullOrEmpty(name)) payload["name"] = name;
+        if (ports != null && ports.Length > 0) payload["ports"] = ParsePorts(ports);
+        if (vcpu.HasValue)
+        {
+            if (vcpu.Value < 1 || vcpu.Value > 8)
+                throw new ArgumentException("vcpu must be between 1 and 8", nameof(vcpu));
+            payload["vcpu"] = vcpu.Value;
+        }
+        if (!string.IsNullOrEmpty(networkMode))
+        {
+            if (networkMode != "zerotrust" && networkMode != "semitrusted")
+                throw new ArgumentException("network_mode must be zerotrust or semitrusted", nameof(networkMode));
+            payload["network_mode"] = networkMode;
+        }
+        if (start.HasValue) payload["start"] = start.Value;
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        return ApiCall($"/services/{sid}/fork", "POST", payload, pk, sk);
+    }
+
+    public static Dictionary<string, object> ServiceFork(
+        string serviceId,
+        string name,
+        IEnumerable<int> ports,
+        int? vcpu = null,
+        string networkMode = null,
+        bool? start = null,
+        string publicKey = null,
+        string secretKey = null)
+    {
+        string sid = Un.Seg(serviceId);
+        var payload = new Dictionary<string, object>();
+        if (!string.IsNullOrEmpty(name)) payload["name"] = name;
+        if (ports != null)
+        {
+            var list = new List<int>();
+            foreach (var p in ports)
+            {
+                if (p < 1 || p > 65535)
+                    throw new ArgumentException($"invalid port '{p}' (must be 1-65535)", nameof(ports));
+                list.Add(p);
+            }
+            if (list.Count > 0) payload["ports"] = list;
+        }
+        if (vcpu.HasValue)
+        {
+            if (vcpu.Value < 1 || vcpu.Value > 8)
+                throw new ArgumentException("vcpu must be between 1 and 8", nameof(vcpu));
+            payload["vcpu"] = vcpu.Value;
+        }
+        if (!string.IsNullOrEmpty(networkMode))
+        {
+            if (networkMode != "zerotrust" && networkMode != "semitrusted")
+                throw new ArgumentException("network_mode must be zerotrust or semitrusted", nameof(networkMode));
+            payload["network_mode"] = networkMode;
+        }
+        if (start.HasValue) payload["start"] = start.Value;
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        return ApiCall($"/services/{sid}/fork", "POST", payload, pk, sk);
     }
 
     public static Dictionary<string, object> UpdateServiceDomains(string serviceId, List<string> domains, string action = "custom_domains", string publicKey = null, string secretKey = null)

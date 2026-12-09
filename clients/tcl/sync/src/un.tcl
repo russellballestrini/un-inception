@@ -1159,6 +1159,51 @@ namespace eval Un {
         return [api_request_json "/services/[path_id $service_id]" "PATCH" $body $public_key $secret_key]
     }
 
+    proc service_fork {service_id {name ""} {ports ""} {vcpu ""} {network_mode ""} {start ""} {public_key ""} {secret_key ""} {raw_json 0}} {
+        set sid [path_id $service_id]
+        set fields {}
+        if {$name ne ""} {
+            lappend fields "\"name\":[::json::write string $name]"
+        }
+        if {$ports ne ""} {
+            set p_nums [validate_ports_csv $ports]
+            lappend fields "\"ports\":\[[join $p_nums ,]\]"
+        }
+        if {$vcpu ne ""} {
+            if {![string is integer -strict $vcpu] || $vcpu < 1 || $vcpu > 8} {
+                set msg "invalid vcpu '$vcpu' (expected integer 1-8)"
+                set_error $msg
+                error $msg
+            }
+            lappend fields "\"vcpu\":$vcpu"
+        }
+        if {$network_mode ne ""} {
+            if {$network_mode ne "zerotrust" && $network_mode ne "semitrusted"} {
+                set msg "invalid network_mode '$network_mode' (expected zerotrust or semitrusted)"
+                set_error $msg
+                error $msg
+            }
+            lappend fields "\"network_mode\":[::json::write string $network_mode]"
+        }
+        if {$start ne ""} {
+            if {$start ne "true" && $start ne "false"} {
+                set msg "invalid start value '$start' (expected true or false)"
+                set_error $msg
+                error $msg
+            }
+            lappend fields "\"start\":$start"
+        }
+        set body "\{[join $fields ,]\}"
+        if {$raw_json} {
+            lassign [api_request "/services/$sid/fork" "POST" $body $public_key $secret_key] ncode response retry_after
+            if {$ncode >= 200 && $ncode < 300} {
+                return $response
+            }
+            fail_http $ncode $response $retry_after
+        }
+        return [api_request_json "/services/$sid/fork" "POST" $body $public_key $secret_key]
+    }
+
     proc service_redeploy {service_id {bootstrap ""} {public_key ""} {secret_key ""} {bootstrap_content ""} {input_files ""}} {
         set fields {}
         if {$bootstrap ne ""} {
@@ -2071,8 +2116,11 @@ Requires a partner API key with log access enabled."
         set target ""
         set name ""
         set ports ""
+        set ports_set 0
         set domains ""
         set domains_set 0
+        set no_start 0
+        set as_json 0
         set service_type ""
         set bootstrap ""
         set bootstrap_file ""
@@ -2233,7 +2281,7 @@ Requires a partner API key with log access enabled."
                     lappend input_files $encoded
                 }
                 --name { incr i; set name [require_arg $args $i $arg] }
-                --ports { incr i; set ports [require_arg $args $i $arg] }
+                --ports { incr i; set ports [require_arg $args $i $arg]; set ports_set 1 }
                 --domains { incr i; set domains [require_arg $args $i $arg]; set domains_set 1 }
                 --type { incr i; set service_type [require_arg $args $i $arg] }
                 --bootstrap { incr i; set bootstrap [require_arg $args $i $arg] }
@@ -2290,7 +2338,28 @@ Requires a partner API key with log access enabled."
                         set uod_enabled "false"
                     }
                 }
+                --fork {
+                    if {$i + 1 >= [llength $args]} {
+                        puts stderr "${RED}Error: --fork requires a service ID${RESET}"
+                        exit 1
+                    }
+                    incr i
+                    set svc_id [lindex $args $i]
+                    if {$svc_id eq "" || [string index $svc_id 0] eq "-"} {
+                        puts stderr "${RED}Error: --fork requires a service ID${RESET}"
+                        exit 1
+                    }
+                    set action "fork"
+                    set target $svc_id
+                }
+                --no-start { set no_start 1 }
+                --json { set as_json 1 }
             }
+        }
+
+        if {$no_start && $action ne "fork"} {
+            puts stderr "${RED}Error: --no-start applies to --fork${RESET}"
+            exit 1
         }
 
         if {$bootstrap_file ne ""} {
@@ -2523,6 +2592,32 @@ Requires a partner API key with log access enabled."
                 service_set_show_freeze_page $target $sfp_enabled
                 puts "${GREEN}Service show_freeze_page set to $sfp_enabled: $target${RESET}"
             }
+            fork {
+                if {$ports_set} {
+                    validate_ports_csv $ports
+                }
+                if {$network_mode ne "" && $network_mode ne "zerotrust" && $network_mode ne "semitrusted"} {
+                    puts stderr "${RED}Error: invalid --network '$network_mode' (expected zerotrust or semitrusted)${RESET}"
+                    exit 1
+                }
+                set start_arg [expr {$no_start ? "false" : ""}]
+                if {$as_json} {
+                    puts [service_fork $target $name $ports $svc_vcpu $network_mode $start_arg "" "" 1]
+                } else {
+                    set result [service_fork $target $name $ports $svc_vcpu $network_mode $start_arg]
+                    set new_id ""
+                    if {[dict exists $result id]} {
+                        set new_id [dict get $result id]
+                    } elseif {[dict exists $result service_id]} {
+                        set new_id [dict get $result service_id]
+                    }
+                    puts "${GREEN}Service forked: $new_id${RESET}"
+                    if {[dict exists $result name]} { puts "Name: [dict get $result name]" }
+                    if {[dict exists $result forked_from]} { puts "Forked from: [dict get $result forked_from]" }
+                    if {[dict exists $result url]} { puts "URL: [dict get $result url]" }
+                    if {[dict exists $result status]} { puts "Status: [dict get $result status]" }
+                }
+            }
             snapshot {
                 set result [snapshot_service $target $snap_name $hot]
                 puts "${GREEN}Snapshot created${RESET}"
@@ -2538,7 +2633,7 @@ Requires a partner API key with log access enabled."
                     puts "${GREEN}Service created${RESET}"
                     puts $result
                 } else {
-                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--add-domain ID --domains D|--remove-domain ID --domains D|--set-domains ID --domains D|--logs ID|--tail ID|--redeploy ID \[--bootstrap CMD\] \[--bootstrap-file FILE\] \[-f FILE\]|--execute ID CMD|--dump-bootstrap ID \[FILE\] \[--dump-file FILE\]|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--show-freeze-page ID|--no-show-freeze-page ID|--auto-unfreeze ID|--no-auto-unfreeze ID|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--vcpu N\] \[-n MODE\] \[--unfreeze-on-demand\] \[-f FILE\] \[-e KEY=VAL\] \[--env-file FILE\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
+                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--add-domain ID --domains D|--remove-domain ID --domains D|--set-domains ID --domains D|--logs ID|--tail ID|--redeploy ID \[--bootstrap CMD\] \[--bootstrap-file FILE\] \[-f FILE\]|--execute ID CMD|--dump-bootstrap ID \[FILE\] \[--dump-file FILE\]|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--show-freeze-page ID|--no-show-freeze-page ID|--auto-unfreeze ID|--no-auto-unfreeze ID|--fork ID \[--name NAME\] \[--ports P\] \[-v N\] \[-n MODE\] \[--no-start\] \[--json\]|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--vcpu N\] \[-n MODE\] \[--unfreeze-on-demand\] \[-f FILE\] \[-e KEY=VAL\] \[--env-file FILE\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
                     exit 1
                 }
             }
@@ -2941,6 +3036,9 @@ Service options:
   --dump-file FILE            Output file path for --dump-bootstrap
   --show-freeze-page ID       Show freeze page when service is frozen
   --no-show-freeze-page ID    Hide freeze page when service is frozen
+  --fork ID                   Fork service (optional: --name, --ports, -v/--vcpu, -n/--network, --no-start, --json)
+  --no-start                  Create forked service without starting it (with --fork)
+  --json                      Output raw JSON response
   --auto-unfreeze ID          Enable auto-unfreeze on HTTP request
   --no-auto-unfreeze ID       Disable auto-unfreeze on HTTP request
   --set-unfreeze-on-demand ID true|false  Set unfreeze_on_demand for service

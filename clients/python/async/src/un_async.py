@@ -2545,11 +2545,15 @@ def _fork_body(name=None, ports=None, vcpu=None, network=None, start=None) -> Di
     body: Dict[str, Any] = {}
     if name:
         body["name"] = name
-    if ports:
+    if ports is not None and ports != "" and not (isinstance(ports, (list, tuple)) and len(ports) == 0):
         body["ports"] = _fork_ports(ports)
-    if vcpu is not None and int(vcpu) > 0:
-        body["vcpu"] = int(vcpu)
-    if network:
+    if vcpu is not None:
+        if isinstance(vcpu, bool) or not isinstance(vcpu, int) or vcpu < 1 or vcpu > 8:
+            raise ValueError(f"vcpu must be an integer 1-8 (got {vcpu!r})")
+        body["vcpu"] = vcpu
+    if network is not None and network != "":
+        if network not in ("zerotrust", "semitrusted"):
+            raise ValueError(f"network must be 'zerotrust' or 'semitrusted' (got {network!r})")
         body["network_mode"] = network
     if start is not None:
         body["start"] = bool(start)
@@ -2647,11 +2651,12 @@ async def service_fork(
     Returns:
         Response dict describing the new service (id, forked_from, fork_ms, ...)
     """
+    sid = _validate_path_segment(service_id, "service_id")
     body = _fork_body(name, ports, vcpu, network, start)
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     return await _make_request(
         "POST",
-        f"/services/{_validate_path_segment(service_id, 'service_id')}/fork",
+        f"/services/{sid}/fork",
         public_key,
         secret_key,
         body,
@@ -3907,6 +3912,42 @@ def _non_negative_int(value: str) -> int:
     return n
 
 
+class _TrackExplicitNetwork(argparse.Action):
+    """Record when -n/--network was explicitly passed on the CLI."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "_network_explicit", True)
+
+
+def _print_fork_result(result: Dict[str, Any], source_id: str, as_json: bool = False) -> None:
+    """Print service fork result (raw JSON with --json, or human-readable summary)."""
+    if as_json:
+        print(json.dumps(result))
+        return
+    svc = result.get("service") if isinstance(result, dict) and isinstance(result.get("service"), dict) else (result if isinstance(result, dict) else {})
+    print("Service forked")
+    sid = svc.get("id") or svc.get("service_id")
+    if sid:
+        print(f"Service ID: {sid}")
+    name = svc.get("name")
+    if name:
+        print(f"Name: {name}")
+    forked_from = svc.get("forked_from") or (result.get("forked_from") if isinstance(result, dict) else None) or source_id
+    print(f"Forked from: {forked_from}")
+    state = svc.get("state") or svc.get("status")
+    if state:
+        print(f"State: {state}")
+    url = svc.get("url")
+    if url:
+        print(f"URL: {url}")
+    fork_ms = svc.get("fork_ms")
+    if fork_ms is None and isinstance(result, dict):
+        fork_ms = result.get("fork_ms")
+    if fork_ms is not None:
+        print(f"Fork time: {fork_ms} ms")
+
+
 def _build_parser(subcommands: bool = True) -> argparse.ArgumentParser:
     """Build the argument parser for the CLI.
 
@@ -3953,7 +3994,8 @@ Examples:
     parser.add_argument("-k", "--secret-key", metavar="KEY",
                         help="API secret key")
     parser.add_argument("-n", "--network", choices=["zerotrust", "semitrusted"],
-                        default="zerotrust", help="Network mode (default: zerotrust)")
+                        default="zerotrust", action=_TrackExplicitNetwork,
+                        help="Network mode (default: zerotrust)")
     parser.add_argument("-v", "--vcpu", type=int, default=None, choices=range(1, 9),
                         metavar="N", help="vCPU count (1-8, default: 1)")
     parser.add_argument("-y", "--yes", action="store_true",
@@ -4066,6 +4108,12 @@ Examples:
                                help="Dump bootstrap script from service (optional output file)")
     service_group.add_argument("--snapshot", metavar="ID",
                                help="Create snapshot of service")
+    service_group.add_argument("--fork", metavar="ID", nargs="?", const="",
+                               help="Fork a service into a new service")
+    service_parser.add_argument("--no-start", action="store_true",
+                                help="Create forked service without starting it (with --fork)")
+    service_parser.add_argument("--json", action="store_true",
+                                help="Output raw JSON response (with --fork)")
     service_parser.add_argument("--dump-file", metavar="FILE",
                                 help="Output file for --dump-bootstrap")
     service_parser.add_argument("--name", metavar="NAME",
@@ -4103,7 +4151,7 @@ Examples:
                                 default=argparse.SUPPRESS, metavar="KEY=VAL",
                                 help="Set environment variable (can be used multiple times)")
     service_parser.add_argument("-n", "--network", choices=["zerotrust", "semitrusted"],
-                                default=argparse.SUPPRESS,
+                                default=argparse.SUPPRESS, action=_TrackExplicitNetwork,
                                 help="Network mode (default: zerotrust)")
     service_parser.add_argument("-v", "--vcpu", type=int, choices=range(1, 9),
                                 default=argparse.SUPPRESS, metavar="N",
@@ -4286,6 +4334,15 @@ async def _async_main():
     if not args.command and not args.source and not args.shell:
         parser.print_help()
         sys.exit(2)
+
+    # Validate --fork / --no-start before credential lookup or network
+    if args.command == "service":
+        if getattr(args, "fork", None) is not None and not args.fork:
+            print("Error: --fork requires a service ID", file=sys.stderr)
+            sys.exit(2)
+        if getattr(args, "no_start", False) and not getattr(args, "fork", None):
+            print("Error: --no-start applies to --fork", file=sys.stderr)
+            sys.exit(2)
 
     # Resolve credentials
     try:
@@ -4793,6 +4850,22 @@ async def _handle_service_command(args, public_key: str, secret_key: str):
             hot=getattr(args, 'hot', False)
         )
         print(f"Snapshot created: {snapshot_id}")
+    elif getattr(args, "fork", None):
+        ports = _parse_cli_ports(args.ports) if args.ports is not None else None
+        network = args.network if getattr(args, "_network_explicit", False) else None
+        vcpu = getattr(args, "vcpu", None)
+        start = False if getattr(args, "no_start", False) else None
+        result = await service_fork(
+            args.fork,
+            name=args.name,
+            ports=ports,
+            vcpu=vcpu,
+            network=network,
+            start=start,
+            public_key=public_key,
+            secret_key=secret_key,
+        )
+        _print_fork_result(result, args.fork, as_json=bool(getattr(args, "json", False)))
     elif args.name:
         # Create new service
         if not args.ports:

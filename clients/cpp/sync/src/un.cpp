@@ -1720,6 +1720,119 @@ string service_redeploy(const string& service_id, const string& bootstrap, const
     return exec_curl(cmd);
 }
 
+static bool build_service_fork_body(const string& name, const string& ports, int vcpu,
+                                    const string& network, int start,
+                                    string& body_out, string& err_out,
+                                    bool ports_specified = false, bool network_specified = false) {
+    if (vcpu != 0 && (vcpu < 1 || vcpu > 8)) {
+        err_out = "vcpu must be between 1 and 8";
+        return false;
+    }
+    if ((network_specified || !network.empty()) && network != "zerotrust" && network != "semitrusted") {
+        err_out = "--network must be zerotrust or semitrusted";
+        return false;
+    }
+    string ports_arr;
+    if (ports_specified || !ports.empty()) {
+        if (!ports_json_array(ports, ports_arr, err_out)) {
+            return false;
+        }
+    }
+    ostringstream json;
+    json << "{";
+    bool has_field = false;
+    if (!name.empty()) {
+        json << "\"name\":\"" << escape_json(name) << "\"";
+        has_field = true;
+    }
+    if (!ports_arr.empty()) {
+        if (has_field) json << ",";
+        json << "\"ports\":" << ports_arr;
+        has_field = true;
+    }
+    if (vcpu > 0) {
+        if (has_field) json << ",";
+        json << "\"vcpu\":" << vcpu;
+        has_field = true;
+    }
+    if (!network.empty()) {
+        if (has_field) json << ",";
+        json << "\"network_mode\":\"" << escape_json(network) << "\"";
+        has_field = true;
+    }
+    if (start == 0) {
+        if (has_field) json << ",";
+        json << "\"start\":false";
+        has_field = true;
+    } else if (start == 1) {
+        if (has_field) json << ",";
+        json << "\"start\":true";
+        has_field = true;
+    }
+    json << "}";
+    body_out = json.str();
+    return true;
+}
+
+string service_fork(const string& service_id, const string& name, const string& ports, int vcpu,
+                    const string& network, int start, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
+    string body, err;
+    if (!build_service_fork_body(name, ports, vcpu, network, start, body, err)) {
+        return invalid_arg_json(err);
+    }
+    string path = "/services/" + service_id + "/fork";
+    string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
+                 "-H 'Content-Type: application/json' "
+                 + auth_headers + " --data-binary " + body_arg(body);
+    return exec_curl(cmd);
+}
+
+int cmd_service_fork(const string& service_id, const string& name, const string& ports, bool ports_specified,
+                     int vcpu, const string& network, bool network_specified, int start, bool json_out,
+                     const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) {
+        cerr << RED << "Error: invalid service_id: " << service_id << RESET << endl;
+        return 1;
+    }
+    string body, err;
+    if (!build_service_fork_body(name, ports, vcpu, network, start, body, err, ports_specified, network_specified)) {
+        cerr << RED << "Error: " << err << RESET << endl;
+        return 1;
+    }
+    string path = "/services/" + service_id + "/fork";
+    string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
+                 "-H 'Content-Type: application/json' "
+                 + auth_headers + " --data-binary " + body_arg(body);
+    auto res = exec_curl_with_status(cmd);
+    if (res.second < 200 || res.second >= 300) {
+        cerr << RED << "Error: HTTP " << res.second << ": " << res.first << RESET << endl;
+        return 1;
+    }
+    if (json_out) {
+        cout << res.first << endl;
+        return 0;
+    }
+    cout << GREEN << "Service forked" << RESET << endl;
+    string sid = json_scan_string(res.first, "id");
+    if (sid.empty()) sid = json_scan_string(res.first, "service_id");
+    if (!sid.empty()) cout << "Service ID: " << sid << endl;
+    string fname = json_scan_string(res.first, "name");
+    if (!fname.empty()) cout << "Name: " << fname << endl;
+    string from = json_scan_string(res.first, "forked_from");
+    cout << "Forked from: " << (from.empty() ? service_id : from) << endl;
+    string st = json_scan_string(res.first, "state");
+    if (st.empty()) st = json_scan_string(res.first, "status");
+    if (!st.empty()) cout << "State: " << st << endl;
+    string url = json_scan_string(res.first, "url");
+    if (!url.empty()) cout << "URL: " << url << endl;
+    long long ms = json_scan_number(res.first, "fork_ms");
+    if (ms > 0) cout << "Fork time: " << ms << " ms" << endl;
+    return 0;
+}
+
 string service_logs(const string& service_id, bool all, const string& public_key, const string& secret_key) {
     if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
     string path = "/services/" + service_id + "/logs" + (all ? "?all=true" : "");
@@ -4275,7 +4388,12 @@ int main(int argc, char* argv[]) {
         string domains, snapshot_id, snapshot_name;
         string lock_id, unlock_id;
         string add_domain_id, remove_domain_id, set_domains_id;
+        string fork_id;
         bool domains_specified = false;
+        bool ports_specified = false;
+        bool network_specified = false;
+        bool no_start = false;
+        bool service_json = false;
         bool snapshot_hot = false;
 
         for (int i = 2; i < argc; i++) {
@@ -4307,6 +4425,9 @@ int main(int argc, char* argv[]) {
                 cout << "  --execute ID --command CMD     Execute command in service" << endl;
                 cout << "  --redeploy ID                  Re-run bootstrap script" << endl;
                 cout << "  --snapshot ID                  Create snapshot of service" << endl;
+                cout << "  --fork ID                      Fork a running service into a new service" << endl;
+                cout << "  --no-start                     Create the fork without starting it (with --fork)" << endl;
+                cout << "  --json                         Output raw JSON (with --fork)" << endl;
                 return 0;
             }
             else if (arg == "--name" && i+1 < argc) name = argv[++i];
@@ -4321,7 +4442,35 @@ int main(int argc, char* argv[]) {
             else if (arg == "--snapshot" && i+1 < argc) snapshot_id = argv[++i];
             else if (arg == "--snapshot-name" && i+1 < argc) snapshot_name = argv[++i];
             else if (arg == "--hot") snapshot_hot = true;
-            else if (arg == "--ports" && i+1 < argc) ports = argv[++i];
+            else if (arg == "--ports") {
+                if (i+1 >= argc) {
+                    cerr << RED << "Error: --ports requires a value" << RESET << endl;
+                    return 1;
+                }
+                ports = argv[++i];
+                ports_specified = true;
+            }
+            else if (arg.rfind("--ports=", 0) == 0) {
+                ports = arg.substr(8);
+                ports_specified = true;
+            }
+            else if (arg == "--fork") {
+                if (i+1 >= argc || argv[i+1][0] == '\0' || argv[i+1][0] == '-') {
+                    cerr << RED << "Error: --fork requires a service ID" << RESET << endl;
+                    return 1;
+                }
+                fork_id = argv[++i];
+            }
+            else if (arg.rfind("--fork=", 0) == 0) {
+                string val = arg.substr(7);
+                if (val.empty()) {
+                    cerr << RED << "Error: --fork requires a service ID" << RESET << endl;
+                    return 1;
+                }
+                fork_id = val;
+            }
+            else if (arg == "--no-start") no_start = true;
+            else if (arg == "--json") service_json = true;
             else if (arg == "--type" && i+1 < argc) type = argv[++i];
             else if (arg == "--bootstrap" && i+1 < argc) bootstrap = argv[++i];
             else if (arg == "--bootstrap-file" && i+1 < argc) bootstrap_file = argv[++i];
@@ -4398,13 +4547,27 @@ int main(int argc, char* argv[]) {
             else if (arg == "--redeploy" && i+1 < argc) redeploy = argv[++i];
             else if (arg == "--dump-bootstrap" && i+1 < argc) dump_bootstrap = argv[++i];
             else if (arg == "--dump-file" && i+1 < argc) dump_file = argv[++i];
-            else if ((arg == "-n" || arg == "--network") && i+1 < argc) network = argv[++i];
+            else if (arg == "-n" || arg == "--network") {
+                if (i+1 >= argc) {
+                    cerr << RED << "Error: " << arg << " requires a network mode (zerotrust or semitrusted)" << RESET << endl;
+                    return 1;
+                }
+                network = argv[++i];
+                network_specified = true;
+            }
+            else if (arg.rfind("--network=", 0) == 0) {
+                network = arg.substr(10);
+                network_specified = true;
+            }
             else if (arg == "-v" || arg == "--vcpu") {
                 if (i+1 >= argc) {
                     cerr << RED << "Error: " << arg << " requires an integer 1-8" << RESET << endl;
                     return 1;
                 }
                 vcpu = parse_vcpu_arg(arg, argv[++i]);
+            }
+            else if (arg.rfind("--vcpu=", 0) == 0) {
+                vcpu = parse_vcpu_arg("--vcpu", arg.substr(7));
             }
             else if (arg == "--set-unfreeze-on-demand") {
                 if (i+1 >= argc) {
@@ -4464,6 +4627,15 @@ int main(int argc, char* argv[]) {
             }
             else if (arg == "-k" && i+1 < argc) { string kv = argv[++i]; if (secret_key.empty()) public_key = kv; }
             else if (arg == "--account" && i+1 < argc) i++;  // already handled in first pass
+        }
+
+        if (no_start && fork_id.empty()) {
+            cerr << RED << "Error: --no-start applies to --fork" << RESET << endl;
+            return 1;
+        }
+        if (!fork_id.empty()) {
+            return cmd_service_fork(fork_id, name, ports, ports_specified, vcpu, network, network_specified,
+                                    no_start ? 0 : -1, service_json, public_key, secret_key);
         }
 
         if (!snapshot_id.empty()) {

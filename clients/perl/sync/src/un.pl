@@ -842,6 +842,74 @@ sub service_resize {
     return api_request('PATCH', "/services/$service_id", { vcpu => $vcpu }, %opts);
 }
 
+sub _fork_ports {
+    my ($ports) = @_;
+    my @items;
+    if (ref($ports) eq 'ARRAY') {
+        @items = @$ports;
+    } elsif (!ref($ports) && defined $ports) {
+        @items = split(/,/, $ports, -1);
+    } else {
+        set_error("Invalid ports list");
+        return undef;
+    }
+    if (!@items) {
+        set_error("Invalid ports list");
+        return undef;
+    }
+    my @out;
+    for my $p (@items) {
+        if (!defined($p) || ref($p)) {
+            set_error("Invalid ports list");
+            return undef;
+        }
+        my $s = "$p";
+        $s =~ s/^\s+|\s+$//g;
+        if ($s !~ /\A[0-9]+\z/ || $s < 1 || $s > 65535) {
+            set_error("Invalid ports list");
+            return undef;
+        }
+        push @out, int($s);
+    }
+    return \@out;
+}
+
+sub service_fork {
+    my ($service_id, %opts) = @_;
+    _seg($service_id) or return undef;
+    my $body = {};
+    if (defined $opts{name} && $opts{name} ne '') {
+        $body->{name} = "$opts{name}";
+    }
+    if (exists $opts{ports} && defined $opts{ports}) {
+        my $empty_arr = (ref($opts{ports}) eq 'ARRAY' && @{$opts{ports}} == 0);
+        my $empty_str = (!ref($opts{ports}) && $opts{ports} eq '');
+        unless ($empty_arr || $empty_str) {
+            my $parsed = _fork_ports($opts{ports});
+            return undef unless defined $parsed;
+            $body->{ports} = $parsed;
+        }
+    }
+    if (exists $opts{vcpu} && defined $opts{vcpu}) {
+        if (ref($opts{vcpu}) || "$opts{vcpu}" !~ /\A[0-9]+\z/ || $opts{vcpu} < 1 || $opts{vcpu} > 8) {
+            set_error("vcpu must be an integer 1-8");
+            return undef;
+        }
+        $body->{vcpu} = int($opts{vcpu});
+    }
+    if (exists $opts{network} && defined $opts{network} && $opts{network} ne '') {
+        if ($opts{network} ne 'zerotrust' && $opts{network} ne 'semitrusted') {
+            set_error("network must be 'zerotrust' or 'semitrusted'");
+            return undef;
+        }
+        $body->{network_mode} = "$opts{network}";
+    }
+    if (exists $opts{start} && defined $opts{start}) {
+        $body->{start} = $opts{start} ? JSON::PP::true : JSON::PP::false;
+    }
+    return api_request('POST', "/services/$service_id/fork", $body, %opts);
+}
+
 # ============================================================================
 # Snapshot Functions (9)
 # ============================================================================
@@ -1632,6 +1700,11 @@ sub cmd_session {
 sub cmd_service {
     my ($options) = @_;
 
+    if ($options->{no_start} && !defined($options->{fork})) {
+        print STDERR "${RED}Error: --no-start applies to --fork${RESET}\n";
+        exit 2;
+    }
+
     if ($options->{list}) {
         my $result = Un::service_list();
         my $services = $result->{services} || [];
@@ -1888,6 +1961,46 @@ sub cmd_service {
             name => $options->{snapshot_name}, hot => $options->{hot});
         print "${GREEN}Snapshot created${RESET}\n";
         print encode_json($result) . "\n";
+        return;
+    }
+
+    if (defined $options->{fork}) {
+        my %fopts;
+        $fopts{name} = $options->{name} if defined $options->{name} && $options->{name} ne '';
+        if (defined $options->{ports}) {
+            my $parsed_ports = Un::_fork_ports($options->{ports});
+            unless (defined $parsed_ports) {
+                print STDERR "${RED}Error: " . (Un::last_error() || 'Invalid ports list') . "${RESET}\n";
+                exit 2;
+            }
+            $fopts{ports} = $parsed_ports;
+        }
+        $fopts{vcpu} = $options->{vcpu} if defined $options->{vcpu};
+        $fopts{network} = $options->{network} if defined $options->{network};
+        $fopts{start} = 0 if $options->{no_start};
+        my $result = Un::service_fork($options->{fork}, %fopts);
+        unless (defined $result) {
+            print STDERR "${RED}Error: " . (Un::last_error() || 'service fork failed') . "${RESET}\n";
+            exit 1;
+        }
+        if ($options->{json}) {
+            print encode_json($result) . "\n";
+            return;
+        }
+        my $svc = (ref($result) eq 'HASH' && ref($result->{service}) eq 'HASH')
+            ? $result->{service}
+            : (ref($result) eq 'HASH' ? $result : {});
+        print "${GREEN}Service forked${RESET}\n";
+        my $sid = $svc->{id} // $svc->{service_id};
+        print "Service ID: $sid\n" if defined $sid && $sid ne '';
+        print "Name: $svc->{name}\n" if defined $svc->{name} && $svc->{name} ne '';
+        my $from = $svc->{forked_from} // (ref($result) eq 'HASH' ? $result->{forked_from} : undef) // $options->{fork};
+        print "Forked from: $from\n";
+        my $state = $svc->{state} // $svc->{status};
+        print "State: $state\n" if defined $state && $state ne '';
+        print "URL: $svc->{url}\n" if defined $svc->{url} && $svc->{url} ne '';
+        my $fork_ms = defined $svc->{fork_ms} ? $svc->{fork_ms} : (ref($result) eq 'HASH' ? $result->{fork_ms} : undef);
+        print "Fork time: $fork_ms ms\n" if defined $fork_ms;
         return;
     }
 
@@ -2571,6 +2684,9 @@ Service options:
   --dump-bootstrap ID [FILE]  Dump bootstrap script from service
   --dump-file FILE            Output file path for --dump-bootstrap
   --snapshot ID     Create snapshot
+  --fork ID         Fork service into a new service (--name, --ports, -v, -n, --no-start, --json)
+  --no-start        Create forked service without starting it (with --fork)
+  --json            Output raw JSON response (with --fork)
 
 Service env commands:
   env status ID     Check vault status
@@ -2773,6 +2889,14 @@ sub main {
             $options{env_file} = $require_arg->($arg);
         } elsif ($arg eq '--snapshot') {
             $options{snapshot} = $require_arg->($arg);
+        } elsif ($arg eq '--fork') {
+            if ($i + 1 >= @ARGV || !defined $ARGV[$i + 1] || $ARGV[$i + 1] eq '' || $ARGV[$i + 1] =~ /^-/) {
+                print STDERR "${RED}Error: --fork requires a service ID${RESET}\n";
+                exit 2;
+            }
+            $options{fork} = $ARGV[++$i];
+        } elsif ($arg eq '--no-start') {
+            $options{no_start} = 1;
         } elsif ($arg eq '--snapshot-name') {
             $options{snapshot_name} = $require_arg->($arg);
         } elsif ($arg eq '--hot') {

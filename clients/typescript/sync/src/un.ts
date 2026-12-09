@@ -367,6 +367,8 @@ interface Args {
   rotate: boolean;
   otp: string | null;
   os: string | null;
+  fork: string | null;
+  noStart: boolean;
 }
 
 interface ApiKeys {
@@ -1313,7 +1315,106 @@ export async function updateServiceDomains(serviceId: string, domains: string[],
   return apiRequest(`/services/${validatePathSegment(serviceId)}/domains`, "PUT", { [key]: Array.isArray(domains) ? domains : [] }, keys);
 }
 
+export interface ServiceForkOptions {
+  name?: string | null;
+  ports?: number[] | string | null;
+  vcpu?: number | null;
+  network?: string | null;
+  start?: boolean | null;
+}
+
+function forkPorts(ports: number[] | string): number[] {
+  let items: unknown[];
+  if (Array.isArray(ports)) {
+    items = ports;
+  } else if (typeof ports === 'string') {
+    items = ports.split(',').map((p) => p.trim());
+  } else {
+    throw new Error(`Invalid ports list: ${JSON.stringify(ports)}`);
+  }
+  if (items.length === 0) {
+    throw new Error(`Invalid ports list: ${JSON.stringify(ports)}`);
+  }
+  return items.map((p) => {
+    if (typeof p === 'boolean') {
+      throw new Error(`Invalid ports list: ${JSON.stringify(ports)}`);
+    }
+    let n: number;
+    if (typeof p === 'number') {
+      n = p;
+    } else if (typeof p === 'string') {
+      const s = p.trim();
+      n = /^\d+$/.test(s) ? parseInt(s, 10) : NaN;
+    } else {
+      n = NaN;
+    }
+    if (!Number.isInteger(n) || n < 1 || n > 65535) {
+      throw new Error(`Invalid ports list: ${JSON.stringify(ports)}`);
+    }
+    return n;
+  });
+}
+
+function buildForkBody(opts: ServiceForkOptions = {}): Record<string, any> {
+  const body: Record<string, any> = {};
+  if (opts.name) body.name = opts.name;
+  if (opts.ports !== undefined && opts.ports !== null && opts.ports !== '' &&
+      !(Array.isArray(opts.ports) && opts.ports.length === 0)) {
+    body.ports = forkPorts(opts.ports);
+  }
+  if (opts.vcpu !== undefined && opts.vcpu !== null) {
+    if (typeof opts.vcpu !== 'number' || !Number.isInteger(opts.vcpu) || opts.vcpu < 1 || opts.vcpu > 8) {
+      throw new Error(`vcpu must be an integer 1-8 (got ${JSON.stringify(opts.vcpu)})`);
+    }
+    body.vcpu = opts.vcpu;
+  }
+  if (opts.network !== undefined && opts.network !== null && opts.network !== '') {
+    if (opts.network !== 'zerotrust' && opts.network !== 'semitrusted') {
+      throw new Error(`network must be 'zerotrust' or 'semitrusted' (got ${JSON.stringify(opts.network)})`);
+    }
+    body.network_mode = opts.network;
+  }
+  if (opts.start !== undefined && opts.start !== null) body.start = Boolean(opts.start);
+  return body;
+}
+
+export async function serviceFork(
+  serviceId: string,
+  opts: ServiceForkOptions = {},
+  publicKey: string | null = null,
+  secretKey: string | null = null,
+  account: number | null = null,
+): Promise<any> {
+  const sid = validatePathSegment(serviceId);
+  const body = buildForkBody(opts || {});
+  const keys = getApiKeys(publicKey, secretKey, account);
+  return apiRequest(`/services/${sid}/fork`, "POST", body, keys);
+}
+
+function printForkResult(result: any, sourceId: string, asJson: boolean): void {
+  if (asJson) {
+    console.log(JSON.stringify(result));
+    return;
+  }
+  const svc = (result && typeof result.service === 'object' && result.service !== null) ? result.service : (result || {});
+  console.log(`${GREEN}Service forked${RESET}`);
+  const sid = svc.id || svc.service_id;
+  if (sid) console.log(`Service ID: ${sid}`);
+  if (svc.name) console.log(`Name: ${svc.name}`);
+  const from = svc.forked_from || (result && result.forked_from) || sourceId;
+  console.log(`Forked from: ${from}`);
+  const state = svc.state || svc.status;
+  if (state) console.log(`State: ${state}`);
+  if (svc.url) console.log(`URL: ${svc.url}`);
+  const forkMs = svc.fork_ms !== undefined ? svc.fork_ms : (result ? result.fork_ms : undefined);
+  if (forkMs !== undefined && forkMs !== null) console.log(`Fork time: ${forkMs} ms`);
+}
+
 async function cmdService(args: Args): Promise<void> {
+  if (args.noStart && !args.fork) {
+    console.error(`${RED}Error: --no-start applies to --fork${RESET}`);
+    process.exit(2);
+  }
   const keys = getApiKeys(args.publicKey, args.apiKey, args.account);
 
   if (args.list) {
@@ -1507,6 +1608,18 @@ async function cmdService(args: Args): Promise<void> {
       console.error(`${RED}Error: Failed to fetch bootstrap (service not running or no bootstrap file)${RESET}`);
       process.exit(1);
     }
+    return;
+  }
+
+  if (args.fork) {
+    const forkOpts: ServiceForkOptions = {};
+    if (args.name) forkOpts.name = args.name;
+    if (args.ports !== null) forkOpts.ports = forkPorts(args.ports);
+    if (args.vcpu !== null) forkOpts.vcpu = args.vcpu;
+    if (args.network !== null) forkOpts.network = args.network;
+    if (args.noStart) forkOpts.start = false;
+    const result = await serviceFork(args.fork, forkOpts, keys.publicKey, keys.secretKey, null);
+    printForkResult(result, args.fork, args.jsonOutput);
     return;
   }
 
@@ -2728,6 +2841,8 @@ function parseArgs(argv: string[]): Args {
     snapshotLock: null,
     snapshotUnlock: null,
     clone: null,
+    fork: null,
+    noStart: false,
   };
 
   let i = 2;
@@ -2891,6 +3006,16 @@ function parseArgs(argv: string[]): Args {
       i++;
     } else if (arg === '--snapshot') {
       args.snapshot = requireArg(argv, i++, arg);
+      i++;
+    } else if (arg === '--fork') {
+      if (i + 1 >= argv.length || !argv[i + 1] || argv[i + 1].startsWith('-')) {
+        console.error(`${RED}Error: --fork requires a service ID${RESET}`);
+        process.exit(2);
+      }
+      args.fork = argv[++i];
+      i++;
+    } else if (arg === '--no-start') {
+      args.noStart = true;
       i++;
     } else if (arg === '--snapshot-name') {
       args.snapshotName = requireArg(argv, i++, arg);
@@ -3180,6 +3305,9 @@ Service options:
   --snapshot ID    Create snapshot of service (with --snapshot-name, --hot)
   --snapshot-name NAME  Name for snapshot
   --hot            Live snapshot (no freeze)
+  --fork ID        Fork a service into a new service (with --name, --ports, -v, -n, --no-start, --json)
+  --no-start       Create forked service without starting it (with --fork)
+  --json           Output raw JSON response (with --fork)
 
 Snapshot options:
   -l, --list       List all snapshots

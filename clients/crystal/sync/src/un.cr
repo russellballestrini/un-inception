@@ -660,6 +660,70 @@ def cancel_job(job_id : String, public_key : String, secret_key : String?) : JSO
   api_request("/jobs/#{path_id(job_id, "job ID")}", public_key, secret_key, method: "DELETE")
 end
 
+def parse_strict_ports(raw : String) : Array(Int32)
+  if raw.strip.empty?
+    STDERR.puts "#{RED}Error: --ports must be comma-separated port numbers 1-65535 (got '#{raw}')#{RESET}"
+    exit 1
+  end
+  result = [] of Int32
+  raw.split(',').each do |part|
+    tok = part.strip
+    if tok.empty? || !tok.matches?(/\A[0-9]+\z/)
+      STDERR.puts "#{RED}Error: --ports must be comma-separated port numbers 1-65535 (got '#{raw}')#{RESET}"
+      exit 1
+    end
+    n = tok.to_i32?
+    if n.nil? || n < 1 || n > 65535
+      STDERR.puts "#{RED}Error: --ports must be comma-separated port numbers 1-65535 (got '#{raw}')#{RESET}"
+      exit 1
+    end
+    result << n
+  end
+  result
+end
+
+def build_service_fork_payload(name : String? = nil, ports : String? = nil, vcpu : Int32? = nil,
+                               network : String? = nil, start : Bool? = nil) : JSON::Any
+  if v = vcpu
+    if v < 1 || v > 8
+      STDERR.puts "#{RED}Error: --vcpu must be between 1 and 8#{RESET}"
+      exit 1
+    end
+  end
+  if net = network
+    if net != "zerotrust" && net != "semitrusted"
+      STDERR.puts "#{RED}Error: --network must be zerotrust or semitrusted#{RESET}"
+      exit 1
+    end
+  end
+  hash = Hash(String, JSON::Any).new
+  if n = name
+    hash["name"] = JSON::Any.new(n) unless n.empty?
+  end
+  if p = ports
+    port_nums = parse_strict_ports(p)
+    hash["ports"] = JSON::Any.new(port_nums.map { |x| JSON::Any.new(x.to_i64) })
+  end
+  if v = vcpu
+    hash["vcpu"] = JSON::Any.new(v.to_i64)
+  end
+  if net = network
+    hash["network_mode"] = JSON::Any.new(net)
+  end
+  unless start.nil?
+    hash["start"] = JSON::Any.new(start)
+  end
+  JSON::Any.new(hash)
+end
+
+def service_fork(service_id : String, public_key : String, secret_key : String?,
+                 name : String? = nil, ports : String? = nil, vcpu : Int32? = nil,
+                 network : String? = nil, start : Bool? = nil) : JSON::Any
+  sid = path_id(service_id, "service ID")
+  payload = build_service_fork_payload(name: name, ports: ports, vcpu: vcpu, network: network, start: start)
+  api_request("/services/#{sid}/fork", public_key, secret_key, method: "POST", data: payload)
+end
+
 def update_service_domains(service_id : String, action : String, domains : String, public_key : String, secret_key : String?) : JSON::Any
   unless action == "custom_domains" || action == "add" || action == "remove"
     STDERR.puts "#{RED}Error: invalid domain action '#{action}' (allowed: custom_domains, add, remove)#{RESET}"
@@ -2062,6 +2126,26 @@ def cmd_version(args)
 end
 
 def cmd_service(args)
+  # Validate --fork / --no-start before credential resolution or network calls
+  no_start = args[:no_start]?.as?(Bool) || false
+  fork_id = args[:fork]?.as?(String)
+  if no_start && fork_id.nil?
+    STDERR.puts "#{RED}Error: --no-start applies to --fork#{RESET}"
+    exit 1
+  end
+  fork_payload : JSON::Any? = nil
+  fork_sid : String? = nil
+  if fid = fork_id
+    fork_sid = path_id(fid, "service ID")
+    fork_payload = build_service_fork_payload(
+      name: args[:name]?.as?(String),
+      ports: args[:ports]?.as?(String),
+      vcpu: args[:vcpu]?.as?(Int32),
+      network: args[:network]?.as?(String),
+      start: no_start ? false : nil
+    )
+  end
+
   # Handle env subcommand
   if env_action = args[:env_action]?.as?(String)
     if !env_action.empty?
@@ -2071,6 +2155,34 @@ def cmd_service(args)
   end
 
   public_key, secret_key = get_api_keys(args[:api_key]?.as?(String), args_public_key: args[:public_key]?.as?(String), account: args[:account]?.as?(Int32))
+
+  if (fid = fork_id) && (sid = fork_sid) && (payload = fork_payload)
+    result = api_request("/services/#{sid}/fork", public_key, secret_key, method: "POST", data: payload)
+    if args[:json]?.as?(Bool)
+      puts result.to_json
+      return
+    end
+    svc = result["service"]?.try(&.as_h?) ? result["service"] : result
+    puts "#{GREEN}Service forked#{RESET}"
+    if id_val = svc["id"]?.try(&.as_s?) || svc["service_id"]?.try(&.as_s?)
+      puts "Service ID: #{id_val}" unless id_val.empty?
+    end
+    if name_val = svc["name"]?.try(&.as_s?)
+      puts "Name: #{name_val}" unless name_val.empty?
+    end
+    from_val = svc["forked_from"]?.try(&.as_s?) || result["forked_from"]?.try(&.as_s?) || fid
+    puts "Forked from: #{from_val}"
+    if state_val = svc["state"]?.try(&.as_s?) || svc["status"]?.try(&.as_s?)
+      puts "State: #{state_val}" unless state_val.empty?
+    end
+    if url_val = svc["url"]?.try(&.as_s?)
+      puts "URL: #{url_val}" unless url_val.empty?
+    end
+    if ms_val = svc["fork_ms"]? || result["fork_ms"]?
+      puts "Fork time: #{ms_val} ms" unless ms_val.raw.nil?
+    end
+    return
+  end
 
   if args[:list]?.as?(Bool)
     result = api_request("/services", public_key, secret_key)
@@ -2544,6 +2656,8 @@ def main
     :remove_domain => nil,
     :set_domains => nil,
     :redeploy => nil,
+    :fork => nil,
+    :no_start => false,
     # Image options
     :image_info => nil,
     :image_delete => nil,
@@ -2706,6 +2820,8 @@ def main
     opts.on("--remove-domain=ID", "Remove custom domains from service (requires --domains)") { |id| args[:remove_domain] = id }
     opts.on("--set-domains=ID", "Replace all custom domains on service (requires --domains)") { |id| args[:set_domains] = id }
     opts.on("--redeploy=ID", "Redeploy service") { |id| args[:redeploy] = id }
+    opts.on("--fork=ID", "Fork a running service into a new service") { |id| args[:fork] = id }
+    opts.on("--no-start", "Create the fork without starting it (with --fork)") { args[:no_start] = true }
     opts.on("--boost=ID", "Boost session vCPU") { |id| args[:session_boost] = id }
     opts.on("--unboost=ID", "Unboost session") { |id| args[:session_unboost] = id }
     # Snapshot options
@@ -3237,6 +3353,24 @@ def main
         parse_argv << ARGV[pre_i]
         pre_i += 1
       end
+    elsif tok == "--fork"
+      if pre_i + 1 >= ARGV.size || ARGV[pre_i + 1].empty? || ARGV[pre_i + 1].starts_with?("-")
+        STDERR.puts "#{RED}Error: --fork requires a service ID#{RESET}"
+        exit 1
+      end
+      args[:fork] = ARGV[pre_i + 1]
+      pre_i += 2
+    elsif tok.starts_with?("--fork=")
+      fork_val = tok["--fork=".size..]
+      if fork_val.empty?
+        STDERR.puts "#{RED}Error: --fork requires a service ID#{RESET}"
+        exit 1
+      end
+      args[:fork] = fork_val
+      pre_i += 1
+    elsif tok == "--no-start"
+      args[:no_start] = true
+      pre_i += 1
     elsif tok == "--set-unfreeze-on-demand"
       if pre_i + 2 >= ARGV.size
         STDERR.puts "#{RED}Error: --set-unfreeze-on-demand requires ID and true|false#{RESET}"

@@ -1054,6 +1054,107 @@ service_domains_update(ServiceId, WireKey, DomainsRaw) :-
     Cmd = 'BODY=$(jq -cn --arg k "$UN_DOMAINS_KEY" --arg d "$UN_DOMAINS" \'($d | split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) | map(select(length > 0))) as $arr | if ($k == "add" or $k == "remove") and ($arr | length) == 0 then error("empty") else {($k): $arr} end\' 2>/dev/null) || { echo -e "\\x1b[31mError: --domains must contain at least one domain\\x1b[0m" >&2; exit 1; }; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:PUT:/services/$UN_ID/domains:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X PUT "$UN_API/services/$UN_ID/domains" -H "Content-Type: application/json" --un-auth --un-body "$BODY"',
     signed_shell(SecretKey, Cmd, 0).
 
+% Service fork (POST /services/:id/fork)
+validate_fork_ports_prolog(PortsAtom) :-
+    atom_string(PortsAtom, PortsStr),
+    split_string(PortsStr, ",", "", RawParts),
+    RawParts \= [],
+    forall(member(P, RawParts), (
+        split_string(P, "", " \t\r\n", [Trimmed]),
+        Trimmed \= "",
+        string_codes(Trimmed, Codes),
+        Codes \= [],
+        length(Codes, Len), Len =< 5,
+        forall(member(C, Codes), (C >= 0'0, C =< 0'9)),
+        number_string(N, Trimmed),
+        integer(N), N >= 1, N =< 65535
+    )).
+
+service_fork(ServiceId) :-
+    service_fork(ServiceId, '', '', false, '', '', false, false).
+
+service_fork(ServiceId, Name, Ports, Vcpu, Network, NoStart) :-
+    (Ports = '' -> HasPorts = false ; HasPorts = true),
+    service_fork(ServiceId, Name, Ports, HasPorts, Vcpu, Network, NoStart, false).
+
+service_fork(ServiceId, Name, Ports, HasPorts, Vcpu, Network, NoStart, AsJson) :-
+    (   (ServiceId = '' ; sub_atom(ServiceId, 0, 1, _, '-'))
+    ->  write(user_error, '\x1b[31mError: --fork requires a service ID\x1b[0m\n'),
+        halt(1)
+    ;   true
+    ),
+    set_path_id(ServiceId),
+    (   HasPorts = true
+    ->  (   validate_fork_ports_prolog(Ports)
+        ->  true
+        ;   format(user_error, '\x1b[31mError: invalid --ports \'~w\' (expected comma-separated integers 1-65535)\x1b[0m~n', [Ports]),
+            halt(1)
+        )
+    ;   true
+    ),
+    (   Vcpu \= ''
+    ->  (   atom_number(Vcpu, VNum), integer(VNum), VNum >= 1, VNum =< 8
+        ->  true
+        ;   format(user_error, '\x1b[31mError: invalid --vcpu \'~w\' (expected integer 1-8)\x1b[0m~n', [Vcpu]),
+            halt(1)
+        )
+    ;   true
+    ),
+    (   Network \= ''
+    ->  (   memberchk(Network, ['zerotrust', 'semitrusted'])
+        ->  true
+        ;   format(user_error, '\x1b[31mError: invalid --network \'~w\' (expected zerotrust or semitrusted)\x1b[0m~n', [Network]),
+            halt(1)
+        )
+    ;   true
+    ),
+    (NoStart = true -> NoStartVal = '1' ; NoStartVal = '0'),
+    (AsJson = true -> JsonVal = '1' ; JsonVal = '0'),
+    (HasPorts = true -> HasPortsVal = '1' ; HasPortsVal = '0'),
+    get_secret_key(SecretKey),
+    un_env([
+        'UN_FORK_NAME'=Name,
+        'UN_FORK_PORTS'=Ports,
+        'UN_FORK_HAS_PORTS'=HasPortsVal,
+        'UN_FORK_VCPU'=Vcpu,
+        'UN_FORK_NETWORK'=Network,
+        'UN_FORK_NO_START'=NoStartVal,
+        'UN_FORK_JSON'=JsonVal
+    ]),
+    atomic_list_concat([
+        'NET_VAL="${UN_FORK_NETWORK:-${UN_NETWORK:-}}"; ',
+        'if [ -n "$NET_VAL" ] && [ "$NET_VAL" != "zerotrust" ] && [ "$NET_VAL" != "semitrusted" ]; then ',
+        'echo -e "\\x1b[31mError: invalid --network \'$NET_VAL\' (expected zerotrust or semitrusted)\\x1b[0m" >&2; exit 1; fi; ',
+        'BODY=$(jq -cn --arg name "$UN_FORK_NAME" --arg ports "$UN_FORK_PORTS" --arg has_ports "$UN_FORK_HAS_PORTS" --arg vcpu "$UN_FORK_VCPU" --arg net "$NET_VAL" --arg no_start "$UN_FORK_NO_START" \'',
+        '{} ',
+        '+ (if $name != "" then {name: $name} else {} end) ',
+        '+ (if $has_ports == "1" then {ports: ($ports | split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) | if length == 0 or any(. == "" or (test("^[0-9]{1,5}$") | not) or (tonumber < 1) or (tonumber > 65535)) then error("bad_ports") else map(tonumber) end)} else {} end) ',
+        '+ (if $vcpu != "" then {vcpu: ($vcpu | tonumber)} else {} end) ',
+        '+ (if $net != "" then {network_mode: $net} else {} end) ',
+        '+ (if $no_start == "1" then {"start": false} else {} end)\' 2>/dev/null) || { echo -e "\\x1b[31mError: invalid --ports value (expected comma-separated integers 1-65535)\\x1b[0m" >&2; exit 1; }; ',
+        'TIMESTAMP=$(date +%s); ',
+        'MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/fork:$BODY"; ',
+        'SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); ',
+        'RESP=$(curl -s -w \'\\n%{http_code}\' -X POST "$UN_API/services/$UN_ID/fork" ',
+        '-H "Content-Type: application/json" --un-auth --un-body "$BODY") || exit 1; ',
+        'HTTP_CODE=$(printf "%s\\n" "$RESP" | tail -n1); ',
+        'RESP_BODY=$(printf "%s\\n" "$RESP" | sed \'$d\'); ',
+        'case "$HTTP_CODE" in ',
+        '2[0-9][0-9]) ',
+        'if [ "$UN_FORK_JSON" = "1" ]; then printf "%s\\n" "$RESP_BODY"; ',
+        'else ',
+        'NEW_ID=$(printf "%s" "$RESP_BODY" | jq -r ".id // .service_id // empty" 2>/dev/null); ',
+        'echo -e "\\x1b[32mService forked: $NEW_ID\\x1b[0m"; ',
+        'for fld in "name:Name" "forked_from:Forked from" "url:URL" "status:Status"; do ',
+        'k="${fld%%:*}"; lbl="${fld#*:}"; v=$(printf "%s" "$RESP_BODY" | jq -r --arg k "$k" ".[\\$k] // empty" 2>/dev/null); ',
+        '[ -n "$v" ] && printf "%s: %s\\n" "$lbl" "$v"; ',
+        'done; fi ;; ',
+        '*) echo -e "\\x1b[31mError: HTTP $HTTP_CODE\\x1b[0m" >&2; ',
+        '[ -n "$RESP_BODY" ] && printf "%s\\n" "$RESP_BODY" >&2; exit 1 ;; ',
+        'esac'
+    ], Cmd),
+    signed_shell(SecretKey, Cmd, 0).
+
 % Service env status
 service_env_status(ServiceId) :-
     get_secret_key(SecretKey),
@@ -1718,6 +1819,19 @@ handle_service(['env', Action, ServiceId|Rest]) :-
     parse_env_args(Rest, '', '', Envs, EnvFile),
     handle_env_action(Action, ServiceId, Envs, EnvFile).
 handle_service(Args) :-
+    memberchk('--no-start', Args),
+    \+ memberchk('--fork', Args),
+    \+ (member(A, Args), sub_atom(A, 0, 7, _, '--fork=')), !,
+    write(user_error, '\x1b[31mError: --no-start applies to --fork\x1b[0m\n'),
+    halt(1).
+handle_service(Args) :-
+    (   memberchk('--fork', Args)
+    ;   (member(A, Args), sub_atom(A, 0, 7, _, '--fork='))
+    ), !,
+    parse_service_fork_args(Args, '', '', '', false, '', '', false, false,
+        ServiceId, Name, Ports, HasPorts, Vcpu, Network, NoStart, AsJson),
+    or_halt(service_fork(ServiceId, Name, Ports, HasPorts, Vcpu, Network, NoStart, AsJson)).
+handle_service(Args) :-
     append(_, ['--snapshot', ServiceId|_], Args), !,
     or_halt(snapshot_create(services, ServiceId, Args)).
 handle_service(Args) :-
@@ -1736,6 +1850,62 @@ handle_service(Args) :-
     setenv('UN_UOD', ''),
     parse_service_args(Args, '', '', '', '', '', [], '', '', Action, InputFiles),
     execute_service_action(Action, InputFiles).
+
+parse_service_fork_args([], Sid, Name, Ports, HasPorts, Vcpu, Net, NoStart, AsJson,
+        Sid, Name, Ports, HasPorts, Vcpu, Net, NoStart, AsJson).
+parse_service_fork_args(['--fork'|Rest], _, Name, Ports, HasPorts, Vcpu, Net, NoStart, AsJson,
+        SidOut, NameOut, PortsOut, HasPortsOut, VcpuOut, NetOut, NoStartOut, AsJsonOut) :-
+    !,
+    (   Rest = [Id|Tail], Id \= '', \+ sub_atom(Id, 0, 1, _, '-')
+    ->  parse_service_fork_args(Tail, Id, Name, Ports, HasPorts, Vcpu, Net, NoStart, AsJson,
+            SidOut, NameOut, PortsOut, HasPortsOut, VcpuOut, NetOut, NoStartOut, AsJsonOut)
+    ;   write(user_error, '\x1b[31mError: --fork requires a service ID\x1b[0m\n'),
+        halt(1)
+    ).
+parse_service_fork_args([Arg|Rest], _, Name, Ports, HasPorts, Vcpu, Net, NoStart, AsJson,
+        SidOut, NameOut, PortsOut, HasPortsOut, VcpuOut, NetOut, NoStartOut, AsJsonOut) :-
+    sub_atom(Arg, 0, 7, _, '--fork='), !,
+    sub_atom(Arg, 7, _, 0, Id),
+    (   Id \= '', \+ sub_atom(Id, 0, 1, _, '-')
+    ->  parse_service_fork_args(Rest, Id, Name, Ports, HasPorts, Vcpu, Net, NoStart, AsJson,
+            SidOut, NameOut, PortsOut, HasPortsOut, VcpuOut, NetOut, NoStartOut, AsJsonOut)
+    ;   write(user_error, '\x1b[31mError: --fork requires a service ID\x1b[0m\n'),
+        halt(1)
+    ).
+parse_service_fork_args(['--name', Val|Rest], Sid, _, Ports, HasPorts, Vcpu, Net, NoStart, AsJson,
+        SidOut, NameOut, PortsOut, HasPortsOut, VcpuOut, NetOut, NoStartOut, AsJsonOut) :-
+    !,
+    parse_service_fork_args(Rest, Sid, Val, Ports, HasPorts, Vcpu, Net, NoStart, AsJson,
+        SidOut, NameOut, PortsOut, HasPortsOut, VcpuOut, NetOut, NoStartOut, AsJsonOut).
+parse_service_fork_args(['--ports', Val|Rest], Sid, Name, _, _, Vcpu, Net, NoStart, AsJson,
+        SidOut, NameOut, PortsOut, HasPortsOut, VcpuOut, NetOut, NoStartOut, AsJsonOut) :-
+    !,
+    parse_service_fork_args(Rest, Sid, Name, Val, true, Vcpu, Net, NoStart, AsJson,
+        SidOut, NameOut, PortsOut, HasPortsOut, VcpuOut, NetOut, NoStartOut, AsJsonOut).
+parse_service_fork_args([Flag, Val|Rest], Sid, Name, Ports, HasPorts, _, Net, NoStart, AsJson,
+        SidOut, NameOut, PortsOut, HasPortsOut, VcpuOut, NetOut, NoStartOut, AsJsonOut) :-
+    memberchk(Flag, ['-v', '--vcpu']), !,
+    parse_service_fork_args(Rest, Sid, Name, Ports, HasPorts, Val, Net, NoStart, AsJson,
+        SidOut, NameOut, PortsOut, HasPortsOut, VcpuOut, NetOut, NoStartOut, AsJsonOut).
+parse_service_fork_args([Flag, Val|Rest], Sid, Name, Ports, HasPorts, Vcpu, _, NoStart, AsJson,
+        SidOut, NameOut, PortsOut, HasPortsOut, VcpuOut, NetOut, NoStartOut, AsJsonOut) :-
+    memberchk(Flag, ['-n', '--network']), !,
+    parse_service_fork_args(Rest, Sid, Name, Ports, HasPorts, Vcpu, Val, NoStart, AsJson,
+        SidOut, NameOut, PortsOut, HasPortsOut, VcpuOut, NetOut, NoStartOut, AsJsonOut).
+parse_service_fork_args(['--no-start'|Rest], Sid, Name, Ports, HasPorts, Vcpu, Net, _, AsJson,
+        SidOut, NameOut, PortsOut, HasPortsOut, VcpuOut, NetOut, NoStartOut, AsJsonOut) :-
+    !,
+    parse_service_fork_args(Rest, Sid, Name, Ports, HasPorts, Vcpu, Net, true, AsJson,
+        SidOut, NameOut, PortsOut, HasPortsOut, VcpuOut, NetOut, NoStartOut, AsJsonOut).
+parse_service_fork_args(['--json'|Rest], Sid, Name, Ports, HasPorts, Vcpu, Net, NoStart, _,
+        SidOut, NameOut, PortsOut, HasPortsOut, VcpuOut, NetOut, NoStartOut, AsJsonOut) :-
+    !,
+    parse_service_fork_args(Rest, Sid, Name, Ports, HasPorts, Vcpu, Net, NoStart, true,
+        SidOut, NameOut, PortsOut, HasPortsOut, VcpuOut, NetOut, NoStartOut, AsJsonOut).
+parse_service_fork_args([_|Rest], Sid, Name, Ports, HasPorts, Vcpu, Net, NoStart, AsJson,
+        SidOut, NameOut, PortsOut, HasPortsOut, VcpuOut, NetOut, NoStartOut, AsJsonOut) :-
+    parse_service_fork_args(Rest, Sid, Name, Ports, HasPorts, Vcpu, Net, NoStart, AsJson,
+        SidOut, NameOut, PortsOut, HasPortsOut, VcpuOut, NetOut, NoStartOut, AsJsonOut).
 
 parse_service_domains_args([], Flag, WireKey, ServiceId, HasDomains, DomainsRaw, Flag, WireKey, ServiceId, HasDomains, DomainsRaw).
 parse_service_domains_args([Opt|Rest], _, _, _, HasDomains, DomainsRaw, FlagOut, WireKeyOut, ServiceIdOut, HasDomainsOut, DomainsRawOut) :-
@@ -2187,6 +2357,9 @@ main(Argv) :-
         write(user_error, '  --set-domains ID --domains DOMAINS    Replace all custom domains\n'),
         write(user_error, '  --show-freeze-page ID                 Show freeze page when frozen\n'),
         write(user_error, '  --no-show-freeze-page ID              Hide freeze page when frozen\n'),
+        write(user_error, '  --fork ID                             Fork service (--name, --ports, -v/--vcpu, -n/--network, --no-start, --json)\n'),
+        write(user_error, '  --no-start                            Create forked service without starting it (with --fork)\n'),
+        write(user_error, '  --json                                Output raw JSON response\n'),
         write(user_error, '  --auto-unfreeze ID                    Enable auto-unfreeze on HTTP request\n'),
         write(user_error, '  --no-auto-unfreeze ID                 Disable auto-unfreeze on HTTP request\n'),
         write(user_error, '\n'),

@@ -1126,6 +1126,89 @@ string serviceRedeploy(string serviceId, string bootstrap, string publicKey, str
     return execCurl(cmd);
 }
 
+string buildServiceForkBody(string name, string ports, int vcpu, string network, int start,
+                            bool portsSpecified = false, bool networkSpecified = false) {
+    if (vcpu != 0 && (vcpu < 1 || vcpu > 8)) {
+        stderr.writefln("%sError: --vcpu must be between 1 and 8%s", RED, RESET);
+        exit(1);
+    }
+    if ((networkSpecified || !network.empty) && network != "zerotrust" && network != "semitrusted") {
+        stderr.writefln("%sError: --network must be zerotrust or semitrusted%s", RED, RESET);
+        exit(1);
+    }
+    string portsArr;
+    if (portsSpecified || !ports.empty) {
+        if (ports.strip().empty) {
+            stderr.writefln("%sError: --ports must be comma-separated port numbers 1-65535 (got '%s')%s", RED, ports, RESET);
+            exit(1);
+        }
+        portsArr = portsJson(ports);
+    }
+    string[] fields;
+    if (!name.empty) fields ~= format(`"name":"%s"`, escapeJson(name));
+    if (!portsArr.empty) fields ~= format(`"ports":%s`, portsArr);
+    if (vcpu > 0) fields ~= format(`"vcpu":%d`, vcpu);
+    if (!network.empty) fields ~= format(`"network_mode":"%s"`, escapeJson(network));
+    if (start == 0) fields ~= `"start":false`;
+    else if (start == 1) fields ~= `"start":true`;
+    return "{" ~ fields.join(",") ~ "}";
+}
+
+string serviceFork(string serviceId, string name, string ports, int vcpu, string network, int start, string publicKey, string secretKey) {
+    string path = format("/services/%s/fork", pathId(serviceId));
+    string body_ = buildServiceForkBody(name, ports, vcpu, network, start);
+    string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
+    return execCurl(cmd);
+}
+
+int cmdServiceFork(string serviceId, string name, string ports, bool portsSpecified, int vcpu,
+                   string network, bool networkSpecified, int start, bool jsonOut,
+                   string publicKey, string secretKey) {
+    string path = format("/services/%s/fork", pathId(serviceId));
+    string body_ = buildServiceForkBody(name, ports, vcpu, network, start, portsSpecified, networkSpecified);
+    string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
+    auto res = execCurlWithStatus(cmd);
+    if (res.status < 200 || res.status >= 300) {
+        stderr.writefln("%sError: HTTP %d: %s%s", RED, res.status, res.body, RESET);
+        return 1;
+    }
+    if (jsonOut) {
+        writeln(res.body);
+        return 0;
+    }
+    JSONValue root;
+    try { root = parseJSON(res.body); } catch (Exception) {}
+    JSONValue svc = root;
+    if (root.type == JSONType.object) {
+        auto sp = "service" in root.object;
+        if (sp !is null && sp.type == JSONType.object) svc = *sp;
+    }
+    writefln("%sService forked%s", GREEN, RESET);
+    string sid = jStr(svc, "id");
+    if (sid.empty) sid = jStr(svc, "service_id");
+    if (!sid.empty) writefln("Service ID: %s", sid);
+    string fname = jStr(svc, "name");
+    if (!fname.empty) writefln("Name: %s", fname);
+    string from = jStr(svc, "forked_from");
+    if (from.empty) from = jStr(root, "forked_from");
+    writefln("Forked from: %s", from.empty ? serviceId : from);
+    string st = jStr(svc, "state");
+    if (st.empty) st = jStr(svc, "status");
+    if (!st.empty) writefln("State: %s", st);
+    string url = jStr(svc, "url");
+    if (!url.empty) writefln("URL: %s", url);
+    if (svc.type == JSONType.object && "fork_ms" in svc.object &&
+        (svc["fork_ms"].type == JSONType.integer || svc["fork_ms"].type == JSONType.uinteger)) {
+        writefln("Fork time: %s ms", svc["fork_ms"].toString());
+    } else if (root.type == JSONType.object && "fork_ms" in root.object &&
+               (root["fork_ms"].type == JSONType.integer || root["fork_ms"].type == JSONType.uinteger)) {
+        writefln("Fork time: %s ms", root["fork_ms"].toString());
+    }
+    return 0;
+}
+
 string serviceLogs(string serviceId, bool all, string publicKey, string secretKey) {
     string path = format("/services/%s/logs%s", pathId(serviceId), all ? "?all=true" : "");
     string authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey);
@@ -3332,6 +3415,11 @@ int main(string[] args) {
         string addDomain, removeDomain, setDomains;
         string showFreezePage;
         bool showFreezePageEnabled = true;
+        string forkId;
+        bool noStart = false;
+        bool serviceJson = false;
+        bool portsSpecified = false;
+        bool networkSpecified = false;
         bool hot = false;
 
         // Check for env subcommand
@@ -3377,10 +3465,41 @@ int main(string[] args) {
                 writeln("  --execute ID --command CMD     Execute command in service");
                 writeln("  --redeploy ID                  Re-run bootstrap script");
                 writeln("  --snapshot ID                  Create snapshot of service");
+                writeln("  --fork ID                      Fork a running service into a new service");
+                writeln("  --no-start                     Create the fork without starting it (with --fork)");
+                writeln("  --json                         Output raw JSON (with --fork)");
                 return 0;
             }
             else if (args[i] == "--name" && i+1 < args.length) name = args[++i];
-            else if (args[i] == "--ports" && i+1 < args.length) ports = args[++i];
+            else if (args[i] == "--ports") {
+                if (i + 1 >= args.length) {
+                    stderr.writefln("%sError: --ports requires a value%s", RED, RESET);
+                    return 1;
+                }
+                ports = args[++i];
+                portsSpecified = true;
+            }
+            else if (args[i].startsWith("--ports=")) {
+                ports = args[i][8 .. $];
+                portsSpecified = true;
+            }
+            else if (args[i] == "--fork") {
+                if (i + 1 >= args.length || args[i + 1].empty || args[i + 1].startsWith("-")) {
+                    stderr.writefln("%sError: --fork requires a service ID%s", RED, RESET);
+                    return 1;
+                }
+                forkId = args[++i];
+            }
+            else if (args[i].startsWith("--fork=")) {
+                string val = args[i][7 .. $];
+                if (val.empty) {
+                    stderr.writefln("%sError: --fork requires a service ID%s", RED, RESET);
+                    return 1;
+                }
+                forkId = val;
+            }
+            else if (args[i] == "--no-start") noStart = true;
+            else if (args[i] == "--json") serviceJson = true;
             else if (args[i] == "--domains") {
                 if (i + 1 >= args.length) {
                     stderr.writefln("%sError: --domains requires a value%s", RED, RESET);
@@ -3505,9 +3624,34 @@ int main(string[] args) {
                 showFreezePage = pathId(args[++i]);
                 showFreezePageEnabled = false;
             }
-            else if ((args[i] == "-n" || args[i] == "--network") && i+1 < args.length) network = args[++i];
+            else if (args[i] == "-n" || args[i] == "--network") {
+                if (i + 1 >= args.length) {
+                    stderr.writefln("%sError: %s requires a network mode (zerotrust or semitrusted)%s", RED, args[i], RESET);
+                    return 1;
+                }
+                network = args[++i];
+                networkSpecified = true;
+            }
+            else if (args[i].startsWith("--network=")) {
+                network = args[i][10 .. $];
+                networkSpecified = true;
+            }
             else if (args[i] == "-v" || args[i] == "--vcpu") {
                 vcpu = parseVcpuCli(args[i], args, i);
+                resizeVcpu = vcpu;
+            }
+            else if (args[i].startsWith("--vcpu=")) {
+                string rawV = args[i][7 .. $];
+                int parsedV = 0;
+                try { parsedV = to!int(rawV); } catch (ConvException) {
+                    stderr.writefln("%sError: --vcpu requires an integer 1-8, got: %s%s", RED, rawV, RESET);
+                    return 1;
+                }
+                if (parsedV < 1 || parsedV > 8) {
+                    stderr.writefln("%sError: --vcpu requires an integer 1-8, got: %s%s", RED, rawV, RESET);
+                    return 1;
+                }
+                vcpu = parsedV;
                 resizeVcpu = vcpu;
             }
             else if (args[i] == "-f" || args[i] == "--file") {
@@ -3528,6 +3672,15 @@ int main(string[] args) {
             else if (args[i] == "--env-file" && i+1 < args.length) svcEnvFile = args[++i];
             else if (args[i] == "-k" && i+1 < args.length) { string kv = args[++i]; if (secretKey.empty) publicKey = kv; }
             else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
+        }
+
+        if (noStart && forkId.empty) {
+            stderr.writefln("%sError: --no-start applies to --fork%s", RED, RESET);
+            return 1;
+        }
+        if (!forkId.empty) {
+            return cmdServiceFork(forkId, name, ports, portsSpecified, vcpu, network, networkSpecified,
+                                  noStart ? 0 : -1, serviceJson, publicKey, secretKey);
         }
 
         cmdService(name, ports, bootstrap, bootstrapFile, type, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, unfreezeOnDemand, unfreezeOnDemandEnabled, createUnfreezeOnDemand, network, vcpu, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains, snapshot, snapshotName, hot, redeploy, lock, unlock, inputFilesPath, addDomain, removeDomain, setDomains, domainsSpecified, showFreezePage, showFreezePageEnabled);

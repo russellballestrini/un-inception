@@ -1740,17 +1740,28 @@ class UnsandboxAsync {
         if (isset($opts['name']) && $opts['name'] !== '') {
             $body['name'] = (string)$opts['name'];
         }
-        if (isset($opts['ports']) && $opts['ports'] !== '' && $opts['ports'] !== []) {
+        if (array_key_exists('ports', $opts) && $opts['ports'] !== null && $opts['ports'] !== '' && $opts['ports'] !== []) {
             $body['ports'] = self::parseForkPorts($opts['ports']);
         }
-        if (isset($opts['vcpu']) && (int)$opts['vcpu'] > 0) {
-            $body['vcpu'] = (int)$opts['vcpu'];
+        if (array_key_exists('vcpu', $opts) && $opts['vcpu'] !== null) {
+            $vcpu = $opts['vcpu'];
+            if (!is_int($vcpu) || $vcpu < 1 || $vcpu > 8) {
+                throw new \InvalidArgumentException('vcpu must be an integer between 1 and 8');
+            }
+            $body['vcpu'] = $vcpu;
         }
-        if (isset($opts['network']) && $opts['network'] !== '') {
-            $body['network_mode'] = (string)$opts['network'];
+        $net = $opts['network_mode'] ?? $opts['network'] ?? null;
+        if ($net !== null && $net !== '') {
+            if (!is_string($net) || !in_array($net, ['zerotrust', 'semitrusted'], true)) {
+                throw new \InvalidArgumentException("network_mode must be 'zerotrust' or 'semitrusted'");
+            }
+            $body['network_mode'] = $net;
         }
         if (array_key_exists('start', $opts) && $opts['start'] !== null) {
-            $body['start'] = (bool)$opts['start'];
+            if (!is_bool($opts['start'])) {
+                throw new \InvalidArgumentException('start must be a boolean');
+            }
+            $body['start'] = $opts['start'];
         }
         return $body;
     }
@@ -1759,15 +1770,29 @@ class UnsandboxAsync {
      * Ports as a list of ints from an array or a comma-separated string.
      */
     private static function parseForkPorts($ports): array {
-        $items = is_array($ports)
-            ? array_values($ports)
-            : array_values(array_filter(array_map('trim', explode(',', (string)$ports)), function ($p) { return $p !== ''; }));
+        if (is_array($ports)) {
+            $items = array_values($ports);
+        } elseif (is_string($ports)) {
+            $items = explode(',', $ports);
+        } else {
+            throw new \InvalidArgumentException('Invalid ports list: ' . json_encode($ports));
+        }
+        if ($items === []) {
+            throw new \InvalidArgumentException('Invalid ports list: ' . json_encode($ports));
+        }
         $out = [];
         foreach ($items as $p) {
-            if (!is_int($p) && !(is_string($p) && preg_match('/^\d+$/', trim($p)))) {
+            if (is_int($p)) {
+                $n = $p;
+            } elseif (is_string($p)) {
+                $t = trim($p);
+                if ($t === '' || !preg_match('/^\d+$/', $t)) {
+                    throw new \InvalidArgumentException('Invalid ports list: ' . json_encode($ports));
+                }
+                $n = (int)$t;
+            } else {
                 throw new \InvalidArgumentException('Invalid ports list: ' . json_encode($ports));
             }
-            $n = (int)$p;
             if ($n < 1 || $n > 65535) {
                 throw new \InvalidArgumentException('Invalid ports list: ' . json_encode($ports));
             }
@@ -3334,8 +3359,10 @@ HELP;
             'public_key' => null,
             'secret_key' => null,
             'network' => 'zerotrust',
+            'network_explicit' => false,
             'os' => null,
             'vcpu' => 1,
+            'vcpu_explicit' => false,
             'yes' => false,
             'help' => false,
             'account' => null,
@@ -3379,10 +3406,19 @@ HELP;
             } elseif ($arg === '-k' || $arg === '--secret-key') {
                 $i++;
                 $opts['secret_key'] = $argv[$i] ?? null;
-            } elseif ($arg === '-n' || $arg === '--network') {
+            } elseif ($arg === '-n' || $arg === '--network' || strpos($arg, '--network=') === 0) {
                 // Also consumed by `image --spawn ID --network MODE`
-                $i++;
-                $opts['network'] = $argv[$i] ?? 'zerotrust';
+                if ($arg === '-n' || $arg === '--network') {
+                    $i++;
+                    if (!isset($argv[$i])) {
+                        $this->cliError("{$arg} requires an argument");
+                        exit(2);
+                    }
+                    $opts['network'] = $argv[$i];
+                } else {
+                    $opts['network'] = substr($arg, strlen('--network='));
+                }
+                $opts['network_explicit'] = true;
             } elseif ($arg === '--os' || strpos($arg, '--os=') === 0) {
                 if ($arg === '--os') {
                     $i++;
@@ -3400,17 +3436,23 @@ HELP;
                     $this->cliError("invalid --os '{$value}' (expected linux or freebsd)");
                     exit(2);
                 }
-            } elseif ($arg === '-v' || $arg === '--vcpu') {
-                $i++;
-                if (!isset($argv[$i])) {
-                    $this->cliError("{$arg} requires an integer between 1 and 8");
+            } elseif ($arg === '-v' || $arg === '--vcpu' || strpos($arg, '--vcpu=') === 0) {
+                if ($arg === '-v' || $arg === '--vcpu') {
+                    $i++;
+                    if (!isset($argv[$i])) {
+                        $this->cliError("{$arg} requires an integer between 1 and 8");
+                        exit(2);
+                    }
+                    $vcpuRaw = $argv[$i];
+                } else {
+                    $vcpuRaw = substr($arg, strlen('--vcpu='));
+                }
+                if (!preg_match('/^\d+$/', $vcpuRaw) || (int)$vcpuRaw < 1 || (int)$vcpuRaw > 8) {
+                    $this->cliError("invalid {$arg} '{$vcpuRaw}' (expected integer 1-8)");
                     exit(2);
                 }
-                if (!preg_match('/^\d+$/', $argv[$i]) || (int)$argv[$i] < 1 || (int)$argv[$i] > 8) {
-                    $this->cliError("invalid {$arg} '{$argv[$i]}' (expected integer 1-8)");
-                    exit(2);
-                }
-                $opts['vcpu'] = (int)$argv[$i];
+                $opts['vcpu'] = (int)$vcpuRaw;
+                $opts['vcpu_explicit'] = true;
             } elseif ($arg === '-y' || $arg === '--yes') {
                 $opts['yes'] = true;
             } elseif ($arg === '-h' || $arg === '--help') {
@@ -3770,6 +3812,52 @@ HELP;
         // Parse service-specific options
         $serviceOpts = $this->cliParseServiceOptions($args);
 
+        if ($serviceOpts['no_start'] && $serviceOpts['fork'] === null) {
+            $this->cliError('--no-start applies to --fork');
+            exit(2);
+        }
+
+        if ($serviceOpts['fork'] !== null) {
+            $forkOpts = [];
+            if ($serviceOpts['name'] !== null && $serviceOpts['name'] !== '') {
+                $forkOpts['name'] = $serviceOpts['name'];
+            }
+            if ($serviceOpts['ports'] !== null) {
+                if ($serviceOpts['ports'] === '') {
+                    $this->cliError('--ports must be comma-separated port numbers 1-65535');
+                    exit(2);
+                }
+                $forkOpts['ports'] = $serviceOpts['ports'];
+            }
+            if (!empty($opts['vcpu_explicit'])) {
+                $forkOpts['vcpu'] = $opts['vcpu'];
+            }
+            if (!empty($opts['network_explicit'])) {
+                if (!in_array($opts['network'], ['zerotrust', 'semitrusted'], true)) {
+                    $this->cliError('--network must be zerotrust or semitrusted');
+                    exit(2);
+                }
+                $forkOpts['network_mode'] = $opts['network'];
+            }
+            if ($serviceOpts['no_start']) {
+                $forkOpts['start'] = false;
+            }
+            try {
+                self::validatePathSegment($serviceOpts['fork'], 'serviceId');
+                self::buildForkBody($forkOpts);
+            } catch (\InvalidArgumentException $e) {
+                $this->cliError($e->getMessage());
+                exit(2);
+            }
+            $result = $this->serviceFork($serviceOpts['fork'], $forkOpts)->wait();
+            if ($serviceOpts['json']) {
+                echo json_encode($result, JSON_UNESCAPED_SLASHES) . "\n";
+            } else {
+                $this->cliPrintServiceInfo($result);
+            }
+            return;
+        }
+
         if ($serviceOpts['list']) {
             $services = $this->listServices()->wait();
             $this->cliPrintList($services, 'service');
@@ -4123,6 +4211,9 @@ HELP;
     private function cliParseServiceOptions(array $args): array {
         $opts = [
             'list' => false,
+            'fork' => null,
+            'no_start' => false,
+            'json' => false,
             'name' => null,
             'ports' => null,
             'domains' => null,
@@ -4169,9 +4260,31 @@ HELP;
             } elseif ($arg === '--name') {
                 $i++;
                 $opts['name'] = $args[$i] ?? null;
+            } elseif (strpos($arg, '--name=') === 0) {
+                $opts['name'] = substr($arg, strlen('--name='));
             } elseif ($arg === '--ports') {
                 $i++;
                 $opts['ports'] = $args[$i] ?? null;
+            } elseif (strpos($arg, '--ports=') === 0) {
+                $opts['ports'] = substr($arg, strlen('--ports='));
+            } elseif ($arg === '--fork') {
+                if ($i + 1 >= count($args) || $args[$i + 1] === '' || $args[$i + 1][0] === '-') {
+                    $this->cliError('--fork requires a service ID');
+                    exit(2);
+                }
+                $i++;
+                $opts['fork'] = $args[$i];
+            } elseif (strpos($arg, '--fork=') === 0) {
+                $val = substr($arg, strlen('--fork='));
+                if ($val === '') {
+                    $this->cliError('--fork requires a service ID');
+                    exit(2);
+                }
+                $opts['fork'] = $val;
+            } elseif ($arg === '--no-start') {
+                $opts['no_start'] = true;
+            } elseif ($arg === '--json') {
+                $opts['json'] = true;
             } elseif ($arg === '--domains') {
                 if ($i + 1 >= count($args)) {
                     $this->cliError('--domains requires a value');
@@ -5453,6 +5566,9 @@ SERVICE OPTIONS:
     --no-show-freeze-page ID
                             Return JSON error when frozen
     --resize ID             Resize service (with --vcpu)
+    --fork ID               Fork service into a new service
+    --no-start              Create fork without starting it (with --fork)
+    --json                  Output raw JSON (with --fork)
     --redeploy ID           Re-run bootstrap
     --execute ID 'cmd'      Execute command in service
     --dump-bootstrap ID [FILE]

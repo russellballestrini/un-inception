@@ -201,6 +201,9 @@ class Args {
   bool serviceCreateUnfreezeOnDemand = false;
   String? serviceShowFreezePage;
   bool serviceShowFreezePageEnabled = true;
+  String? serviceFork;
+  bool serviceNoStart = false;
+  bool serviceJson = false;
   bool keyBuyCredit = false;
   bool keyRotate = false;
   String? keyOtp;
@@ -964,6 +967,114 @@ Future<Map<String, dynamic>> updateServiceDomains(String serviceId, List<String>
   return await apiRequestCurl('/services/${validatePathSegment(serviceId)}/domains', 'PUT', jsonEncode(payload), publicKey, secretKey);
 }
 
+List<int> forkPorts(dynamic ports) {
+  final List<dynamic> items;
+  if (ports is List) {
+    items = ports;
+  } else if (ports is String) {
+    items = ports.split(',').map((p) => p.trim()).toList();
+  } else {
+    throw ArgumentError('Invalid ports list: $ports');
+  }
+  if (items.isEmpty) {
+    throw ArgumentError('Invalid ports list: $ports');
+  }
+  final out = <int>[];
+  for (final p in items) {
+    if (p is bool) {
+      throw ArgumentError('Invalid ports list: $ports');
+    }
+    int? n;
+    if (p is int) {
+      n = p;
+    } else if (p is String) {
+      final token = p.trim();
+      if (_asciiDigitsRe.hasMatch(token)) {
+        n = int.tryParse(token);
+      }
+    }
+    if (n == null || n < 1 || n > 65535) {
+      throw ArgumentError('Invalid ports list: $ports');
+    }
+    out.add(n);
+  }
+  return out;
+}
+
+Map<String, dynamic> buildForkBody({
+  String? name,
+  dynamic ports,
+  int? vcpu,
+  String? network,
+  bool? start,
+}) {
+  final body = <String, dynamic>{};
+  if (name != null && name.isNotEmpty) {
+    body['name'] = name;
+  }
+  if (ports != null && ports != '' && !(ports is List && ports.isEmpty)) {
+    body['ports'] = forkPorts(ports);
+  }
+  if (vcpu != null) {
+    if (vcpu < 1 || vcpu > 8) {
+      throw ArgumentError('vcpu must be an integer 1-8 (got $vcpu)');
+    }
+    body['vcpu'] = vcpu;
+  }
+  if (network != null && network.isNotEmpty) {
+    if (network != 'zerotrust' && network != 'semitrusted') {
+      throw ArgumentError("network must be 'zerotrust' or 'semitrusted' (got '$network')");
+    }
+    body['network_mode'] = network;
+  }
+  if (start != null) {
+    body['start'] = start;
+  }
+  return body;
+}
+
+Future<Map<String, dynamic>> serviceFork(
+  String serviceId, {
+  String? name,
+  dynamic ports,
+  int? vcpu,
+  String? network,
+  bool? start,
+  String? publicKey,
+  String? secretKey,
+  int? account,
+}) async {
+  final sid = validatePathSegment(serviceId);
+  final body = buildForkBody(name: name, ports: ports, vcpu: vcpu, network: network, start: start);
+  final keys = (publicKey != null && publicKey.isNotEmpty)
+      ? [publicKey, secretKey]
+      : getApiKeys(secretKey, argsPublicKey: publicKey, account: account);
+  return await apiRequestCurl('/services/$sid/fork', 'POST', jsonEncode(body), keys[0]!, keys[1]);
+}
+
+void printForkResult(Map<String, dynamic> result, String sourceId, bool asJson) {
+  if (asJson) {
+    print(jsonEncode(result));
+    return;
+  }
+  final svc = (result['service'] is Map<String, dynamic>)
+      ? result['service'] as Map<String, dynamic>
+      : result;
+  print('${green}Service forked$reset');
+  final sid = svc['id'] ?? svc['service_id'];
+  if (sid != null && sid.toString().isNotEmpty) print('Service ID: $sid');
+  final name = svc['name'];
+  if (name != null && name.toString().isNotEmpty) print('Name: $name');
+  final from = svc['forked_from'] ?? result['forked_from'] ?? sourceId;
+  print('Forked from: $from');
+  final state = svc['state'] ?? svc['status'];
+  if (state != null && state.toString().isNotEmpty) print('State: $state');
+  final url = svc['url'];
+  if (url != null && url.toString().isNotEmpty) print('URL: $url');
+  final forkMs = svc['fork_ms'] ?? result['fork_ms'];
+  if (forkMs != null) print('Fork time: $forkMs ms');
+}
+
 Future<void> cmdServiceEnv(Args args) async {
   final keys = getApiKeys(args.apiKey, argsPublicKey: args.publicKey, account: args.account);
   final publicKey = keys[0]!;
@@ -1246,6 +1357,10 @@ Future<void> cmdSession(Args args) async {
 }
 
 Future<void> cmdService(Args args) async {
+  if (args.serviceNoStart && args.serviceFork == null) {
+    stderr.writeln('${red}Error: --no-start applies to --fork$reset');
+    exit(2);
+  }
   final keys = getApiKeys(args.apiKey, argsPublicKey: args.publicKey, account: args.account);
   final publicKey = keys[0]!;
   final secretKey = keys[1];
@@ -1472,6 +1587,21 @@ Future<void> cmdService(Args args) async {
       stderr.writeln('${red}Error: Failed to fetch bootstrap (service not running or no bootstrap file)$reset');
       exit(1);
     }
+    return;
+  }
+
+  if (args.serviceFork != null) {
+    final result = await serviceFork(
+      args.serviceFork!,
+      name: args.serviceName,
+      ports: args.servicePorts != null ? forkPorts(args.servicePorts!) : null,
+      vcpu: args.vcpuSpecified ? args.vcpu : null,
+      network: args.network,
+      start: args.serviceNoStart ? false : null,
+      publicKey: publicKey,
+      secretKey: secretKey,
+    );
+    printForkResult(result, args.serviceFork!, args.serviceJson);
     return;
   }
 
@@ -2742,6 +2872,7 @@ Args parseArgs(List<String> argv) {
         args.command = 'languages';
         break;
       case '--json':
+        args.serviceJson = true;
         if (args.command == 'languages') {
           args.languagesJson = true;
         }
@@ -3150,6 +3281,16 @@ Args parseArgs(List<String> argv) {
       case '--hot':
         args.snapshotHot = true;
         break;
+      case '--fork':
+        if (i + 1 >= argv.length || argv[i + 1].isEmpty || argv[i + 1].startsWith('-')) {
+          stderr.writeln('${red}Error: --fork requires a service ID$reset');
+          exit(2);
+        }
+        args.serviceFork = argv[++i];
+        break;
+      case '--no-start':
+        args.serviceNoStart = true;
+        break;
       case 'env':
         if (args.command == 'service' && i + 1 < argv.length) {
           args.envAction = argv[++i];
@@ -3249,6 +3390,9 @@ Service options:
   --command CMD     Command to execute (with --execute)
   --dump-bootstrap ID   Dump bootstrap script
   --dump-file FILE      File to save bootstrap (with --dump-bootstrap)
+  --fork ID             Fork service into a new service (with --name, --ports, -v, -n, --no-start, --json)
+  --no-start            Create forked service without starting it (with --fork)
+  --json                Output raw JSON response (with --fork)
 
 Service env commands:
   env status ID     Show vault status

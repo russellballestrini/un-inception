@@ -650,6 +650,9 @@ parse_ports_list <- function(ports) {
         }
         nums <- suppressWarnings(as.integer(raw_tokens))
     } else if (is.numeric(ports) || is.list(ports)) {
+        if (is.list(ports) && any(vapply(ports, is.logical, logical(1)))) {
+            stop("invalid ports: expected integers 1-65535", call. = FALSE)
+        }
         flat <- unlist(ports, use.names = FALSE)
         if (length(flat) == 0L || !is.numeric(flat) || any(is.na(flat)) || any(!is.finite(flat)) || any(flat != floor(flat))) {
             stop("invalid ports: expected integers 1-65535", call. = FALSE)
@@ -1446,6 +1449,67 @@ service_resize <- function(service_id, vcpu, public_key = NULL, secret_key = NUL
     api_request(paste0("/services/", validate_resource_id(service_id)), creds$public_key, creds$secret_key,
                 method = "PATCH", data = list(vcpu = vcpu))
     return(TRUE)
+}
+
+#' Fork Service
+#'
+#' Fork a service into a new service (POST /services/{id}/fork).
+#'
+#' @param service_id Service ID to fork
+#' @param name Optional name for the forked service
+#' @param ports Optional comma-separated ports string or integer vector/list (1..65535)
+#' @param vcpu Optional vCPU count (1..8)
+#' @param network_mode Optional network mode ("zerotrust" or "semitrusted")
+#' @param start Optional logical (FALSE to create without starting)
+#' @param public_key API public key (optional)
+#' @param secret_key API secret key (optional)
+#' @return Forked service details
+#' @export
+service_fork <- function(service_id, name = NULL, ports = NULL, vcpu = NULL,
+                         network_mode = NULL, start = NULL,
+                         public_key = NULL, secret_key = NULL) {
+    sid <- validate_resource_id(service_id)
+    payload <- list()
+    if (!is.null(name) && nzchar(as.character(name))) {
+        payload$name <- as.character(name)
+    }
+    if (!is.null(ports)) {
+        if (is.character(ports)) {
+            if (length(ports) != 1L || is.na(ports) || nzchar(ports)) {
+                payload$ports <- parse_ports_list(ports)
+            }
+        } else if (length(ports) > 0L) {
+            payload$ports <- parse_ports_list(ports)
+        }
+    }
+    if (!is.null(vcpu)) {
+        if (is.logical(vcpu) || !is.numeric(vcpu) || length(vcpu) != 1L ||
+            is.na(vcpu) || !is.finite(vcpu) || vcpu != floor(vcpu) ||
+            vcpu < 1 || vcpu > 8) {
+            stop("vcpu must be an integer between 1 and 8", call. = FALSE)
+        }
+        payload$vcpu <- as.integer(vcpu)
+    }
+    if (!is.null(network_mode)) {
+        if (!is.character(network_mode) || length(network_mode) != 1L || is.na(network_mode)) {
+            stop("network_mode must be zerotrust or semitrusted", call. = FALSE)
+        }
+        if (nzchar(network_mode)) {
+            if (!(network_mode %in% c("zerotrust", "semitrusted"))) {
+                stop("network_mode must be zerotrust or semitrusted", call. = FALSE)
+            }
+            payload$network_mode <- network_mode
+        }
+    }
+    if (!is.null(start)) {
+        if (!is.logical(start) || length(start) != 1L || is.na(start)) {
+            stop("start must be a boolean", call. = FALSE)
+        }
+        payload[["start"]] <- isTRUE(start)
+    }
+    creds <- get_credentials(public_key, secret_key)
+    return(api_request(paste0("/services/", sid, "/fork"), creds$public_key, creds$secret_key,
+                       method = "POST", data = payload))
 }
 
 # =============================================================================
@@ -3336,6 +3400,55 @@ cmd_service <- function(args) {
         return()
     }
 
+    if (isTRUE(args$no_start) && is.null(args$fork)) {
+        cat(sprintf("%sError: --no-start applies to --fork%s\n", RED, RESET), file = stderr())
+        quit(status = 1)
+    }
+
+    if (!is.null(args$fork)) {
+        tryCatch({
+            validate_resource_id(args$fork)
+            if (!is.null(args$ports)) {
+                parse_ports_list(args$ports)
+            }
+        }, error = function(e) {
+            cat(sprintf("%sError: %s%s\n", RED, conditionMessage(e), RESET), file = stderr())
+            quit(status = 1)
+        })
+        if (!is.null(args$network) && !(args$network %in% c("zerotrust", "semitrusted"))) {
+            cat(sprintf("%sError: --network must be zerotrust or semitrusted%s\n", RED, RESET), file = stderr())
+            quit(status = 1)
+        }
+        keys <- resolve_cli_credentials(args)
+        result <- tryCatch(
+            service_fork(
+                args$fork,
+                name = args$name,
+                ports = args$ports,
+                vcpu = args$vcpu,
+                network_mode = args$network,
+                start = if (isTRUE(args$no_start)) FALSE else NULL,
+                public_key = keys$public_key,
+                secret_key = keys$secret_key
+            ),
+            error = function(e) {
+                cat(sprintf("%sError: %s%s\n", RED, conditionMessage(e), RESET), file = stderr())
+                quit(status = 1)
+            }
+        )
+        if (isTRUE(args$json_output)) {
+            cat(as.character(toJSON(result, auto_unbox = TRUE)), "\n", sep = "")
+        } else {
+            new_id <- if (!is.null(result$service_id)) result$service_id else if (!is.null(result$id)) result$id else "N/A"
+            cat(sprintf("%sService forked: %s%s\n", GREEN, new_id, RESET))
+            if (!is.null(result$name)) cat(sprintf("Name: %s\n", result$name))
+            if (!is.null(result$forked_from)) cat(sprintf("Forked from: %s\n", result$forked_from))
+            if (!is.null(result$status)) cat(sprintf("Status: %s\n", result$status))
+            if (!is.null(result$url)) cat(sprintf("URL: %s\n", result$url))
+        }
+        return()
+    }
+
     keys <- resolve_cli_credentials(args)
     public_key <- keys$public_key
     secret_key <- keys$secret_key
@@ -3780,6 +3893,8 @@ parse_args <- function() {
         destroy = NULL,
         redeploy = NULL,
         resize = NULL,
+        fork = NULL,
+        no_start = FALSE,
         delete = NULL,
         clone = NULL,
         clone_name = NULL,
@@ -3984,6 +4099,46 @@ parse_args <- function() {
         } else if (arg == "--resize") {
             result$resize <- require_arg(args, i + 1, arg)
             i <- i + 2
+        } else if (arg == "--fork") {
+            if (i + 1 > length(args) || !nzchar(args[i + 1]) || startsWith(args[i + 1], "-")) {
+                cat(sprintf("%sError: --fork requires a service ID%s\n", RED, RESET), file = stderr())
+                quit(status = 1)
+            }
+            result$fork <- args[i + 1]
+            i <- i + 2
+        } else if (startsWith(arg, "--fork=")) {
+            fork_val <- substring(arg, 8)
+            if (!nzchar(fork_val)) {
+                cat(sprintf("%sError: --fork requires a service ID%s\n", RED, RESET), file = stderr())
+                quit(status = 1)
+            }
+            result$fork <- fork_val
+            i <- i + 1
+        } else if (arg == "--no-start") {
+            result$no_start <- TRUE
+            i <- i + 1
+        } else if (startsWith(arg, "--name=")) {
+            result$name <- substring(arg, 8)
+            i <- i + 1
+        } else if (startsWith(arg, "--ports=")) {
+            result$ports <- substring(arg, 9)
+            i <- i + 1
+        } else if (startsWith(arg, "--network=")) {
+            result$network <- substring(arg, 11)
+            i <- i + 1
+        } else if (startsWith(arg, "--vcpu=")) {
+            vraw <- substring(arg, 8)
+            if (!grepl("^[0-9]+$", vraw)) {
+                cat(sprintf("%sError: --vcpu requires an integer 1-8%s\n", RED, RESET), file = stderr())
+                quit(status = 1)
+            }
+            val <- suppressWarnings(as.integer(vraw))
+            if (is.na(val) || val < 1L || val > 8L) {
+                cat(sprintf("%sError: --vcpu requires an integer 1-8, got: %s%s\n", RED, vraw, RESET), file = stderr())
+                quit(status = 1)
+            }
+            result$vcpu <- val
+            i <- i + 1
         } else if (arg == "--add-domain") {
             val <- require_arg(args, i + 1, arg)
             if (!nzchar(val) || startsWith(val, "-")) {
@@ -4194,6 +4349,9 @@ parse_args <- function() {
             cat("       un.r key [options]\n", file = stderr())
             cat("\nService commands:\n", file = stderr())
             cat("  --list              List services\n", file = stderr())
+            cat("  --fork ID           Fork service into a new service\n", file = stderr())
+            cat("  --no-start          Create fork without starting it (with --fork)\n", file = stderr())
+            cat("  --json              Output raw JSON (with --fork)\n", file = stderr())
             cat("  --info ID           Get service details\n", file = stderr())
             cat("  --logs ID           Get all service logs\n", file = stderr())
             cat("  --tail ID           Get last 9000 lines of service logs\n", file = stderr())
@@ -4261,6 +4419,9 @@ main <- function() {
         cat("  --json              Output as JSON array\n", file = stderr())
         cat("\nService commands:\n", file = stderr())
         cat("  --list              List services\n", file = stderr())
+        cat("  --fork ID           Fork service into a new service\n", file = stderr())
+        cat("  --no-start          Create fork without starting it (with --fork)\n", file = stderr())
+        cat("  --json              Output raw JSON (with --fork)\n", file = stderr())
         cat("  --info ID           Get service details\n", file = stderr())
         cat("  --logs ID           Get all service logs\n", file = stderr())
         cat("  --tail ID           Get last 9000 lines of service logs\n", file = stderr())

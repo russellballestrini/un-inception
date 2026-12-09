@@ -295,6 +295,8 @@ data ServiceOpts = ServiceOpts
   , svcDomains :: Maybe String
   , svcDumpFile :: Maybe String
   , svcUnfreezeOnDemand :: Bool
+  , svcNoStart :: Bool
+  , svcJson :: Bool
   }
 
 data ServiceAction = ServiceList | ServiceInfo String | ServiceLogs String | ServiceTail String
@@ -308,6 +310,7 @@ data ServiceAction = ServiceList | ServiceInfo String | ServiceLogs String | Ser
                    | ServiceAddDomain String
                    | ServiceRemoveDomain String
                    | ServiceSetDomains String
+                   | ServiceFork String
 
 data SnapshotOpts = SnapshotOpts
   { snapAction :: SnapshotAction
@@ -487,9 +490,19 @@ parseService args = case parseServiceArgs args defaultServiceOpts of
     hPutStrLn stderr $ red ++ msg ++ reset
     exitFailure
   where
-    defaultServiceOpts = ServiceOpts ServiceCreate Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] Nothing Nothing False [] Nothing Nothing Nothing False
+    defaultServiceOpts = ServiceOpts ServiceCreate Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] Nothing Nothing False [] Nothing Nothing Nothing False False False
     parseServiceArgs :: [String] -> ServiceOpts -> Either String ServiceOpts
     parseServiceArgs [] opts = case svcAction opts of
+      ServiceFork _ ->
+        case svcNetwork opts of
+          Just n | not (null n) && n /= "zerotrust" && n /= "semitrusted" ->
+            Left $ "Error: invalid --network '" ++ n ++ "' (expected zerotrust or semitrusted)"
+          _ -> case svcPorts opts of
+            Just p -> case validateForkPorts p of
+              Left err -> Left err
+              Right _ -> Right opts
+            Nothing -> Right opts
+      _ | svcNoStart opts -> Left "Error: --no-start applies to --fork"
       ServiceAddDomain _ | svcDomains opts == Nothing -> Left "Error: --domains required with --add-domain"
       ServiceRemoveDomain _ | svcDomains opts == Nothing -> Left "Error: --domains required with --remove-domain"
       ServiceSetDomains _ | svcDomains opts == Nothing -> Left "Error: --domains required with --set-domains"
@@ -542,6 +555,11 @@ parseService args = case parseServiceArgs args defaultServiceOpts of
     parseServiceArgs ("--set-domains":id:rest) opts
       | not (null id) && not ("-" `isPrefixOf` id) = parseServiceArgs rest opts { svcAction = ServiceSetDomains id }
     parseServiceArgs ("--set-domains":_) _ = Left "Error: --set-domains requires a service ID"
+    parseServiceArgs ("--fork":id:rest) opts
+      | not (null id) && not ("-" `isPrefixOf` id) = parseServiceArgs rest opts { svcAction = ServiceFork id }
+    parseServiceArgs ("--fork":_) _ = Left "Error: --fork requires a service ID"
+    parseServiceArgs ("--no-start":rest) opts = parseServiceArgs rest opts { svcNoStart = True }
+    parseServiceArgs ("--json":rest) opts = parseServiceArgs rest opts { svcJson = True }
     parseServiceArgs ("--execute":id:"--command":cmd:rest) opts = parseServiceArgs rest opts { svcAction = ServiceExecute id cmd }
     parseServiceArgs ("--dump-bootstrap":id:file:rest) opts
       | not (null file) && not ("-" `isPrefixOf` file) = parseServiceArgs rest opts { svcAction = ServiceDumpBootstrap id (Just file) }
@@ -942,6 +960,50 @@ serviceSetShowFreezePage serviceId enabled = do
   let json = "{\"show_freeze_page\":" ++ enabledStr ++ "}"
   (exitCode, stdout, _) <- curlPatch apiKey (apiBase ++ "/services/" ++ validateResourceId serviceId) json
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
+
+-- | Validate comma-separated ports for fork (rejects empty tokens, non-digits, out-of-range 1..65535)
+validateForkPorts :: String -> Either String String
+validateForkPorts raw
+  | not (null toks) && all validPort toks = Right $ intercalate "," (map (show . (read :: String -> Int)) toks)
+  | otherwise = Left $ "Error: invalid --ports value '" ++ raw ++ "' (expected comma-separated integers 1-65535)"
+  where
+    toks = map trimWs (splitComma raw)
+    trimWs = reverse . dropWhile (`elem` " \t\r\n") . reverse . dropWhile (`elem` " \t\r\n")
+    splitComma str = case break (== ',') str of
+      (a, ',' : rest) -> a : splitComma rest
+      (a, _) -> [a]
+    validPort t = not (null t) && length t <= 5 && all isDigit t
+                  && let n = read t :: Int in n >= 1 && n <= 65535
+
+-- | Fork an existing service (POST /services/:id/fork)
+serviceFork :: String -> Maybe String -> Maybe String -> Maybe Int -> Maybe String -> Maybe Bool -> IO String
+serviceFork serviceId mName mPorts mVcpu mNetwork mStart = do
+  let sid = validateResourceId serviceId
+  length sid `seq` return ()
+  portsPart <- case mPorts of
+    Nothing -> return Nothing
+    Just p -> case validateForkPorts p of
+      Left err -> ioError (userError err)
+      Right csv -> return $ Just ("\"ports\":[" ++ csv ++ "]")
+  vcpuPart <- case mVcpu of
+    Nothing -> return Nothing
+    Just v
+      | v >= 1 && v <= 8 -> return $ Just ("\"vcpu\":" ++ show v)
+      | otherwise -> ioError (userError $ "invalid vcpu " ++ show v ++ " (expected integer 1-8)")
+  networkPart <- case mNetwork of
+    Nothing -> return Nothing
+    Just "" -> return Nothing
+    Just n
+      | n == "zerotrust" || n == "semitrusted" -> return $ Just ("\"network_mode\":\"" ++ n ++ "\"")
+      | otherwise -> ioError (userError $ "invalid network_mode " ++ show n ++ " (expected zerotrust or semitrusted)")
+  let namePart = case mName of
+        Just n | not (null n) -> Just ("\"name\":\"" ++ escapeJSON n ++ "\"")
+        _ -> Nothing
+  let startPart = fmap (\b -> "\"start\":" ++ (if b then "true" else "false")) mStart
+  let json = "{" ++ intercalate "," (catMaybes [namePart, portsPart, vcpuPart, networkPart, startPart]) ++ "}"
+  apiKey <- getApiKey
+  (_, stdout, _) <- curlPost apiKey (apiBase ++ "/services/" ++ sid ++ "/fork") json
+  return stdout
 
 -- | Redeploy a service
 serviceRedeploy :: String -> Maybe String -> IO Bool
@@ -1496,6 +1558,9 @@ printHelp = do
   putStrLn "  --no-show-freeze-page ID   Hide freeze page when service is frozen"
   putStrLn "  --auto-unfreeze ID         Enable auto-unfreeze on HTTP request"
   putStrLn "  --no-auto-unfreeze ID      Disable auto-unfreeze on HTTP request"
+  putStrLn "  --fork ID                  Fork service (optional: --name, --ports, -v/--vcpu, -n/--network, --no-start, --json)"
+  putStrLn "  --no-start                 Create forked service without starting it (with --fork)"
+  putStrLn "  --json                     Output raw JSON response"
   putStrLn "  --dump-bootstrap ID [FILE]  Dump bootstrap script"
   putStrLn "  --dump-file FILE     Save dumped bootstrap script to FILE (with --dump-bootstrap)"
   putStrLn ""
@@ -1981,6 +2046,43 @@ serviceCommand opts = do
     ServiceAddDomain sid -> handleServiceDomains apiKey sid "--add-domain" "add" (svcDomains opts)
     ServiceRemoveDomain sid -> handleServiceDomains apiKey sid "--remove-domain" "remove" (svcDomains opts)
     ServiceSetDomains sid -> handleServiceDomains apiKey sid "--set-domains" "custom_domains" (svcDomains opts)
+    ServiceFork sid -> do
+      let safeSid = validateResourceId sid
+      length safeSid `seq` return ()
+      let namePart = case svcName opts of
+            Just n | not (null n) -> Just ("\"name\":\"" ++ escapeJSON n ++ "\"")
+            _ -> Nothing
+      portsPart <- case svcPorts opts of
+        Nothing -> return Nothing
+        Just p -> case validateForkPorts p of
+          Left err -> do
+            hPutStrLn stderr $ red ++ err ++ reset
+            exitFailure
+          Right csv -> return $ Just ("\"ports\":[" ++ csv ++ "]")
+      let vcpuPart = fmap (\v -> "\"vcpu\":" ++ show v) (svcVcpu opts)
+      let networkPart = case svcNetwork opts of
+            Just n | not (null n) -> Just ("\"network_mode\":\"" ++ escapeJSON n ++ "\"")
+            _ -> Nothing
+      let startPart = if svcNoStart opts then Just "\"start\":false" else Nothing
+      let json = "{" ++ intercalate "," (catMaybes [namePart, portsPart, vcpuPart, networkPart, startPart]) ++ "}"
+      (_, resp, _) <- curlPost apiKey ((apiBase ++ "/services/") ++ safeSid ++ "/fork") json
+      if svcJson opts
+        then putStrLn resp
+        else do
+          let newId = maybe "" id (maybe (extractJsonString resp "service_id") Just (extractJsonString resp "id"))
+          putStrLn $ green ++ "Service forked: " ++ newId ++ reset
+          case extractJsonString resp "name" of
+            Just n -> putStrLn $ "Name: " ++ n
+            Nothing -> return ()
+          case extractJsonString resp "forked_from" of
+            Just f -> putStrLn $ "Forked from: " ++ f
+            Nothing -> return ()
+          case extractJsonString resp "url" of
+            Just u -> putStrLn $ "URL: " ++ u
+            Nothing -> return ()
+          case extractJsonString resp "status" of
+            Just s -> putStrLn $ "Status: " ++ s
+            Nothing -> return ()
     ServiceEnv action maybeTarget -> do
       case action of
         "status" -> case maybeTarget of

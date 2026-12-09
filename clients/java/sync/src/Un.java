@@ -2840,9 +2840,28 @@ public class Un {
     ) {
         Map<String, Object> data = new LinkedHashMap<>();
         if (name != null && !name.isEmpty()) data.put("name", name);
-        if (ports != null && !ports.isEmpty()) data.put("ports", new ArrayList<Object>(ports));
-        if (vcpu != null && vcpu > 0) data.put("vcpu", vcpu);
-        if (network != null && !network.isEmpty()) data.put("network_mode", network);
+        if (ports != null && !ports.isEmpty()) {
+            List<Object> portList = new ArrayList<>();
+            for (Integer p : ports) {
+                if (p == null || p < 1 || p > 65535) {
+                    throw new IllegalArgumentException("ports must contain integers between 1 and 65535");
+                }
+                portList.add(p);
+            }
+            data.put("ports", portList);
+        }
+        if (vcpu != null) {
+            if (vcpu < 1 || vcpu > 8) {
+                throw new IllegalArgumentException("vcpu must be between 1 and 8");
+            }
+            data.put("vcpu", vcpu);
+        }
+        if (network != null && !network.isEmpty()) {
+            if (!network.equals("zerotrust") && !network.equals("semitrusted")) {
+                throw new IllegalArgumentException("network_mode must be zerotrust or semitrusted");
+            }
+            data.put("network_mode", network);
+        }
         if (start != null) data.put("start", start);
         return data;
     }
@@ -2962,9 +2981,9 @@ public class Un {
         String network, Boolean start, String publicKey, String secretKey
     ) throws IOException {
         String sid = validatePathSegment(serviceId, "serviceId");
+        Map<String, Object> body = serviceForkBody(name, ports, vcpu, network, start);
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/services/" + sid + "/fork", creds[0], creds[1],
-            serviceForkBody(name, ports, vcpu, network, start));
+        return makeRequest("POST", "/services/" + sid + "/fork", creds[0], creds[1], body);
     }
 
     /**
@@ -4328,8 +4347,10 @@ public class Un {
         String secretKey = null;
         String language = null;
         String networkMode = "zerotrust";
+        boolean networkModeExplicit = false;
         String targetOs = null;
         int vcpu = 1;
+        boolean vcpuExplicit = false;
         int accountIndex = -1;
         List<String> envVars = new ArrayList<>();
         List<String> files = new ArrayList<>();
@@ -4412,6 +4433,11 @@ public class Un {
                     System.exit(2);
                 }
                 networkMode = args[++i];
+                networkModeExplicit = true;
+                i++;
+            } else if (arg.startsWith("--network=")) {
+                networkMode = arg.substring("--network=".length());
+                networkModeExplicit = true;
                 i++;
             } else if (arg.equals("--os") || arg.startsWith("--os=")) {
                 if (arg.equals("--os")) {
@@ -4454,6 +4480,7 @@ public class Un {
                     System.err.println("Error: --vcpu must be between 1 and 8");
                     System.exit(2);
                 }
+                vcpuExplicit = true;
                 i++;
             } else if (arg.equals("-e") || arg.equals("--env")) {
                 if (i + 1 >= args.length) {
@@ -4521,7 +4548,9 @@ public class Un {
 
         // Pre-resolve credentials so --account N is honoured by all subcommands.
         // Only resolve if explicit keys were not supplied via -p/-k flags.
-        if (publicKey == null || publicKey.isEmpty() || secretKey == null || secretKey.isEmpty()) {
+        // Defer for "service" so CLI flag validation runs before network/auth.
+        if (!command.equals("service")
+                && (publicKey == null || publicKey.isEmpty() || secretKey == null || secretKey.isEmpty())) {
             String[] creds = resolveCredentials(publicKey, secretKey, accountIndex);
             publicKey = creds[0];
             secretKey = creds[1];
@@ -4533,7 +4562,7 @@ public class Un {
                 handleSession(positionalArgs, publicKey, secretKey, networkMode, vcpu, language, files, filePaths, targetOs);
                 break;
             case "service":
-                handleService(positionalArgs, publicKey, secretKey, networkMode, vcpu, envVars, files, filePaths, targetOs);
+                handleService(positionalArgs, publicKey, secretKey, accountIndex, networkMode, networkModeExplicit, vcpu, vcpuExplicit, envVars, files, filePaths, targetOs);
                 break;
             case "snapshot":
                 handleSnapshot(positionalArgs, publicKey, secretKey);
@@ -4637,6 +4666,9 @@ public class Un {
         System.out.println("  --dump-file FILE      File to save bootstrap (with --dump-bootstrap)");
         System.out.println("  --redeploy ID         Re-run bootstrap");
         System.out.println("  --resize ID           Resize (with -v/--vcpu N, 1-8)");
+        System.out.println("  --fork ID             Fork service into a new service");
+        System.out.println("  --no-start            Create fork without starting it (with --fork)");
+        System.out.println("  --json                Output raw JSON (with --fork)");
         System.out.println("  --snapshot ID         Create snapshot");
         System.out.println();
         System.out.println("Service Env Subcommand:");
@@ -5158,8 +5190,11 @@ public class Un {
         List<String> args,
         String publicKey,
         String secretKey,
+        int accountIndex,
         String networkMode,
+        boolean networkModeExplicit,
         int vcpu,
+        boolean vcpuExplicit,
         List<String> envVars,
         List<String> files,
         List<String> filePaths,
@@ -5167,12 +5202,21 @@ public class Un {
     ) throws Exception {
         // Check for "env" subcommand
         if (args.size() > 1 && args.get(1).equals("env")) {
+            if (publicKey == null || publicKey.isEmpty() || secretKey == null || secretKey.isEmpty()) {
+                String[] creds = resolveCredentials(publicKey, secretKey, accountIndex);
+                publicKey = creds[0];
+                secretKey = creds[1];
+            }
             handleServiceEnv(args, publicKey, secretKey);
             return;
         }
 
         // Parse service-specific options
         boolean list = false;
+        String forkId = null;
+        boolean noStart = false;
+        boolean jsonOutput = false;
+        String networkArg = null;
         String name = null;
         String ports = null;
         String bootstrap = null;
@@ -5499,6 +5543,42 @@ public class Un {
                 }
                 removeDomainId = args.get(++i);
                 i++;
+            } else if (arg.equals("--fork")) {
+                if (i + 1 >= args.size() || args.get(i + 1).isEmpty() || args.get(i + 1).startsWith("-")) {
+                    System.err.println("Error: --fork requires a service ID");
+                    System.exit(2);
+                }
+                forkId = args.get(++i);
+                i++;
+            } else if (arg.startsWith("--fork=")) {
+                forkId = arg.substring("--fork=".length());
+                if (forkId.isEmpty()) {
+                    System.err.println("Error: --fork requires a service ID");
+                    System.exit(2);
+                }
+                i++;
+            } else if (arg.equals("--no-start")) {
+                noStart = true;
+                i++;
+            } else if (arg.equals("--json")) {
+                jsonOutput = true;
+                i++;
+            } else if (arg.equals("-n") || arg.equals("--network")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: -n/--network requires an argument");
+                    System.exit(2);
+                }
+                networkArg = args.get(++i);
+                i++;
+            } else if (arg.startsWith("--network=")) {
+                networkArg = arg.substring("--network=".length());
+                i++;
+            } else if (arg.startsWith("--name=")) {
+                name = arg.substring("--name=".length());
+                i++;
+            } else if (arg.startsWith("--ports=")) {
+                ports = arg.substring("--ports=".length());
+                i++;
             } else if (arg.equals("--set-domains")) {
                 if (i + 1 >= args.size()) {
                     System.err.println("Error: --set-domains requires an ID");
@@ -5509,6 +5589,84 @@ public class Un {
             } else {
                 i++;
             }
+        }
+
+        if (noStart && forkId == null) {
+            System.err.println("Error: --no-start applies to --fork");
+            System.exit(2);
+        }
+
+        if (forkId != null) {
+            try {
+                validatePathSegment(forkId, "serviceId");
+            } catch (IllegalArgumentException e) {
+                System.err.println("Error: " + e.getMessage());
+                System.exit(2);
+            }
+            List<Integer> forkPorts = null;
+            if (ports != null) {
+                try {
+                    forkPorts = parsePorts(ports);
+                } catch (IllegalArgumentException e) {
+                    System.err.println("Error: " + e.getMessage());
+                    System.exit(2);
+                }
+            }
+            Integer forkVcpu = null;
+            if (vcpuArg != null) {
+                String trimmed = vcpuArg.trim();
+                if (!trimmed.matches("[0-9]+")) {
+                    System.err.println("Error: --vcpu must be between 1 and 8");
+                    System.exit(2);
+                }
+                int parsedVcpu;
+                try {
+                    parsedVcpu = Integer.parseInt(trimmed);
+                } catch (NumberFormatException e) {
+                    parsedVcpu = 0;
+                }
+                if (parsedVcpu < 1 || parsedVcpu > 8) {
+                    System.err.println("Error: --vcpu must be between 1 and 8");
+                    System.exit(2);
+                }
+                forkVcpu = parsedVcpu;
+            } else if (vcpuExplicit) {
+                if (vcpu < 1 || vcpu > 8) {
+                    System.err.println("Error: --vcpu must be between 1 and 8");
+                    System.exit(2);
+                }
+                forkVcpu = vcpu;
+            }
+            String forkNetwork = networkArg != null ? networkArg : (networkModeExplicit ? networkMode : null);
+            if (forkNetwork != null) {
+                if (!forkNetwork.equals("zerotrust") && !forkNetwork.equals("semitrusted")) {
+                    System.err.println("Error: --network must be zerotrust or semitrusted");
+                    System.exit(2);
+                }
+            }
+            Boolean forkStart = noStart ? Boolean.FALSE : null;
+            if (publicKey == null || publicKey.isEmpty() || secretKey == null || secretKey.isEmpty()) {
+                String[] creds = resolveCredentials(publicKey, secretKey, accountIndex);
+                publicKey = creds[0];
+                secretKey = creds[1];
+            }
+            Map<String, Object> result = serviceFork(forkId, name, forkPorts, forkVcpu, forkNetwork, forkStart, publicKey, secretKey);
+            if (jsonOutput) {
+                System.out.println(mapToJson(result));
+            } else {
+                System.out.println("Service forked:");
+                printMap(result);
+            }
+            return;
+        }
+
+        if (publicKey == null || publicKey.isEmpty() || secretKey == null || secretKey.isEmpty()) {
+            String[] creds = resolveCredentials(publicKey, secretKey, accountIndex);
+            publicKey = creds[0];
+            secretKey = creds[1];
+        }
+        if (networkArg != null) {
+            networkMode = networkArg;
         }
 
         List<String> domainList = parseDomainList(domains);

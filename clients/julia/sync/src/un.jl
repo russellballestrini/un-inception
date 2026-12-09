@@ -971,6 +971,62 @@ function cmd_session(args)
 end
 
 function cmd_service(args)
+    if get(args, "no-start", false) && get(args, "fork", nothing) === nothing
+        println(stderr, "$(RED)Error: --no-start applies to --fork$(RESET)")
+        exit(1)
+    end
+
+    if get(args, "fork", nothing) !== nothing
+        fork_id = try
+            validate_resource_id(args["fork"])
+        catch e
+            println(stderr, "$(RED)Error: $(e)$(RESET)")
+            exit(1)
+        end
+        fork_ports = if get(args, "ports", nothing) !== nothing
+            parse_ports(args["ports"])
+        else
+            nothing
+        end
+        fork_vcpu = get(args, "vcpu", nothing)
+        fork_network = get(args, "network", nothing)
+        if fork_network !== nothing && !(fork_network in ("zerotrust", "semitrusted"))
+            println(stderr, "$(RED)Error: --network must be zerotrust or semitrusted$(RESET)")
+            exit(1)
+        end
+        fork_start = get(args, "no-start", false) ? false : nothing
+        (public_key, secret_key) = get_api_keys(args["api-key"]; account_index=something(get(args, "account", nothing), -1))
+        result = service_fork(
+            fork_id;
+            name=get(args, "name", nothing),
+            ports=fork_ports,
+            vcpu=fork_vcpu,
+            network_mode=fork_network,
+            start=fork_start,
+            public_key=public_key,
+            secret_key=secret_key
+        )
+        if get(args, "json", false)
+            println(JSON.json(result))
+        else
+            new_id = get(result, "service_id", get(result, "id", "N/A"))
+            println("$(GREEN)Service forked: $(new_id)$(RESET)")
+            if haskey(result, "name") && result["name"] !== nothing
+                println("Name: $(result["name"])")
+            end
+            if haskey(result, "forked_from") && result["forked_from"] !== nothing
+                println("Forked from: $(result["forked_from"])")
+            end
+            if haskey(result, "status") && result["status"] !== nothing
+                println("Status: $(result["status"])")
+            end
+            if haskey(result, "url") && result["url"] !== nothing
+                println("URL: $(result["url"])")
+            end
+        end
+        return
+    end
+
     (public_key, secret_key) = get_api_keys(args["api-key"]; account_index=something(get(args, "account", nothing), -1))
 
     # Handle env subcommand
@@ -1830,6 +1886,24 @@ function main()
     if !isempty(argv) && argv[1] == "paas"
         exit(cmd_paas(argv[2:end]; account_index=CLI_ACCOUNT_INDEX[]))
     end
+    if first_positional(argv) == "service"
+        for idx in 1:length(argv)
+            tok = argv[idx]
+            if tok == "--"
+                break
+            elseif tok == "--fork"
+                if idx + 1 > length(argv) || isempty(argv[idx + 1]) || startswith(argv[idx + 1], "-")
+                    println(stderr, "$(RED)Error: --fork requires a service ID$(RESET)")
+                    exit(1)
+                end
+            elseif startswith(tok, "--fork=")
+                if isempty(tok[length("--fork=") + 1:end])
+                    println(stderr, "$(RED)Error: --fork requires a service ID$(RESET)")
+                    exit(1)
+                end
+            end
+        end
+    end
     s = ArgParseSettings(description="Unsandbox CLI - Execute code in secure sandboxes")
 
     # ArgParse binds an optional positional before any command, so `un.jl key`
@@ -2040,6 +2114,14 @@ function main()
             action = :store_true
         "--resize"
             help = "Resize service (requires --vcpu N)"
+        "--fork"
+            help = "Fork service into a new service"
+        "--no-start"
+            help = "Create fork without starting it (with --fork)"
+            action = :store_true
+        "--json"
+            help = "Output raw JSON (with --fork)"
+            action = :store_true
         "--add-domain"
             help = "Add custom domains (requires --domains)"
         "--remove-domain"
@@ -2196,6 +2278,9 @@ function main()
         cmd_session(args["session"])
     elseif args["%COMMAND%"] == "service"
         service_args = args["service"]
+        if get(service_args, "network", nothing) === nothing && get(args, "network", nothing) !== nothing
+            service_args["network"] = args["network"]
+        end
         # Check if env subcommand was used
         if get(service_args, "%COMMAND%", nothing) == "env"
             env_args = service_args["env"]
@@ -3124,6 +3209,89 @@ function service_resize(service_id::String, vcpu::Int;
 
     api_request_patch("/services/$(validate_resource_id(service_id))", pk, sk, data=Dict("vcpu" => vcpu))
     return true
+end
+
+"""
+    service_fork(service_id::String; name=nothing, ports=nothing, vcpu=nothing,
+                 network_mode=nothing, start=nothing, public_key=nothing, secret_key=nothing) -> Dict
+
+Fork a service into a new service (POST /services/{id}/fork).
+"""
+function service_fork(service_id::String;
+                      name::Union{AbstractString,Nothing}=nothing,
+                      ports=nothing,
+                      vcpu=nothing,
+                      network_mode::Union{AbstractString,Nothing}=nothing,
+                      start=nothing,
+                      public_key::Union{String,Nothing}=nothing,
+                      secret_key::Union{String,Nothing}=nothing)
+    sid = validate_resource_id(service_id)
+    payload = Dict{String, Any}()
+    if name !== nothing && !isempty(name)
+        payload["name"] = String(name)
+    end
+    if ports !== nothing
+        if ports isa AbstractString
+            if !isempty(ports)
+                parts = split(ports, ',')
+                parsed = Int[]
+                for part in parts
+                    s = strip(part)
+                    if isempty(s) || !occursin(r"^[0-9]+$", s)
+                        throw(ArgumentError("invalid port '$(s)' (expected integer in 1..65535)"))
+                    end
+                    p = tryparse(Int, s)
+                    if p === nothing || p < 1 || p > 65535
+                        throw(ArgumentError("invalid port '$(s)' (expected integer in 1..65535)"))
+                    end
+                    push!(parsed, p)
+                end
+                payload["ports"] = parsed
+            end
+        elseif ports isa AbstractVector
+            parsed = Int[]
+            for item in ports
+                if item isa Bool || !(item isa Integer)
+                    throw(ArgumentError("invalid port '$(item)' (expected integer in 1..65535)"))
+                end
+                p = Int(item)
+                if p < 1 || p > 65535
+                    throw(ArgumentError("invalid port '$(p)' (expected integer in 1..65535)"))
+                end
+                push!(parsed, p)
+            end
+            if !isempty(parsed)
+                payload["ports"] = parsed
+            end
+        else
+            throw(ArgumentError("ports must be a comma-separated string or vector of integers"))
+        end
+    end
+    if vcpu !== nothing
+        if vcpu isa Bool || !(vcpu isa Integer) || vcpu < 1 || vcpu > 8
+            throw(ArgumentError("vcpu must be an integer between 1 and 8"))
+        end
+        payload["vcpu"] = Int(vcpu)
+    end
+    if network_mode !== nothing && !isempty(network_mode)
+        net = String(network_mode)
+        if !(net in ("zerotrust", "semitrusted"))
+            throw(ArgumentError("network_mode must be zerotrust or semitrusted"))
+        end
+        payload["network_mode"] = net
+    end
+    if start !== nothing
+        if !(start isa Bool)
+            throw(ArgumentError("start must be a boolean"))
+        end
+        payload["start"] = start
+    end
+    (pk, sk) = if public_key !== nothing && secret_key !== nothing
+        (public_key, secret_key)
+    else
+        get_api_keys(nothing)
+    end
+    return api_request("/services/$(sid)/fork", pk, sk, method="POST", data=payload)
 end
 
 """

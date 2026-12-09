@@ -1211,6 +1211,57 @@ pub fn serviceRedeploy(allocator: std.mem.Allocator, service_id: []const u8, boo
     return try makeApiRequest(allocator, "POST", path, body.items, public_key, secret_key);
 }
 
+fn buildServiceForkBody(allocator: std.mem.Allocator, name: ?[]const u8, ports_csv: ?[]const u8, vcpu: ?i32, network_mode: ?[]const u8, start: ?bool) ![]u8 {
+    if (vcpu) |v| {
+        if (v < 1 or v > 8) return error.InvalidVcpu;
+    }
+    if (network_mode) |net| {
+        if (!mem.eql(u8, net, "zerotrust") and !mem.eql(u8, net, "semitrusted")) {
+            return error.InvalidNetworkMode;
+        }
+    }
+    var body = std.ArrayList(u8).init(allocator);
+    errdefer body.deinit();
+    try body.append('{');
+    var has_field = false;
+    if (name) |n| {
+        if (n.len > 0) {
+            try appendJsonField(&body, has_field, "name", n);
+            has_field = true;
+        }
+    }
+    if (ports_csv) |p| {
+        if (has_field) try body.append(',');
+        try body.appendSlice("\"ports\":");
+        if (!try writePortsJson(body.writer(), p)) return error.InvalidPorts;
+        has_field = true;
+    }
+    if (vcpu) |v| {
+        if (has_field) try body.append(',');
+        try body.writer().print("\"vcpu\":{d}", .{v});
+        has_field = true;
+    }
+    if (network_mode) |net| {
+        try appendJsonField(&body, has_field, "network_mode", net);
+        has_field = true;
+    }
+    if (start) |s| {
+        if (has_field) try body.append(',');
+        try body.appendSlice(if (s) "\"start\":true" else "\"start\":false");
+    }
+    try body.append('}');
+    return try body.toOwnedSlice();
+}
+
+pub fn serviceFork(allocator: std.mem.Allocator, service_id: []const u8, name: ?[]const u8, ports_csv: ?[]const u8, vcpu: ?i32, network_mode: ?[]const u8, start: ?bool, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(service_id)) return error.InvalidPathId;
+    const body = try buildServiceForkBody(allocator, name, ports_csv, vcpu, network_mode, start);
+    defer allocator.free(body);
+    const path = try std.fmt.allocPrint(allocator, "/services/{s}/fork", .{service_id});
+    defer allocator.free(path);
+    return try makeApiRequest(allocator, "POST", path, body, public_key, secret_key);
+}
+
 pub fn serviceLogs(allocator: std.mem.Allocator, service_id: []const u8, all: bool, public_key: []const u8, secret_key: []const u8) ![]const u8 {
     if (!validPathId(service_id)) return error.InvalidPathId;
     const path = if (all)
@@ -2775,6 +2826,7 @@ pub fn main() !u8 {
         std.debug.print("  service --no-auto-unfreeze ID           Disable auto-unfreeze\n", .{});
         std.debug.print("  service --show-freeze-page ID           Show freeze page when frozen (default)\n", .{});
         std.debug.print("  service --no-show-freeze-page ID        Return JSON error when frozen\n", .{});
+        std.debug.print("  service --fork ID [--name N] [--ports P] [-v N] [-n MODE] [--no-start] [--json]  Fork a service\n", .{});
         std.debug.print("\nSnapshot commands:\n", .{});
         std.debug.print("  snapshot --list           List all snapshots\n", .{});
         std.debug.print("  snapshot --info ID        Get snapshot details\n", .{});
@@ -3045,6 +3097,9 @@ pub fn main() !u8 {
         var set_unfreeze_on_demand_enabled: ?[]const u8 = null;
         var show_freeze_page_id: ?[]const u8 = null;
         var show_freeze_page_enabled = true;
+        var fork_id: ?[]const u8 = null;
+        var no_start = false;
+        var service_json = false;
         var input_files = std.ArrayList(InputFileArg).init(allocator);
         defer input_files.deinit();
         var svc_envs = std.ArrayList([]const u8).init(allocator);
@@ -3084,9 +3139,33 @@ pub fn main() !u8 {
             } else if (mem.eql(u8, args[i], "--name") and i + 1 < args.len) {
                 i += 1;
                 name = args[i];
-            } else if (mem.eql(u8, args[i], "--ports") and i + 1 < args.len) {
+            } else if (mem.eql(u8, args[i], "--ports")) {
+                if (i + 1 >= args.len) {
+                    std.debug.print("{s}Error: --ports requires a value{s}\n", .{ RED, RESET });
+                    return 1;
+                }
                 i += 1;
                 ports = args[i];
+            } else if (mem.startsWith(u8, args[i], "--ports=")) {
+                ports = args[i]["--ports=".len..];
+            } else if (mem.eql(u8, args[i], "--fork")) {
+                if (i + 1 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-') {
+                    std.debug.print("{s}Error: --fork requires a service ID{s}\n", .{ RED, RESET });
+                    return 1;
+                }
+                i += 1;
+                fork_id = args[i];
+            } else if (mem.startsWith(u8, args[i], "--fork=")) {
+                const val = args[i]["--fork=".len..];
+                if (val.len == 0) {
+                    std.debug.print("{s}Error: --fork requires a service ID{s}\n", .{ RED, RESET });
+                    return 1;
+                }
+                fork_id = val;
+            } else if (mem.eql(u8, args[i], "--no-start")) {
+                no_start = true;
+            } else if (mem.eql(u8, args[i], "--json")) {
+                service_json = true;
             } else if (mem.eql(u8, args[i], "--type") and i + 1 < args.len) {
                 i += 1;
                 service_type = args[i];
@@ -3154,9 +3233,15 @@ pub fn main() !u8 {
                 tail = args[i];
             } else if (mem.eql(u8, args[i], "--all")) {
                 // compat no-op: --logs always requests ?all=true
-            } else if ((mem.eql(u8, args[i], "-n") or mem.eql(u8, args[i], "--network")) and i + 1 < args.len) {
+            } else if (mem.eql(u8, args[i], "-n") or mem.eql(u8, args[i], "--network")) {
+                if (i + 1 >= args.len) {
+                    std.debug.print("{s}Error: {s} requires a network mode (zerotrust or semitrusted){s}\n", .{ RED, args[i], RESET });
+                    return 1;
+                }
                 i += 1;
                 network = args[i];
+            } else if (mem.startsWith(u8, args[i], "--network=")) {
+                network = args[i]["--network=".len..];
             } else if (mem.eql(u8, args[i], "--execute") and i + 1 < args.len) {
                 i += 1;
                 execute_id = args[i];
@@ -3187,6 +3272,18 @@ pub fn main() !u8 {
             } else if (mem.eql(u8, args[i], "-v") or mem.eql(u8, args[i], "--vcpu")) {
                 std.debug.print("{s}Error: {s} requires an integer 1-8{s}\n", .{ RED, args[i], RESET });
                 return 2;
+            } else if (mem.startsWith(u8, args[i], "--vcpu=")) {
+                const raw_v = args[i]["--vcpu=".len..];
+                var all_digits = raw_v.len > 0;
+                for (raw_v) |ch| {
+                    if (ch < '0' or ch > '9') all_digits = false;
+                }
+                const n: i32 = if (all_digits) (std.fmt.parseInt(i32, raw_v, 10) catch 0) else 0;
+                if (n < 1 or n > 8) {
+                    std.debug.print("{s}Error: --vcpu requires an integer 1-8, got: {s}{s}\n", .{ RED, raw_v, RESET });
+                    return 2;
+                }
+                vcpu = n;
             } else if ((mem.eql(u8, args[i], "-e") or mem.eql(u8, args[i], "--env")) and i + 1 < args.len) {
                 i += 1;
                 try svc_envs.append(args[i]);
@@ -3264,6 +3361,67 @@ pub fn main() !u8 {
             if (env_target) |target| {
                 return try cmdServiceEnv(allocator, action, target, svc_envs, svc_env_file, public_key, secret_key);
             }
+        }
+
+        if (no_start and fork_id == null) {
+            std.debug.print("{s}Error: --no-start applies to --fork{s}\n", .{ RED, RESET });
+            return 1;
+        }
+        if (fork_id) |fid| {
+            if (!cliRequirePathId(fid)) return 1;
+            const vcpu_opt: ?i32 = if (vcpu > 0) vcpu else null;
+            const start_opt: ?bool = if (no_start) false else null;
+            const body = buildServiceForkBody(allocator, name, ports, vcpu_opt, network, start_opt) catch |err| {
+                switch (err) {
+                    error.InvalidVcpu => std.debug.print("{s}Error: --vcpu must be between 1 and 8{s}\n", .{ RED, RESET }),
+                    error.InvalidNetworkMode => std.debug.print("{s}Error: --network must be zerotrust or semitrusted{s}\n", .{ RED, RESET }),
+                    error.InvalidPorts => std.debug.print("{s}Error: --ports must be comma-separated port numbers 1-65535{s}\n", .{ RED, RESET }),
+                    else => return err,
+                }
+                return 1;
+            };
+            defer allocator.free(body);
+            const path = try std.fmt.allocPrint(allocator, "/services/{s}/fork", .{fid});
+            defer allocator.free(path);
+            const resp = (try cliFetch(allocator, "POST", path, body, public_key, secret_key)) orelse return 1;
+            defer allocator.free(resp);
+            const stdout = std.io.getStdOut().writer();
+            if (service_json) {
+                stdout.print("{s}\n", .{resp}) catch {};
+                return 0;
+            }
+            stdout.print("{s}Service forked{s}\n", .{ GREEN, RESET }) catch {};
+            if (std.json.parseFromSlice(std.json.Value, allocator, resp, .{})) |parsed| {
+                defer parsed.deinit();
+                var svc = parsed.value;
+                if (parsed.value == .object) {
+                    if (parsed.value.object.get("service")) |nested| {
+                        if (nested == .object) svc = nested;
+                    }
+                }
+                if (jsonStr(svc, "id") orelse jsonStr(svc, "service_id")) |sid| {
+                    if (sid.len > 0) stdout.print("Service ID: {s}\n", .{sid}) catch {};
+                }
+                if (jsonStr(svc, "name")) |fname| {
+                    if (fname.len > 0) stdout.print("Name: {s}\n", .{fname}) catch {};
+                }
+                const from = jsonStr(svc, "forked_from") orelse jsonStr(parsed.value, "forked_from") orelse fid;
+                stdout.print("Forked from: {s}\n", .{from}) catch {};
+                if (jsonStr(svc, "state") orelse jsonStr(svc, "status")) |st| {
+                    if (st.len > 0) stdout.print("State: {s}\n", .{st}) catch {};
+                }
+                if (jsonStr(svc, "url")) |url| {
+                    if (url.len > 0) stdout.print("URL: {s}\n", .{url}) catch {};
+                }
+                const ms_val = (if (svc == .object) svc.object.get("fork_ms") else null) orelse
+                    (if (parsed.value == .object) parsed.value.object.get("fork_ms") else null);
+                if (ms_val) |mv| {
+                    if (mv == .integer) stdout.print("Fork time: {d} ms\n", .{mv.integer}) catch {};
+                }
+            } else |_| {
+                stdout.print("Forked from: {s}\n", .{fid}) catch {};
+            }
+            return 0;
         }
 
         if (snapshot_id) |sid| {

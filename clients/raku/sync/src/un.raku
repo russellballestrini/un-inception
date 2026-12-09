@@ -1587,6 +1587,75 @@ sub service-resize(Str $service-id, Int $vcpu, Str :$public-key, Str :$secret-ke
     return True;
 }
 
+sub fork-ports($ports) returns Array {
+    my @items;
+    if $ports ~~ Positional {
+        @items = @$ports;
+    } elsif $ports ~~ Str {
+        @items = $ports.split(',');
+    } else {
+        die X::AdHoc.new(message => "Invalid ports list");
+    }
+    die X::AdHoc.new(message => "Invalid ports list") unless @items.elems > 0;
+    my @out;
+    for @items -> $p {
+        die X::AdHoc.new(message => "Invalid ports list") if !$p.defined || $p ~~ Bool;
+        my Int $n;
+        if $p ~~ Int {
+            $n = $p;
+        } elsif $p ~~ Str {
+            my $s = $p.trim;
+            die X::AdHoc.new(message => "Invalid ports list") unless $s ~~ /^ <[0..9]>+ $/;
+            $n = $s.Int;
+        } else {
+            die X::AdHoc.new(message => "Invalid ports list");
+        }
+        die X::AdHoc.new(message => "Invalid ports list") if $n < 1 || $n > 65535;
+        @out.push($n);
+    }
+    return @out.Array;
+}
+
+#| Fork a service into a new service (POST /services/{id}/fork)
+sub service-fork(
+    Str $service-id,
+    Str :$name,
+    :$ports,
+    :$vcpu,
+    Str :$network,
+    Bool :$start,
+    Str :$public-key,
+    Str :$secret-key
+) returns Hash is export {
+    my $sid = path-id($service-id);
+    my %payload;
+    %payload<name> = $name if $name.defined && $name ne '';
+    if $ports.defined {
+        my Bool $empty-str = ($ports ~~ Str && $ports eq '');
+        my Bool $empty-pos = ($ports ~~ Positional && $ports.elems == 0);
+        unless $empty-str || $empty-pos {
+            %payload<ports> = fork-ports($ports);
+        }
+    }
+    if $vcpu.defined {
+        if $vcpu ~~ Bool || !($vcpu ~~ Int) || $vcpu < 1 || $vcpu > 8 {
+            die X::AdHoc.new(message => "vcpu must be an integer 1-8");
+        }
+        %payload<vcpu> = $vcpu;
+    }
+    if $network.defined && $network ne '' {
+        unless $network eq 'zerotrust' || $network eq 'semitrusted' {
+            die X::AdHoc.new(message => "network must be 'zerotrust' or 'semitrusted'");
+        }
+        %payload<network_mode> = $network;
+    }
+    if $start.defined {
+        %payload<start> = $start;
+    }
+    my $body-json = %payload.elems ?? to-json(%payload) !! '{}';
+    return api-request("/services/{$sid}/fork", 'POST', :body-text($body-json), :$public-key, :$secret-key);
+}
+
 # ============================================================================
 # Snapshot Functions
 # ============================================================================
@@ -2530,7 +2599,6 @@ sub cmd-session(@args, Int :$account-index = -1) {
 }
 
 sub cmd-service(@args, Int :$account-index = -1) {
-    my ($public-key, $secret-key) = get-credentials(:$account-index);
     my $list-mode = False;
     my $info-id = '';
     my $logs-id = '';
@@ -2553,12 +2621,16 @@ sub cmd-service(@args, Int :$account-index = -1) {
     my $snapshot-id = '';
     my $snapshot-name = '';
     my $hot = False;
+    my $fork-id = '';
+    my Bool $no-start = False;
+    my Bool $json-output = False;
     my $set-unfreeze-on-demand-id = '';
     my $set-unfreeze-on-demand-val = False;
     my $set-show-freeze-page-id = '';
     my $set-show-freeze-page-val = False;
     my $name = '';
     my $ports = '';
+    my Bool $ports-provided = False;
     my $type = '';
     my $bootstrap = '';
     my $bootstrap-file = '';
@@ -2740,6 +2812,20 @@ sub cmd-service(@args, Int :$account-index = -1) {
             when '--hot' {
                 $hot = True;
             }
+            when '--fork' {
+                if $i + 1 >= @args.elems || !@args[$i + 1].defined || @args[$i + 1] eq '' || @args[$i + 1].starts-with('-') {
+                    note "{$RED}Error: --fork requires a service ID{$RESET}";
+                    exit 2;
+                }
+                $i++;
+                $fork-id = ~@args[$i];
+            }
+            when '--no-start' {
+                $no-start = True;
+            }
+            when '--json' {
+                $json-output = True;
+            }
             when '--set-unfreeze-on-demand' {
                 if $i + 2 >= @args.elems {
                     note "{$RED}Error: --set-unfreeze-on-demand requires service ID and true|false{$RESET}";
@@ -2811,6 +2897,7 @@ sub cmd-service(@args, Int :$account-index = -1) {
                 }
                 $i++;
                 $ports = @args[$i];
+                $ports-provided = True;
             }
             when '--type' {
                 if $i + 1 >= @args.elems {
@@ -2885,6 +2972,13 @@ sub cmd-service(@args, Int :$account-index = -1) {
         }
         $i++;
     }
+
+    if $no-start && $fork-id eq '' {
+        note "{$RED}Error: --no-start applies to --fork{$RESET}";
+        exit 2;
+    }
+
+    my ($public-key, $secret-key) = get-credentials(:$account-index);
 
     if $list-mode {
         my %result = api-request('/services', 'GET', :$public-key, :$secret-key);
@@ -3152,6 +3246,35 @@ sub cmd-service(@args, Int :$account-index = -1) {
     if $snapshot-id {
         my $snap-id = snapshot-service(cli-path-id($snapshot-id, 'service ID'), :name($snapshot-name), :$hot, :$public-key, :$secret-key);
         say "{$GREEN}Snapshot created: $snap-id{$RESET}";
+        return;
+    }
+
+    if $fork-id ne '' {
+        my %fopts = :$public-key, :$secret-key;
+        %fopts<name> = $name if $name ne '';
+        if $ports-provided {
+            %fopts<ports> = fork-ports($ports);
+        }
+        %fopts<vcpu> = $vcpu if $vcpu > 0;
+        %fopts<network> = $network if $network ne '';
+        %fopts<start> = False if $no-start;
+        my %result = service-fork(cli-path-id($fork-id, 'service ID'), |%fopts);
+        if $json-output {
+            say to-json(%result);
+            return;
+        }
+        my %svc = (%result<service> ~~ Hash) ?? %result<service> !! %result;
+        say "{$GREEN}Service forked{$RESET}";
+        my $sid = %svc<id> // %svc<service_id>;
+        say "Service ID: $sid" if $sid.defined && $sid ne '';
+        say "Name: {%svc<name>}" if %svc<name>.defined && %svc<name> ne '';
+        my $from = %svc<forked_from> // %result<forked_from> // $fork-id;
+        say "Forked from: $from";
+        my $state = %svc<state> // %svc<status>;
+        say "State: $state" if $state.defined && $state ne '';
+        say "URL: {%svc<url>}" if %svc<url>.defined && %svc<url> ne '';
+        my $fork-ms = %svc<fork_ms> // %result<fork_ms>;
+        say "Fork time: $fork-ms ms" if $fork-ms.defined;
         return;
     }
 
@@ -4110,6 +4233,9 @@ sub MAIN(*@args is copy) is export {
         note "  --auto-unfreeze ID          Enable auto-unfreeze on HTTP request";
         note "  --no-auto-unfreeze ID       Disable auto-unfreeze on HTTP request";
         note "  --set-unfreeze-on-demand ID true|false  Set unfreeze_on_demand for service";
+        note "  --fork ID                   Fork a service into a new service (--name, --ports, -v, -n, --no-start, --json)";
+        note "  --no-start                  Create forked service without starting it (with --fork)";
+        note "  --json                      Output raw JSON response (with --fork)";
         note "";
         note "Snapshot options:";
         note "  --list              List all snapshots";

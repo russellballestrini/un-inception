@@ -117,6 +117,8 @@ module unsandbox_sdk
     public :: set_env
     public :: valid_path_id
     public :: validate_path_id
+    public :: validate_strict_ports
+    public :: service_fork
     public :: normalize_os
 
     ! API configuration
@@ -341,6 +343,7 @@ module unsandbox_sdk
         procedure :: run => client_run
         procedure :: run_async => client_run_async
         procedure :: languages => client_languages
+        procedure :: service_fork => client_service_fork
     end type unsandbox_client
 
     interface
@@ -1326,6 +1329,230 @@ contains
         call execute_command_line(trim(cmd), wait=.true., exitstat=status)
     end subroutine client_languages
 
+    !--------------------------------------------------------------------------
+    ! Function: validate_strict_ports
+    ! Description: Strictly validate comma-separated ports (1..65535).
+    !              Rejects empty/whitespace strings, empty tokens ("80,,443",
+    !              "80,", ","), non-digits, and out-of-range values.
+    !--------------------------------------------------------------------------
+    logical function validate_strict_ports(ports_csv)
+        character(len=*), intent(in) :: ports_csv
+        integer :: nlen, start_pos, comma_pos, seg_end, lo, hi, k, val, ch
+        logical :: done
+
+        validate_strict_ports = .false.
+        nlen = len_trim(ports_csv)
+        if (nlen == 0) return
+
+        start_pos = 1
+        done = .false.
+        do while (.not. done)
+            if (start_pos > nlen) return
+            comma_pos = index(ports_csv(start_pos:nlen), ',')
+            if (comma_pos == 0) then
+                seg_end = nlen
+                done = .true.
+            else
+                seg_end = start_pos + comma_pos - 2
+            end if
+
+            lo = start_pos
+            hi = seg_end
+            do while (lo <= hi)
+                ch = iachar(ports_csv(lo:lo))
+                if (ch /= 32 .and. ch /= 9) exit
+                lo = lo + 1
+            end do
+            do while (hi >= lo)
+                ch = iachar(ports_csv(hi:hi))
+                if (ch /= 32 .and. ch /= 9) exit
+                hi = hi - 1
+            end do
+
+            if (lo > hi .or. (hi - lo + 1) > 5) return
+            val = 0
+            do k = lo, hi
+                ch = iachar(ports_csv(k:k))
+                if (ch < 48 .or. ch > 57) return
+                val = val * 10 + (ch - 48)
+            end do
+            if (val < 1 .or. val > 65535) return
+
+            if (.not. done) then
+                start_pos = start_pos + comma_pos
+                if (start_pos > nlen) return
+            end if
+        end do
+        validate_strict_ports = .true.
+    end function validate_strict_ports
+
+    !--------------------------------------------------------------------------
+    ! Subroutine: service_fork
+    ! Description: Fork a running service (POST /services/:id/fork), piping
+    !              the JSON body via stdin (--data-binary @-).
+    !--------------------------------------------------------------------------
+    subroutine service_fork(service_id, status, name, ports, vcpu, network_mode, &
+                            start, json_out, public_key, secret_key)
+        character(len=*), intent(in) :: service_id
+        integer, intent(out) :: status
+        character(len=*), intent(in), optional :: name
+        character(len=*), intent(in), optional :: ports
+        integer, intent(in), optional :: vcpu
+        character(len=*), intent(in), optional :: network_mode
+        logical, intent(in), optional :: start
+        logical, intent(in), optional :: json_out
+        character(len=*), intent(in), optional :: public_key
+        character(len=*), intent(in), optional :: secret_key
+        character(len=8192) :: cmd
+        character(len=1024) :: pk, sk
+        character(len=16) :: vcpu_buf
+        integer :: cred_stat
+
+        status = 0
+        if (.not. valid_path_id(service_id)) then
+            write(0, '(A,A,A)') 'Error: invalid service ID: ', trim(service_id), ''
+            status = 1
+            return
+        end if
+
+        if (present(vcpu)) then
+            if (vcpu < 1 .or. vcpu > 8) then
+                write(0, '(A)') 'Error: --vcpu must be between 1 and 8'
+                status = 1
+                return
+            end if
+        end if
+
+        if (present(network_mode)) then
+            if (len_trim(network_mode) > 0) then
+                if (trim(network_mode) /= 'zerotrust' .and. &
+                    trim(network_mode) /= 'semitrusted') then
+                    write(0, '(A)') 'Error: --network must be zerotrust or semitrusted'
+                    status = 1
+                    return
+                end if
+            end if
+        end if
+
+        if (present(ports)) then
+            if (len_trim(ports) > 0) then
+                if (.not. validate_strict_ports(ports)) then
+                    write(0, '(A,A,A)') 'Error: --ports must be comma-separated ' // &
+                        'port numbers 1-65535 (got ''', trim(ports), ''')'
+                    status = 1
+                    return
+                end if
+            end if
+        end if
+
+        if (present(public_key) .and. present(secret_key)) then
+            pk = public_key
+            sk = secret_key
+            call export_request_env(pk)
+            call export_signing_env(sk)
+        else
+            call get_credentials(pk, sk, cred_stat)
+            if (cred_stat /= 0) then
+                write(0, '(A)') 'Error: No credentials found'
+                status = 1
+                return
+            end if
+            call export_request_env(pk)
+            call export_signing_env(sk)
+        end if
+
+        call set_env('UN_ID', trim(service_id))
+        if (present(name)) then
+            call set_env('UN_NAME', trim(name))
+        else
+            call set_env('UN_NAME', '')
+        end if
+        if (present(ports)) then
+            call set_env('UN_PORTS', trim(ports))
+        else
+            call set_env('UN_PORTS', '')
+        end if
+        vcpu_buf = ''
+        if (present(vcpu)) write(vcpu_buf, '(I0)') vcpu
+        call set_env('UN_VCPU', trim(vcpu_buf))
+        if (present(network_mode)) then
+            call set_env('UN_NETWORK', trim(network_mode))
+        else
+            call set_env('UN_NETWORK', '')
+        end if
+        if (present(start)) then
+            if (start) then
+                call set_env('UN_START', 'true')
+            else
+                call set_env('UN_START', 'false')
+            end if
+        else
+            call set_env('UN_START', '')
+        end if
+        if (present(json_out)) then
+            if (json_out) then
+                call set_env('UN_JSON', '1')
+            else
+                call set_env('UN_JSON', '')
+            end if
+        else
+            call set_env('UN_JSON', '1')
+        end if
+
+        cmd = &
+            'BODY=$(jq -cn --arg n "$UN_NAME" --arg p "$UN_PORTS" ' // &
+            '--arg v "$UN_VCPU" --arg net "$UN_NETWORK" --arg st "$UN_START" ' // &
+            '''{} + (if $n != "" then {name: $n} else {} end) + ' // &
+            '(if $p != "" then {ports: ($p | split(",") | ' // &
+            'map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) | ' // &
+            'map(if test("^[0-9]+$") then tonumber else error("bad port") end | ' // &
+            'if . >= 1 and . <= 65535 then . else error("port range") end))} ' // &
+            'else {} end) + ' // &
+            '(if $v != "" then {vcpu: ($v | tonumber)} else {} end) + ' // &
+            '(if $net != "" then {network_mode: $net} else {} end) + ' // &
+            '(if $st == "false" then {start: false} ' // &
+            'elif $st == "true" then {start: true} else {} end)'') || exit 1; ' // &
+            'TS=$(date +%s); ' // &
+            'SIG=$(printf %s "$TS:POST:/services/$UN_ID/fork:$BODY" | ' // &
+            'sh -c "$UNSB_HMAC"); ' // &
+            'R=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" ' // &
+            'sh -c "$UNSB_CURL" _ -X POST "$UN_API/services/$UN_ID/fork" ' // &
+            '-H "Content-Type: application/json" ' // &
+            '--data-binary @-) || exit 1; ' // &
+            'if [ "$UN_JSON" = "1" ]; then printf "%s\n" "$R"; else ' // &
+            'printf "\033[32m%s\033[0m\n" "Service forked"; ' // &
+            'printf "%s\n" "$R" | jq -r --arg src "$UN_ID" ''(.service // .) as $s | ' // &
+            '(($s.id // $s.service_id // "") | ' // &
+            'if . != "" then "Service ID: " + . else empty end), ' // &
+            '(($s.name // "") | if . != "" then "Name: " + . else empty end), ' // &
+            '("Forked from: " + (($s.forked_from // .forked_from // "") | ' // &
+            'if . != "" then . else $src end)), ' // &
+            '(($s.state // $s.status // "") | ' // &
+            'if . != "" then "State: " + . else empty end), ' // &
+            '(($s.url // "") | if . != "" then "URL: " + . else empty end), ' // &
+            '(($s.fork_ms // .fork_ms) | ' // &
+            'if . != null then "Fork time: " + tostring + " ms" else empty end)''; fi'
+
+        call execute_command_line(trim(cmd), wait=.true., exitstat=status)
+    end subroutine service_fork
+
+    subroutine client_service_fork(self, service_id, status, name, ports, vcpu, &
+                                   network_mode, start, json_out)
+        class(unsandbox_client), intent(in) :: self
+        character(len=*), intent(in) :: service_id
+        integer, intent(out) :: status
+        character(len=*), intent(in), optional :: name
+        character(len=*), intent(in), optional :: ports
+        integer, intent(in), optional :: vcpu
+        character(len=*), intent(in), optional :: network_mode
+        logical, intent(in), optional :: start
+        logical, intent(in), optional :: json_out
+
+        call service_fork(service_id, status, name=name, ports=ports, vcpu=vcpu, &
+                          network_mode=network_mode, start=start, json_out=json_out, &
+                          public_key=self%public_key, secret_key=self%secret_key)
+    end subroutine client_service_fork
+
 end module unsandbox_sdk
 
 
@@ -1592,6 +1819,9 @@ contains
         write(*, '(A)') '  --bootstrap CMD Bootstrap command (with --name or --redeploy)'
         write(*, '(A)') '  --bootstrap-file FILE  Upload FILE as bootstrap script'
         write(*, '(A)') '  --snapshot ID   Snapshot service (--snapshot-name N, --hot = live)'
+        write(*, '(A)') '  --fork ID       Fork a running service into a new service'
+        write(*, '(A)') '  --no-start      Create the fork without starting it (with --fork)'
+        write(*, '(A)') '  --json          Output raw JSON (with --fork)'
         write(*, '(A)') ''
         write(*, '(A)') 'Vault commands:'
         write(*, '(A)') '  service env status <id>   Check vault status'
@@ -2207,6 +2437,7 @@ contains
         character(len=4096) :: exec_cmd
         character(len=16) :: vcpu_str
         character(len=1024) :: service_id   ! wide enough to catch > 256-char IDs
+        character(len=1024) :: fork_id
         character(len=1024) :: input_files, input_file_paths, public_key, secret_key
         character(len=2048) :: svc_envs, svc_env_file, env_action, env_target
         character(len=2048) :: svc_domains
@@ -2214,13 +2445,19 @@ contains
         character(len=1024) :: boot_file
         character(len=4096) :: bootstrap
         character(len=256) :: snap_name
-        integer :: i, stat, ios, resize_vcpu, boot_unit
+        integer :: i, k, ch_code, stat, ios, resize_vcpu, boot_unit
         logical :: list_mode, hot_mode, uod_mode, domains_set
+        logical :: no_start_mode, json_mode, ports_set, network_set
 
         list_mode = .false.
         hot_mode = .false.
         uod_mode = .false.
         domains_set = .false.
+        no_start_mode = .false.
+        json_mode = .false.
+        ports_set = .false.
+        network_set = .false.
+        fork_id = ''
         svc_domains = ''
         svc_ports = ''
         svc_network = ''
@@ -2255,11 +2492,34 @@ contains
                     i = i + 2
                 end if
             else if (trim(arg) == '--name') then
-                operation = 'create'
+                if (len_trim(operation) == 0) operation = 'create'
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, service_name)
                     i = i + 1
                 end if
+            else if (trim(arg) == '--fork') then
+                if (i+1 > arg_count()) then
+                    write(0, '(A)') 'Error: --fork requires a service ID'
+                    stop 1
+                end if
+                call get_arg(i+1, fork_id)
+                i = i + 1
+                if (len_trim(fork_id) == 0 .or. fork_id(1:1) == '-') then
+                    write(0, '(A)') 'Error: --fork requires a service ID'
+                    stop 1
+                end if
+                operation = 'fork'
+            else if (len_trim(arg) >= 7 .and. arg(1:7) == '--fork=') then
+                fork_id = arg(8:len_trim(arg))
+                if (len_trim(fork_id) == 0) then
+                    write(0, '(A)') 'Error: --fork requires a service ID'
+                    stop 1
+                end if
+                operation = 'fork'
+            else if (trim(arg) == '--no-start') then
+                no_start_mode = .true.
+            else if (trim(arg) == '--json') then
+                json_mode = .true.
             else if (trim(arg) == '--type') then
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, service_type)
@@ -2277,19 +2537,32 @@ contains
             else if (trim(arg) == '--ports') then
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, svc_ports)
+                    ports_set = .true.
                     i = i + 1
                 else
                     write(0, '(A)') 'Error: --ports requires a value'
                     stop 1
                 end if
+            else if (len_trim(arg) >= 8 .and. arg(1:8) == '--ports=') then
+                svc_ports = arg(9:len_trim(arg))
+                ports_set = .true.
             else if (trim(arg) == '-n' .or. trim(arg) == '--network') then
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, svc_network)
+                    network_set = .true.
                     i = i + 1
                 else
                     write(0, '(A)') 'Error: -n/--network requires a value: zerotrust or semitrusted'
                     stop 1
                 end if
+                if (trim(svc_network) /= 'zerotrust' .and. trim(svc_network) /= 'semitrusted') then
+                    write(0, '(A,A,A)') 'Error: invalid network mode ''', trim(svc_network), &
+                        ''' (expected zerotrust or semitrusted)'
+                    stop 1
+                end if
+            else if (len_trim(arg) >= 10 .and. arg(1:10) == '--network=') then
+                svc_network = arg(11:len_trim(arg))
+                network_set = .true.
                 if (trim(svc_network) /= 'zerotrust' .and. trim(svc_network) /= 'semitrusted') then
                     write(0, '(A,A,A)') 'Error: invalid network mode ''', trim(svc_network), &
                         ''' (expected zerotrust or semitrusted)'
@@ -2447,6 +2720,17 @@ contains
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, arg)
                     i = i + 1
+                    if (len_trim(arg) == 0) then
+                        write(0, '(A)') 'Error: --vcpu must be between 1 and 8'
+                        stop 1
+                    end if
+                    do k = 1, len_trim(arg)
+                        ch_code = iachar(arg(k:k))
+                        if (ch_code < 48 .or. ch_code > 57) then
+                            write(0, '(A)') 'Error: --vcpu must be between 1 and 8'
+                            stop 1
+                        end if
+                    end do
                     read(arg, *, iostat=ios) resize_vcpu
                     if (ios /= 0 .or. resize_vcpu < 1 .or. resize_vcpu > 8) then
                         write(0, '(A)') 'Error: --vcpu must be between 1 and 8'
@@ -2454,6 +2738,24 @@ contains
                     end if
                 else
                     write(0, '(A)') 'Error: --vcpu requires a value'
+                    stop 1
+                end if
+            else if (len_trim(arg) >= 7 .and. arg(1:7) == '--vcpu=') then
+                arg = arg(8:len_trim(arg))
+                if (len_trim(arg) == 0) then
+                    write(0, '(A)') 'Error: --vcpu must be between 1 and 8'
+                    stop 1
+                end if
+                do k = 1, len_trim(arg)
+                    ch_code = iachar(arg(k:k))
+                    if (ch_code < 48 .or. ch_code > 57) then
+                        write(0, '(A)') 'Error: --vcpu must be between 1 and 8'
+                        stop 1
+                    end if
+                end do
+                read(arg, *, iostat=ios) resize_vcpu
+                if (ios /= 0 .or. resize_vcpu < 1 .or. resize_vcpu > 8) then
+                    write(0, '(A)') 'Error: --vcpu must be between 1 and 8'
                     stop 1
                 end if
             else if (trim(arg) == '--dump-bootstrap') then
@@ -2540,6 +2842,22 @@ contains
             i = i + 1
         end do
 
+        if (no_start_mode .and. len_trim(fork_id) == 0) then
+            write(0, '(A)') 'Error: --no-start applies to --fork'
+            stop 1
+        end if
+
+        if (len_trim(fork_id) > 0) then
+            call validate_path_id(fork_id, 'service')
+            if (ports_set) then
+                if (.not. validate_strict_ports(svc_ports)) then
+                    write(0, '(A,A,A)') 'Error: --ports must be comma-separated ' // &
+                        'port numbers 1-65535 (got ''', trim(svc_ports), ''')'
+                    stop 1
+                end if
+            end if
+        end if
+
         if ((trim(operation) == 'add-domain' .or. trim(operation) == 'remove-domain' &
             .or. trim(operation) == 'set-domains') .and. .not. domains_set) then
             write(0, '(A,A)') 'Error: --domains required with --', trim(operation)
@@ -2587,6 +2905,41 @@ contains
             call set_env('UN_UOD', 'true')
         else
             call set_env('UN_UOD', '')
+        end if
+
+        ! Handle fork before --name service creation
+        if (len_trim(fork_id) > 0) then
+            if (resize_vcpu > 0) then
+                if (no_start_mode) then
+                    call service_fork(trim(fork_id), stat, name=trim(service_name), &
+                                      ports=trim(svc_ports), vcpu=resize_vcpu, &
+                                      network_mode=trim(svc_network), start=.false., &
+                                      json_out=json_mode, public_key=trim(public_key), &
+                                      secret_key=trim(secret_key))
+                else
+                    call service_fork(trim(fork_id), stat, name=trim(service_name), &
+                                      ports=trim(svc_ports), vcpu=resize_vcpu, &
+                                      network_mode=trim(svc_network), &
+                                      json_out=json_mode, public_key=trim(public_key), &
+                                      secret_key=trim(secret_key))
+                end if
+            else
+                if (no_start_mode) then
+                    call service_fork(trim(fork_id), stat, name=trim(service_name), &
+                                      ports=trim(svc_ports), &
+                                      network_mode=trim(svc_network), start=.false., &
+                                      json_out=json_mode, public_key=trim(public_key), &
+                                      secret_key=trim(secret_key))
+                else
+                    call service_fork(trim(fork_id), stat, name=trim(service_name), &
+                                      ports=trim(svc_ports), &
+                                      network_mode=trim(svc_network), &
+                                      json_out=json_mode, public_key=trim(public_key), &
+                                      secret_key=trim(secret_key))
+                end if
+            end if
+            if (stat /= 0) stop 1
+            return
         end if
 
         ! Handle env subcommand
@@ -3006,7 +3359,7 @@ contains
                 '--lock, --unlock, --redeploy, --resize, --execute, --snapshot, ' // &
                 '--add-domain, --remove-domain, --set-domains, ' // &
                 '--show-freeze-page, --no-show-freeze-page, --auto-unfreeze, --no-auto-unfreeze, ' // &
-                '--set-unfreeze-on-demand, --dump-bootstrap, --name, or env'
+                '--set-unfreeze-on-demand, --dump-bootstrap, --fork, --name, or env'
             stop 1
         end if
     end subroutine handle_service

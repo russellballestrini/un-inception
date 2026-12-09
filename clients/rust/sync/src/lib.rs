@@ -3636,6 +3636,37 @@ fn invoice_body(amount_usd: f64, method: &str, public_key: Option<&str>) -> serd
     body
 }
 
+/// Validate optional fields for [`service_fork`].
+fn validate_service_fork_options(opts: &ServiceForkOptions) -> Result<()> {
+    if let Some(vcpu) = opts.vcpu {
+        if !(1..=8).contains(&vcpu) {
+            return Err(UnsandboxError::InvalidInput {
+                label: "vcpu (must be 1-8)",
+                value: vcpu.to_string(),
+            });
+        }
+    }
+    if let Some(ref network) = opts.network {
+        if !network.is_empty() && network != "zerotrust" && network != "semitrusted" {
+            return Err(UnsandboxError::InvalidInput {
+                label: "network_mode (must be zerotrust or semitrusted)",
+                value: network.clone(),
+            });
+        }
+    }
+    if let Some(ref ports) = opts.ports {
+        for &p in ports {
+            if p == 0 {
+                return Err(UnsandboxError::InvalidInput {
+                    label: "ports (must be 1-65535)",
+                    value: p.to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Fork a running service into a new service (POST /services/{id}/fork).
 ///
 /// # Examples
@@ -3645,6 +3676,7 @@ fn invoice_body(amount_usd: f64, method: &str, public_key: Option<&str>) -> serd
 /// ```
 pub fn service_fork(service_id: &str, opts: &ServiceForkOptions, creds: &Credentials) -> Result<serde_json::Value> {
     let path = format!("/services/{}/fork", validate_path_segment(service_id, "service_id")?);
+    validate_service_fork_options(opts)?;
     make_request("POST", &path, creds, Some(&service_fork_body(opts)))
 }
 
@@ -4455,6 +4487,9 @@ struct CliOptions {
     service_dump_file: Option<String>,
     service_parse_error: Option<String>,
     service_snapshot: Option<String>,
+    service_fork: Option<String>,
+    service_no_start: bool,
+    service_json: bool,
 
     // Snapshot options
     snapshot_list: bool,
@@ -4573,6 +4608,7 @@ SERVICE COMMANDS:
     un service --dump-bootstrap ID [FILE]      Dump bootstrap script (--dump-file FILE)
     un service --redeploy ID [-f FILE]          Re-run bootstrap
     un service --snapshot ID                   Create snapshot
+    un service --fork ID [--name N] [--ports P] [-v N] [-n MODE] [--no-start] [--json]  Fork service
     un service env status ID                   Show vault status
     un service env set ID                      Set env vars
     un service env export ID                   Export env vars
@@ -4766,8 +4802,13 @@ fn parse_args(args: &[String]) -> CliOptions {
                     opts.network = Some(args[i + 1].clone());
                     i += 2;
                 } else {
+                    opts.network = Some(String::new());
                     i += 1;
                 }
+            }
+            s if s.starts_with("--network=") => {
+                opts.network = Some(s["--network=".len()..].to_string());
+                i += 1;
             }
             "--os" => {
                 if i + 1 < args.len() {
@@ -5001,8 +5042,16 @@ fn parse_args(args: &[String]) -> CliOptions {
                     opts.image_ports = Some(args[i + 1].clone());
                     i += 2;
                 } else {
+                    opts.service_ports = Some(String::new());
                     i += 1;
                 }
+            }
+            s if s.starts_with("--ports=") => {
+                let val = s["--ports=".len()..].to_string();
+                opts.service_ports = Some(val.clone());
+                opts.clone_ports = Some(val.clone());
+                opts.image_ports = Some(val);
+                i += 1;
             }
             "--domains" => {
                 if i + 1 < args.len() {
@@ -5186,6 +5235,30 @@ fn parse_args(args: &[String]) -> CliOptions {
                     i += 1;
                 }
             }
+            "--fork" => {
+                if i + 1 < args.len() && !args[i + 1].is_empty() && !args[i + 1].starts_with('-') {
+                    opts.service_fork = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    opts.service_parse_error =
+                        Some("--fork requires a service ID".to_string());
+                    i += 1;
+                }
+            }
+            s if s.starts_with("--fork=") => {
+                let val = &s["--fork=".len()..];
+                if val.is_empty() {
+                    opts.service_parse_error =
+                        Some("--fork requires a service ID".to_string());
+                } else {
+                    opts.service_fork = Some(val.to_string());
+                }
+                i += 1;
+            }
+            "--no-start" => {
+                opts.service_no_start = true;
+                i += 1;
+            }
             "--delete" => {
                 if i + 1 < args.len() {
                     opts.snapshot_delete = Some(args[i + 1].clone());
@@ -5226,6 +5299,7 @@ fn parse_args(args: &[String]) -> CliOptions {
             }
             "--json" => {
                 opts.languages_json = true;
+                opts.service_json = true;
                 i += 1;
             }
             "--publish" => {
@@ -5691,7 +5765,138 @@ fn build_input_files(files: &[String]) -> Option<Vec<InputFile>> {
     if input_files.is_empty() { None } else { Some(input_files) }
 }
 
+fn parse_strict_ports(raw: &str) -> std::result::Result<Vec<u16>, String> {
+    if raw.trim().is_empty() {
+        return Err(format!(
+            "--ports must be comma-separated port numbers 1-65535 (got '{}')",
+            raw
+        ));
+    }
+    let mut ports = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "--ports must be comma-separated port numbers 1-65535 (got '{}')",
+                raw
+            ));
+        }
+        match trimmed.parse::<u16>() {
+            Ok(p) if p >= 1 => ports.push(p),
+            _ => {
+                return Err(format!(
+                    "--ports must be comma-separated port numbers 1-65535 (got '{}')",
+                    raw
+                ));
+            }
+        }
+    }
+    Ok(ports)
+}
+
+fn build_service_fork_cli_options(
+    fork_id: &str,
+    opts: &CliOptions,
+) -> std::result::Result<ServiceForkOptions, String> {
+    if let Err(e) = validate_path_segment(fork_id, "service_id") {
+        return Err(e.to_string());
+    }
+    if let Some(ref net) = opts.network {
+        if net != "zerotrust" && net != "semitrusted" {
+            return Err("--network must be zerotrust or semitrusted".to_string());
+        }
+    }
+    let ports = match opts.service_ports {
+        Some(ref raw) => Some(parse_strict_ports(raw)?),
+        None => None,
+    };
+    let fork_opts = ServiceForkOptions {
+        name: opts.service_name.clone().filter(|s| !s.is_empty()),
+        ports,
+        vcpu: opts.vcpu,
+        network: opts.network.clone(),
+        start: if opts.service_no_start { Some(false) } else { None },
+    };
+    validate_service_fork_options(&fork_opts).map_err(|e| e.to_string())?;
+    Ok(fork_opts)
+}
+
+fn print_service_fork_result(resp: &serde_json::Value, source_id: &str, json_out: bool) {
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string(resp).unwrap_or_else(|_| "{}".to_string())
+        );
+        return;
+    }
+    let svc = resp
+        .get("service")
+        .filter(|v| v.is_object())
+        .unwrap_or(resp);
+    println!("Service forked");
+    if let Some(sid) = svc
+        .get("id")
+        .or_else(|| svc.get("service_id"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        println!("Service ID: {}", sid);
+    }
+    if let Some(name) = svc
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        println!("Name: {}", name);
+    }
+    let forked_from = svc
+        .get("forked_from")
+        .or_else(|| resp.get("forked_from"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(source_id);
+    println!("Forked from: {}", forked_from);
+    if let Some(state) = svc
+        .get("state")
+        .or_else(|| svc.get("status"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        println!("State: {}", state);
+    }
+    if let Some(url) = svc
+        .get("url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        println!("URL: {}", url);
+    }
+    if let Some(ms) = svc
+        .get("fork_ms")
+        .or_else(|| resp.get("fork_ms"))
+        .filter(|v| !v.is_null())
+    {
+        println!("Fork time: {} ms", ms);
+    }
+}
+
 fn cmd_service(opts: &CliOptions) -> i32 {
+    if opts.service_no_start && opts.service_fork.is_none() {
+        eprintln!("Error: --no-start applies to --fork");
+        return EXIT_INVALID_ARGS;
+    }
+    let validated_fork = if let Some(ref id) = opts.service_fork {
+        match build_service_fork_cli_options(id, opts) {
+            Ok(fork_opts) => Some((id.as_str(), fork_opts)),
+            Err(msg) => {
+                eprintln!("Error: {}", msg);
+                return EXIT_INVALID_ARGS;
+            }
+        }
+    } else {
+        None
+    };
+
     let creds = match get_credentials(opts) {
         Ok(c) => c,
         Err(e) => {
@@ -5699,6 +5904,19 @@ fn cmd_service(opts: &CliOptions) -> i32 {
             return EXIT_AUTH_ERROR;
         }
     };
+
+    if let Some((id, fork_opts)) = validated_fork {
+        match service_fork(id, &fork_opts, &creds) {
+            Ok(resp) => {
+                print_service_fork_result(&resp, id, opts.service_json);
+                return EXIT_SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                return EXIT_API_ERROR;
+            }
+        }
+    }
 
     // Handle service env subcommand
     if opts.command.as_deref() == Some("service") {

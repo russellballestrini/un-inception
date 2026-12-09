@@ -3295,6 +3295,95 @@ function service_snapshot(id, name, hot    , endpoint, json, tmp, timestamp, sig
     print response
 }
 
+function service_fork(id, name, ports, vcpu, network, start, as_json    , sid, endpoint, json, sep, pcsv, vnum, tmp, timestamp, signature, sig_input, cmd, line, response, out_id, out_name, out_from, out_state, out_url, out_ms) {
+    sid = path_id(id)
+    endpoint = "/services/" sid "/fork"
+
+    json = "{"
+    sep = ""
+    if (name != "") {
+        json = json sep "\"name\":\"" escape_json(name) "\""
+        sep = ","
+    }
+    if (ports != "") {
+        pcsv = ports_csv(ports)
+        json = json sep "\"ports\":[" pcsv "]"
+        sep = ","
+    }
+    if (vcpu != "") {
+        if (vcpu !~ /^[0-9]+$/ || vcpu + 0 < 1 || vcpu + 0 > 8) {
+            print RED "Error: vcpu must be an integer 1-8 (got '" vcpu "')" RESET > "/dev/stderr"
+            exit 2
+        }
+        vnum = vcpu + 0
+        json = json sep "\"vcpu\":" vnum
+        sep = ","
+    }
+    if (network != "") {
+        if (network != "zerotrust" && network != "semitrusted") {
+            print RED "Error: network must be zerotrust or semitrusted (got '" network "')" RESET > "/dev/stderr"
+            exit 2
+        }
+        json = json sep "\"network_mode\":\"" network "\""
+        sep = ","
+    }
+    if (start != "") {
+        if (start != "true" && start != "false") {
+            print RED "Error: start must be true or false (got '" start "')" RESET > "/dev/stderr"
+            exit 2
+        }
+        json = json sep "\"start\":" start
+        sep = ","
+    }
+    json = json "}"
+
+    get_api_keys()
+    tmp = body_file(json)
+
+    timestamp = systime()
+    signature = ""
+    if (GLOBAL_SECRET_KEY != "") {
+        sig_input = timestamp ":POST:" endpoint ":" json
+        signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
+    }
+
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " " \
+          "-H 'Content-Type: application/json' " \
+          auth_k(timestamp, signature) \
+          "--data-binary @" shq(tmp)
+
+    response = ""
+    while ((cmd | getline line) > 0) {
+        if (response != "") response = response "\n"
+        response = response line
+    }
+    close(cmd)
+    body_rm(tmp)
+    http_check()
+
+    if (as_json) {
+        print response
+        return
+    }
+
+    print GREEN "Service forked" RESET
+    out_id = json_str_field(response, "id")
+    if (out_id == "") out_id = json_str_field(response, "service_id")
+    if (out_id != "") print "Service ID: " out_id
+    out_name = json_str_field(response, "name")
+    if (out_name != "") print "Name: " out_name
+    out_from = json_str_field(response, "forked_from")
+    if (out_from == "") out_from = id
+    print "Forked from: " out_from
+    out_state = json_str_field(response, "state")
+    if (out_state == "") out_state = json_str_field(response, "status")
+    if (out_state != "") print "State: " out_state
+    out_url = json_str_field(response, "url")
+    if (out_url != "") print "URL: " out_url
+    out_ms = json_num_field(response, "fork_ms")
+    if (out_ms != "") print "Fork time: " out_ms " ms"
+}
+
 function service_restore(snapshot_id    , endpoint, json, tmp, timestamp, signature, sig_input, sig_cmd, line, response) {
     # --restore takes snapshot ID directly, calls /snapshots/:id/restore
     get_api_keys()
@@ -3475,6 +3564,7 @@ function show_help() {
     print "       awk -f un.awk service --execute ID CMD"
     print "       awk -f un.awk service --dump-bootstrap ID [--dump-file FILE]"
     print "       awk -f un.awk service --snapshot SERVICE_ID [--snapshot-name NAME] [--hot]"
+    print "       awk -f un.awk service --fork SERVICE_ID [--name NAME] [--ports PORTS] [-v N] [-n MODE] [--no-start] [--json]"
     print "       awk -f un.awk service --restore SNAPSHOT_ID"
     print "       awk -f un.awk service env status ID"
     print "       awk -f un.awk service env set ID [-e KEY=VAL]... [--env-file FILE]"
@@ -3534,6 +3624,9 @@ function show_help() {
     print "  --restore SNAPSHOT_ID  Restore from snapshot ID"
     print "  --snapshot-name N      Name for snapshot"
     print "  --hot                  Take snapshot without freezing (live snapshot)"
+    print "  --fork SERVICE_ID      Fork service into a new service"
+    print "  --no-start             Create forked service without starting it (with --fork)"
+    print "  --json                 Output raw JSON response (with --fork)"
     print ""
     print "Vault options (service env):"
     print "  status ID          Check vault status"
@@ -3994,6 +4087,81 @@ END {
     }
 
     if (ARGV[1] == "service") {
+        # Check --fork / --no-start before any other dispatch (including --name)
+        _has_fork = 0
+        _has_no_start = 0
+        for (_fi = 2; _fi < ARGC; _fi++) {
+            if (ARGV[_fi] == "--fork") _has_fork = 1
+            else if (ARGV[_fi] == "--no-start") _has_no_start = 1
+        }
+        if (_has_no_start && !_has_fork) {
+            print RED "Error: --no-start applies to --fork" RESET > "/dev/stderr"
+            exit 2
+        }
+        if (_has_fork) {
+            fork_id = ""
+            fork_name = ""
+            fork_ports = ""
+            fork_ports_set = 0
+            fork_vcpu = ""
+            fork_network = ""
+            fork_start = ""
+            fork_json = 0
+            i = 2
+            while (i < ARGC) {
+                if (ARGV[i] == "--fork") {
+                    if (i + 1 >= ARGC || ARGV[i + 1] == "" || substr(ARGV[i + 1], 1, 1) == "-") {
+                        print RED "Error: --fork requires a service ID" RESET > "/dev/stderr"
+                        exit 2
+                    }
+                    fork_id = ARGV[i + 1]
+                    i += 2
+                } else if (ARGV[i] == "--name") {
+                    if (i + 1 >= ARGC) {
+                        print RED "Error: --name requires a value" RESET > "/dev/stderr"
+                        exit 2
+                    }
+                    fork_name = ARGV[i + 1]
+                    i += 2
+                } else if (ARGV[i] == "--ports") {
+                    if (i + 1 >= ARGC) {
+                        print RED "Error: --ports requires a value" RESET > "/dev/stderr"
+                        exit 2
+                    }
+                    fork_ports = ARGV[i + 1]
+                    fork_ports_set = 1
+                    i += 2
+                } else if (ARGV[i] == "-v" || ARGV[i] == "--vcpu") {
+                    if (i + 1 >= ARGC) {
+                        print RED "Error: " ARGV[i] " requires an integer 1-8" RESET > "/dev/stderr"
+                        exit 2
+                    }
+                    fork_vcpu = ARGV[i + 1]
+                    i += 2
+                } else if (ARGV[i] == "-n" || ARGV[i] == "--network") {
+                    if (i + 1 >= ARGC) {
+                        print RED "Error: " ARGV[i] " requires a network mode" RESET > "/dev/stderr"
+                        exit 2
+                    }
+                    fork_network = ARGV[i + 1]
+                    i += 2
+                } else if (ARGV[i] == "--no-start") {
+                    fork_start = "false"
+                    i++
+                } else if (ARGV[i] == "--json") {
+                    fork_json = 1
+                    i++
+                } else {
+                    i++
+                }
+            }
+            if (fork_ports_set && fork_ports == "") {
+                print RED "Error: invalid ports '' (expected comma-separated integers 1-65535)" RESET > "/dev/stderr"
+                exit 2
+            }
+            service_fork(fork_id, fork_name, fork_ports, fork_vcpu, fork_network, fork_start, fork_json)
+            exit 0
+        }
         if (ARGC >= 3 && ARGV[2] == "--list") {
             service_list()
         } else if (ARGC >= 4 && ARGV[2] == "--info") {
@@ -4322,7 +4490,7 @@ END {
                 }
             }
         } else {
-            print "Usage: awk -f un.awk service --list|--create|--destroy ID|--logs ID|--tail ID|--execute ID CMD|--show-freeze-page ID|--no-show-freeze-page ID|--auto-unfreeze ID|--no-auto-unfreeze ID|--set-unfreeze-on-demand ID true|false"
+            print "Usage: awk -f un.awk service --list|--create|--destroy ID|--logs ID|--tail ID|--execute ID CMD|--show-freeze-page ID|--no-show-freeze-page ID|--auto-unfreeze ID|--no-auto-unfreeze ID|--set-unfreeze-on-demand ID true|false|--fork ID [--name NAME] [--ports P] [-v N] [-n MODE] [--no-start] [--json]"
         }
         exit 0
     }

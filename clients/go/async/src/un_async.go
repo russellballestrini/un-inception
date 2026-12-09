@@ -2209,10 +2209,32 @@ func serviceCronSyncBody(maxUnattended int) map[string]interface{} {
 	return data
 }
 
+// validateServiceForkOptions checks optional fields for ServiceFork.
+func validateServiceForkOptions(opts *ServiceForkOptions) error {
+	if opts == nil {
+		return nil
+	}
+	if opts.Vcpu != 0 && (opts.Vcpu < 1 || opts.Vcpu > 8) {
+		return fmt.Errorf("vcpu must be between 1 and 8")
+	}
+	if opts.Network != "" && opts.Network != "zerotrust" && opts.Network != "semitrusted" {
+		return fmt.Errorf("--network must be zerotrust or semitrusted")
+	}
+	for _, p := range opts.Ports {
+		if p < 1 || p > 65535 {
+			return fmt.Errorf("invalid port: %d (must be 1-65535)", p)
+		}
+	}
+	return nil
+}
+
 // ServiceFork creates a live copy of a running service (POST /services/{id}/fork).
 // Returns a channel that receives exactly one ServiceResult then closes.
 func ServiceFork(creds *Credentials, serviceID string, opts *ServiceForkOptions) <-chan ServiceResult {
 	return serviceRequestAsync(creds, serviceID, "POST", "/fork", func() (map[string]interface{}, error) {
+		if err := validateServiceForkOptions(opts); err != nil {
+			return nil, err
+		}
 		return serviceForkBody(opts), nil
 	})
 }
@@ -3253,6 +3275,7 @@ type CLIOptions struct {
 	PublicKey    string
 	SecretKey    string
 	Network      string
+	NetworkSet   bool
 	OS           string // --os: "linux" or "freebsd"; empty means omit the field
 	VCPU         int
 	VCPUError    string
@@ -3391,6 +3414,9 @@ Options:
   --dump-bootstrap ID [FILE]  Dump bootstrap script
   --dump-file FILE       Output file for --dump-bootstrap
   --snapshot ID          Create snapshot
+  --fork ID              Fork a running service into a new service
+  --no-start             Create the fork without starting it (with --fork)
+  --json                 Output raw JSON (with --fork)
 
 Service Environment Vault:
   un service env status ID          Show vault status
@@ -4127,6 +4153,25 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		return cliError(fs.parseErr, ExitInvalidArgs)
 	}
 
+	if fs.noStart && fs.fork == "" {
+		return cliError("--no-start applies to --fork", ExitInvalidArgs)
+	}
+
+	// Fork service (must dispatch before --name service creation)
+	if fs.fork != "" {
+		forkOpts, err := buildServiceForkCLIOptions(fs, opts)
+		if err != nil {
+			return cliError(err.Error(), ExitInvalidArgs)
+		}
+		resultChan := ServiceFork(creds, fs.fork, forkOpts)
+		result := <-resultChan
+		if result.Err != nil {
+			return cliErrorFrom(result.Err, ExitAPIError)
+		}
+		printServiceForkResult(result.Data, fs.fork, fs.jsonOut)
+		return ExitSuccess
+	}
+
 	// Handle env subcommand
 	if fs.envCmd != "" {
 		return runServiceEnv(creds, fs, opts)
@@ -4540,6 +4585,7 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 type serviceFlags struct {
 	name                  string
 	ports                 string
+	portsSet              bool
 	domains               string
 	domainsSet            bool
 	serviceType           string
@@ -4575,6 +4621,9 @@ type serviceFlags struct {
 	snapshot              string
 	snapshotName          string
 	hot                   bool
+	fork                  string
+	noStart               bool
+	jsonOut               bool
 	envCmd                string
 	envID                 string
 	help                  bool
@@ -4590,10 +4639,13 @@ func parseServiceFlags(args []string, fs *serviceFlags) {
 				i++
 			}
 		case "--ports":
-			if i+1 < len(args) {
-				fs.ports = args[i+1]
-				i++
+			if i+1 >= len(args) {
+				fs.parseErr = "--ports requires a value"
+				return
 			}
+			fs.ports = args[i+1]
+			fs.portsSet = true
+			i++
 		case "--domains":
 			if i+1 >= len(args) {
 				fs.parseErr = "--domains requires a value"
@@ -4784,6 +4836,17 @@ func parseServiceFlags(args []string, fs *serviceFlags) {
 			}
 		case "--hot":
 			fs.hot = true
+		case "--fork":
+			if i+1 >= len(args) || args[i+1] == "" || strings.HasPrefix(args[i+1], "-") {
+				fs.parseErr = "--fork requires a service ID"
+				return
+			}
+			fs.fork = args[i+1]
+			i++
+		case "--no-start":
+			fs.noStart = true
+		case "--json":
+			fs.jsonOut = true
 		case "env":
 			// Handle env subcommand
 			if i+1 < len(args) {
@@ -4796,7 +4859,120 @@ func parseServiceFlags(args []string, fs *serviceFlags) {
 			}
 		case "-h", "--help":
 			fs.help = true
+		default:
+			if strings.HasPrefix(arg, "--fork=") {
+				val := strings.TrimPrefix(arg, "--fork=")
+				if val == "" {
+					fs.parseErr = "--fork requires a service ID"
+					return
+				}
+				fs.fork = val
+			} else if strings.HasPrefix(arg, "--ports=") {
+				fs.ports = strings.TrimPrefix(arg, "--ports=")
+				fs.portsSet = true
+			}
 		}
+	}
+}
+
+// parseStrictPorts parses comma-separated port numbers (1-65535) and rejects
+// empty/whitespace tokens, trailing/repeated commas, or non-digit values.
+func parseStrictPorts(s string) ([]int, error) {
+	if strings.TrimSpace(s) == "" {
+		return nil, fmt.Errorf("--ports must be comma-separated port numbers 1-65535 (got '%s')", s)
+	}
+	parts := strings.Split(s, ",")
+	ports := make([]int, 0, len(parts))
+	for _, raw := range parts {
+		p := strings.TrimSpace(raw)
+		if !isNonNegDigits(p) {
+			return nil, fmt.Errorf("--ports must be comma-separated port numbers 1-65535 (got '%s')", s)
+		}
+		port, err := strconv.Atoi(p)
+		if err != nil || port < 1 || port > 65535 {
+			return nil, fmt.Errorf("--ports must be comma-separated port numbers 1-65535 (got '%s')", s)
+		}
+		ports = append(ports, port)
+	}
+	return ports, nil
+}
+
+// buildServiceForkCLIOptions validates CLI flags for `un service --fork` before auth/network.
+func buildServiceForkCLIOptions(fs *serviceFlags, opts *CLIOptions) (*ServiceForkOptions, error) {
+	if _, err := validatePathSegment(fs.fork, "serviceID"); err != nil {
+		return nil, err
+	}
+	if opts.NetworkSet || opts.Network != "" {
+		if opts.Network != "zerotrust" && opts.Network != "semitrusted" {
+			return nil, fmt.Errorf("--network must be zerotrust or semitrusted")
+		}
+	}
+	forkOpts := &ServiceForkOptions{}
+	if fs.name != "" {
+		forkOpts.Name = fs.name
+	}
+	if fs.portsSet {
+		ports, err := parseStrictPorts(fs.ports)
+		if err != nil {
+			return nil, err
+		}
+		forkOpts.Ports = ports
+	}
+	if opts.VCPU > 0 {
+		forkOpts.Vcpu = opts.VCPU
+	}
+	if opts.Network != "" {
+		forkOpts.Network = opts.Network
+	}
+	if fs.noStart {
+		startFalse := false
+		forkOpts.Start = &startFalse
+	}
+	if err := validateServiceForkOptions(forkOpts); err != nil {
+		return nil, err
+	}
+	return forkOpts, nil
+}
+
+// printServiceForkResult outputs the result of ServiceFork.
+func printServiceForkResult(result map[string]interface{}, sourceID string, jsonOut bool) {
+	if jsonOut {
+		b, _ := json.Marshal(result)
+		fmt.Println(string(b))
+		return
+	}
+	svc := result
+	if nested, ok := result["service"].(map[string]interface{}); ok {
+		svc = nested
+	}
+	fmt.Println("Service forked")
+	if id, ok := svc["id"].(string); ok && id != "" {
+		fmt.Printf("Service ID: %s\n", id)
+	} else if id, ok := svc["service_id"].(string); ok && id != "" {
+		fmt.Printf("Service ID: %s\n", id)
+	}
+	if name, ok := svc["name"].(string); ok && name != "" {
+		fmt.Printf("Name: %s\n", name)
+	}
+	forkedFrom := sourceID
+	if f, ok := svc["forked_from"].(string); ok && f != "" {
+		forkedFrom = f
+	} else if f, ok := result["forked_from"].(string); ok && f != "" {
+		forkedFrom = f
+	}
+	fmt.Printf("Forked from: %s\n", forkedFrom)
+	if state, ok := svc["state"].(string); ok && state != "" {
+		fmt.Printf("State: %s\n", state)
+	} else if status, ok := svc["status"].(string); ok && status != "" {
+		fmt.Printf("State: %s\n", status)
+	}
+	if url, ok := svc["url"].(string); ok && url != "" {
+		fmt.Printf("URL: %s\n", url)
+	}
+	if ms, ok := svc["fork_ms"]; ok && ms != nil {
+		fmt.Printf("Fork time: %v ms\n", ms)
+	} else if ms, ok := result["fork_ms"]; ok && ms != nil {
+		fmt.Printf("Fork time: %v ms\n", ms)
 	}
 }
 
@@ -6164,10 +6340,14 @@ func parseGlobalFlags(args []string) (*CLIOptions, []string) {
 				opts.AccountError = ""
 			}
 		case arg == "-n" || arg == "--network":
+			opts.NetworkSet = true
 			if i+1 < len(args) {
 				opts.Network = args[i+1]
 				i++
 			}
+		case strings.HasPrefix(arg, "--network="):
+			opts.NetworkSet = true
+			opts.Network = strings.TrimPrefix(arg, "--network=")
 		case arg == "--os":
 			// An empty value (--os "") is as invalid as a missing one
 			if i+1 < len(args) && args[i+1] != "" {
@@ -6355,6 +6535,22 @@ func CliMain() {
 		case "key", "languages", "execute", "":
 			printUsage()
 			os.Exit(ExitSuccess)
+		}
+	}
+
+	if command == "service" {
+		fs := &serviceFlags{}
+		parseServiceFlags(cmdArgs, fs)
+		if fs.parseErr != "" {
+			os.Exit(cliError(fs.parseErr, ExitInvalidArgs))
+		}
+		if fs.noStart && fs.fork == "" {
+			os.Exit(cliError("--no-start applies to --fork", ExitInvalidArgs))
+		}
+		if fs.fork != "" {
+			if _, err := buildServiceForkCLIOptions(fs, opts); err != nil {
+				os.Exit(cliError(err.Error(), ExitInvalidArgs))
+			}
 		}
 	}
 

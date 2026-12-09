@@ -1657,20 +1657,40 @@ module Un
       unless ports.nil? || (ports.respond_to?(:empty?) && ports.empty?)
         body['ports'] = parse_fork_ports(ports)
       end
-      body['vcpu'] = vcpu.to_i if vcpu && vcpu.to_i > 0
-      body['network_mode'] = network if network && !network.to_s.empty?
+      unless vcpu.nil?
+        v = if vcpu.is_a?(Integer)
+              vcpu
+            elsif vcpu.to_s.strip =~ /\A-?\d+\z/
+              Integer(vcpu.to_s.strip, 10)
+            else
+              raise ArgumentError, "Invalid vcpu: #{vcpu.inspect} (expected integer 1-8)"
+            end
+        raise ArgumentError, "Invalid vcpu: #{vcpu.inspect} (expected integer 1-8)" unless v.between?(1, 8)
+
+        body['vcpu'] = v
+      end
+      if network && !network.to_s.empty?
+        unless %w[zerotrust semitrusted].include?(network.to_s)
+          raise ArgumentError, "Invalid network_mode: #{network.inspect} (expected zerotrust or semitrusted)"
+        end
+        body['network_mode'] = network.to_s
+      end
       body['start'] = start ? true : false unless start.nil?
       body
     end
 
     # Ports as an Array of Integers from an Array or a comma-separated String
     def parse_fork_ports(ports)
-      items = ports.is_a?(Array) ? ports : ports.to_s.split(',').map(&:strip).reject(&:empty?)
+      items = ports.is_a?(Array) ? ports : ports.to_s.split(',', -1).map(&:strip)
+      if items.empty? || items.any? { |p| !p.is_a?(Integer) && p.to_s.strip.empty? }
+        raise ArgumentError, "Invalid ports list: #{ports.inspect}"
+      end
+
       items.map do |p|
         unless p.is_a?(Integer) || p.to_s.strip =~ /\A\d+\z/
           raise ArgumentError, "Invalid ports list: #{ports.inspect}"
         end
-        n = p.to_s.strip.to_i
+        n = p.is_a?(Integer) ? p : Integer(p.to_s.strip, 10)
         raise ArgumentError, "Invalid ports list: #{ports.inspect}" if n < 1 || n > 65_535
 
         n
@@ -2601,6 +2621,7 @@ module Un
         secret_key: nil,
         account_index: -1,
         network: 'zerotrust',
+        network_set: false,
         vcpu: 1,
         vcpu_set: false,
         yes: false,
@@ -3090,6 +3111,7 @@ module Un
         end
         opts.on('-n', '--network MODE', 'Network mode') do |v|
           options[:network] = v
+          options[:network_set] = true
         end
         opts.on('-v', '--vcpu N', Integer, 'vCPU count (1-8)') do |v|
           unless v.between?(1, 8)
@@ -3535,7 +3557,10 @@ module Un
         execute_cmd: nil,
         snapshot: nil,
         snapshot_name: nil,
-        hot: false
+        hot: false,
+        fork: nil,
+        no_start: false,
+        json: false
       }
 
       parser = parse_global_options(options) do
@@ -3641,8 +3666,30 @@ module Un
       parser.on('--hot', 'Live snapshot (no freeze)') do
         service_opts[:hot] = true
       end
+      parser.on('--fork ID', 'Fork service') do |v|
+        service_opts[:fork] = v
+      end
+      parser.on('--no-start', 'Create forked service without starting it') do
+        service_opts[:no_start] = true
+      end
+      parser.on('--json', 'Output raw JSON') do
+        service_opts[:json] = true
+      end
 
-      parser.parse!(ARGV)
+      begin
+        parser.parse!(ARGV)
+      rescue OptionParser::MissingArgument => e
+        if e.args.include?('--fork')
+          $stderr.puts 'Error: --fork requires a service ID'
+          exit(EXIT_INVALID_ARGS)
+        end
+        raise
+      end
+
+      if service_opts[:no_start] && !service_opts[:fork]
+        $stderr.puts 'Error: --no-start applies to --fork'
+        exit(EXIT_INVALID_ARGS)
+      end
 
       # Check for env subcommand
       if ARGV[0] == 'env'
@@ -3867,6 +3914,31 @@ module Un
           **creds
         )
         puts "Snapshot created: #{snapshot_id}"
+      elsif service_opts[:fork]
+        service_id = service_opts[:fork]
+        if service_id.empty? || service_id.start_with?('-')
+          $stderr.puts 'Error: --fork requires a service ID'
+          exit(EXIT_INVALID_ARGS)
+        end
+        result = service_fork(
+          service_id,
+          name: service_opts[:name],
+          ports: service_opts[:ports],
+          vcpu: options[:vcpu_set] ? options[:vcpu] : nil,
+          network: options[:network_set] ? options[:network] : nil,
+          start: service_opts[:no_start] ? false : nil,
+          **creds
+        )
+        if service_opts[:json]
+          puts JSON.generate(result)
+        else
+          new_id = result['id'] || result['service_id'] || ''
+          puts "Service forked: #{new_id}"
+          puts "Name: #{result['name']}" if result['name']
+          puts "Forked from: #{result['forked_from']}" if result['forked_from']
+          puts "URL: #{result['url']}" if result['url']
+          puts "Status: #{result['status']}" if result['status']
+        end
       elsif service_opts[:name]
         # Create new service
         bootstrap = service_opts[:bootstrap]
@@ -4011,6 +4083,9 @@ module Un
           --snapshot ID          Create snapshot
           --snapshot-name NAME   Name for snapshot
           --hot                  Live snapshot (no freeze)
+          --fork ID              Fork service (optional: --name, --ports, --vcpu, -n, --no-start, --json)
+          --no-start             Create forked service without starting it
+          --json                 Output raw JSON response
 
         Env Subcommands:
           ruby un.rb service env status ID    Show vault status

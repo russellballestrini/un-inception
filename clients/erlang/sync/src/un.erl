@@ -361,6 +361,58 @@ service_set_unfreeze_on_demand(ServiceId, Enabled, Opts) ->
     Response = api_patch("/services/" ++ rid(ServiceId), Json, Opts),
     not_contains_error(Response).
 
+%% @doc Fork a service (POST /services/:id/fork).
+service_fork(ServiceId) -> service_fork(ServiceId, #{}).
+service_fork(ServiceId, Opts) ->
+    Sid = rid(ServiceId),
+    Parts0 = [],
+    Parts1 = case maps:get(name, Opts, undefined) of
+        undefined -> Parts0;
+        "" -> Parts0;
+        Name -> Parts0 ++ ["\"name\":\"" ++ escape_json(to_str(Name)) ++ "\""]
+    end,
+    Parts2 = case maps:get(ports, Opts, undefined) of
+        undefined -> Parts1;
+        Ports -> Parts1 ++ ["\"ports\":[" ++ validate_fork_ports_lib(Ports) ++ "]"]
+    end,
+    Parts3 = case maps:get(vcpu, Opts, undefined) of
+        undefined -> Parts2;
+        V when is_integer(V), V >= 1, V =< 8 -> Parts2 ++ ["\"vcpu\":" ++ integer_to_list(V)];
+        V -> erlang:error({invalid_vcpu, V})
+    end,
+    Network = maps:get(network_mode, Opts, maps:get(network, Opts, undefined)),
+    Parts4 = case Network of
+        undefined -> Parts3;
+        "" -> Parts3;
+        "zerotrust" -> Parts3 ++ ["\"network_mode\":\"zerotrust\""];
+        "semitrusted" -> Parts3 ++ ["\"network_mode\":\"semitrusted\""];
+        <<"zerotrust">> -> Parts3 ++ ["\"network_mode\":\"zerotrust\""];
+        <<"semitrusted">> -> Parts3 ++ ["\"network_mode\":\"semitrusted\""];
+        Other -> erlang:error({invalid_network_mode, Other})
+    end,
+    Parts5 = case maps:get(start, Opts, undefined) of
+        undefined -> Parts4;
+        true -> Parts4 ++ ["\"start\":true"];
+        false -> Parts4 ++ ["\"start\":false"];
+        OtherStart -> erlang:error({invalid_start, OtherStart})
+    end,
+    Json = "{" ++ string:join(Parts5, ",") ++ "}",
+    api_post("/services/" ++ Sid ++ "/fork", Json, Opts).
+
+validate_fork_ports_lib(Ports) when is_binary(Ports) ->
+    validate_fork_ports_lib(binary_to_list(Ports));
+validate_fork_ports_lib(Ports) when is_list(Ports) ->
+    Tokens = [string:trim(T) || T <- string:split(Ports, ",", all)],
+    case Tokens =/= [] andalso lists:all(fun valid_port_token/1, Tokens) of
+        true -> string:join([integer_to_list(list_to_integer(T)) || T <- Tokens], ",");
+        false -> erlang:error({invalid_ports, Ports})
+    end;
+validate_fork_ports_lib(Other) ->
+    erlang:error({invalid_ports, Other}).
+
+to_str(V) when is_binary(V) -> binary_to_list(V);
+to_str(V) when is_list(V) -> V.
+
 %% @doc Redeploy a service.
 service_redeploy(ServiceId) -> service_redeploy(ServiceId, undefined, #{}).
 service_redeploy(ServiceId, Bootstrap) -> service_redeploy(ServiceId, Bootstrap, #{}).
@@ -1220,7 +1272,7 @@ dispatch([]) ->
     io:format("  --account N    Use accounts.csv row N (bypasses env vars)~n"),
     io:format("  --os OS        Target OS: linux (default) or freebsd (execute, session, service)~n"),
     io:format("Session options: --list, --kill ID, --freeze ID, --unfreeze ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --tmux, --screen, --snapshot ID, --restore ID~n"),
-    io:format("Service options: --list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID, --lock ID, --unlock ID, --show-freeze-page ID, --no-show-freeze-page ID, --auto-unfreeze ID, --no-auto-unfreeze ID, --add-domain ID --domains DOMAINS, --remove-domain ID --domains DOMAINS, --set-domains ID --domains DOMAINS, --dump-bootstrap ID [FILE], --dump-file FILE, --name NAME~n"),
+    io:format("Service options: --list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID, --lock ID, --unlock ID, --show-freeze-page ID, --no-show-freeze-page ID, --auto-unfreeze ID, --no-auto-unfreeze ID, --add-domain ID --domains DOMAINS, --remove-domain ID --domains DOMAINS, --set-domains ID --domains DOMAINS, --fork ID [--name NAME] [--ports PORTS] [-v|--vcpu N] [-n|--network MODE] [--no-start] [--json], --dump-bootstrap ID [FILE], --dump-file FILE, --name NAME~n"),
     io:format("Snapshot options: --list, --info ID, --delete ID, --restore ID, --lock ID, --unlock ID, --clone ID --type TYPE~n"),
     halt(1);
 
@@ -1228,7 +1280,18 @@ dispatch(["session" | Rest]) ->
     session_command(Rest);
 
 dispatch(["service" | Rest]) ->
-    service_command(Rest);
+    HasFork = lists:any(fun(A) -> A =:= "--fork" orelse lists:prefix("--fork=", A) end, Rest),
+    HasNoStart = lists:member("--no-start", Rest),
+    case HasNoStart andalso not HasFork of
+        true ->
+            io:format(standard_error, "\033[31mError: --no-start applies to --fork\033[0m~n", []),
+            halt(1);
+        false -> ok
+    end,
+    case HasFork of
+        true -> cli_service_fork(Rest);
+        false -> service_command(Rest)
+    end;
 
 dispatch(["snapshot" | Rest]) ->
     snapshot_command(Rest);
@@ -3904,6 +3967,135 @@ cli_service_set_show_freeze_page(ServiceId, Enabled) ->
     _ = curl_patch(ApiKey, "/services/" ++ rid(ServiceId), TmpFile),
     file:delete(TmpFile),
     io:format("\033[32mService show_freeze_page set to ~s: ~s\033[0m~n", [Enabled, ServiceId]).
+
+cli_service_fork(Args) ->
+    Opts = parse_service_fork_args(Args, #{
+        fork_id => undefined,
+        name => undefined,
+        ports => undefined,
+        vcpu => undefined,
+        network => undefined,
+        no_start => false,
+        json => false
+    }),
+    ServiceId = maps:get(fork_id, Opts),
+    case ServiceId of
+        undefined ->
+            io:format(standard_error, "\033[31mError: --fork requires a service ID\033[0m~n", []),
+            halt(1);
+        "" ->
+            io:format(standard_error, "\033[31mError: --fork requires a service ID\033[0m~n", []),
+            halt(1);
+        [$- | _] ->
+            io:format(standard_error, "\033[31mError: --fork requires a service ID\033[0m~n", []),
+            halt(1);
+        _ -> ok
+    end,
+    Sid = rid(ServiceId),
+    Parts0 = [],
+    Parts1 = case maps:get(name, Opts) of
+        undefined -> Parts0;
+        "" -> Parts0;
+        Name -> Parts0 ++ ["\"name\":\"" ++ escape_json(Name) ++ "\""]
+    end,
+    Parts2 = case maps:get(ports, Opts) of
+        undefined -> Parts1;
+        Ports -> Parts1 ++ ["\"ports\":[" ++ ports_json_list(Ports) ++ "]"]
+    end,
+    Parts3 = case maps:get(vcpu, Opts) of
+        undefined -> Parts2;
+        VcpuStr ->
+            case string:to_integer(VcpuStr) of
+                {N, ""} when N >= 1, N =< 8 -> Parts2 ++ ["\"vcpu\":" ++ integer_to_list(N)];
+                _ ->
+                    io:format(standard_error, "\033[31mError: invalid --vcpu '~s' (expected integer 1-8)\033[0m~n", [VcpuStr]),
+                    halt(1)
+            end
+    end,
+    Parts4 = case maps:get(network, Opts) of
+        undefined -> Parts3;
+        "" -> Parts3;
+        "zerotrust" -> Parts3 ++ ["\"network_mode\":\"zerotrust\""];
+        "semitrusted" -> Parts3 ++ ["\"network_mode\":\"semitrusted\""];
+        BadNet ->
+            io:format(standard_error, "\033[31mError: invalid --network '~s' (expected zerotrust or semitrusted)\033[0m~n", [BadNet]),
+            halt(1)
+    end,
+    Parts5 = case maps:get(no_start, Opts) of
+        true -> Parts4 ++ ["\"start\":false"];
+        false -> Parts4
+    end,
+    Json = "{" ++ string:join(Parts5, ",") ++ "}",
+    ApiKey = get_api_key(),
+    TmpFile = write_temp_file(Json),
+    Response = curl_post(ApiKey, "/services/" ++ Sid ++ "/fork", TmpFile),
+    file:delete(TmpFile),
+    case maps:get(json, Opts) of
+        true ->
+            io:format("~s~n", [Response]);
+        false ->
+            NewId0 = extract_json_field(Response, "id"),
+            NewId = case NewId0 of "" -> extract_json_field(Response, "service_id"); _ -> NewId0 end,
+            io:format("\033[32mService forked: ~s\033[0m~n", [NewId]),
+            case extract_json_field(Response, "name") of "" -> ok; NVal -> io:format("Name: ~s~n", [NVal]) end,
+            case extract_json_field(Response, "forked_from") of "" -> ok; FVal -> io:format("Forked from: ~s~n", [FVal]) end,
+            case extract_json_field(Response, "url") of "" -> ok; UVal -> io:format("URL: ~s~n", [UVal]) end,
+            case extract_json_field(Response, "status") of "" -> ok; SVal -> io:format("Status: ~s~n", [SVal]) end
+    end.
+
+parse_service_fork_args([], Acc) ->
+    Acc;
+parse_service_fork_args(["--fork", Id | Rest], Acc) ->
+    case Id of
+        "" ->
+            io:format(standard_error, "\033[31mError: --fork requires a service ID\033[0m~n", []),
+            halt(1);
+        [$- | _] ->
+            io:format(standard_error, "\033[31mError: --fork requires a service ID\033[0m~n", []),
+            halt(1);
+        _ ->
+            parse_service_fork_args(Rest, Acc#{fork_id => Id})
+    end;
+parse_service_fork_args(["--fork"], _Acc) ->
+    io:format(standard_error, "\033[31mError: --fork requires a service ID\033[0m~n", []),
+    halt(1);
+parse_service_fork_args(["--fork=" ++ Id | Rest], Acc) ->
+    case Id of
+        "" ->
+            io:format(standard_error, "\033[31mError: --fork requires a service ID\033[0m~n", []),
+            halt(1);
+        [$- | _] ->
+            io:format(standard_error, "\033[31mError: --fork requires a service ID\033[0m~n", []),
+            halt(1);
+        _ ->
+            parse_service_fork_args(Rest, Acc#{fork_id => Id})
+    end;
+parse_service_fork_args(["--name", Val | Rest], Acc) ->
+    parse_service_fork_args(Rest, Acc#{name => Val});
+parse_service_fork_args(["--name=" ++ Val | Rest], Acc) ->
+    parse_service_fork_args(Rest, Acc#{name => Val});
+parse_service_fork_args(["--ports", Val | Rest], Acc) ->
+    parse_service_fork_args(Rest, Acc#{ports => Val});
+parse_service_fork_args(["--ports=" ++ Val | Rest], Acc) ->
+    parse_service_fork_args(Rest, Acc#{ports => Val});
+parse_service_fork_args(["-v", Val | Rest], Acc) ->
+    parse_service_fork_args(Rest, Acc#{vcpu => Val});
+parse_service_fork_args(["--vcpu", Val | Rest], Acc) ->
+    parse_service_fork_args(Rest, Acc#{vcpu => Val});
+parse_service_fork_args(["--vcpu=" ++ Val | Rest], Acc) ->
+    parse_service_fork_args(Rest, Acc#{vcpu => Val});
+parse_service_fork_args(["-n", Val | Rest], Acc) ->
+    parse_service_fork_args(Rest, Acc#{network => Val});
+parse_service_fork_args(["--network", Val | Rest], Acc) ->
+    parse_service_fork_args(Rest, Acc#{network => Val});
+parse_service_fork_args(["--network=" ++ Val | Rest], Acc) ->
+    parse_service_fork_args(Rest, Acc#{network => Val});
+parse_service_fork_args(["--no-start" | Rest], Acc) ->
+    parse_service_fork_args(Rest, Acc#{no_start => true});
+parse_service_fork_args(["--json" | Rest], Acc) ->
+    parse_service_fork_args(Rest, Acc#{json => true});
+parse_service_fork_args([_ | Rest], Acc) ->
+    parse_service_fork_args(Rest, Acc).
 
 cli_service_domains_update(Args, Flag, WireKey) ->
     {ServiceId, HasDomains, DomainsRaw} = parse_service_domains_args(Args, Flag, undefined, false, ""),

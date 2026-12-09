@@ -1293,6 +1293,85 @@ function Un.service_resize(service_id, vcpu, opts)
     return Un.api_request("PATCH", "/services/" .. service_id, { vcpu = vcpu }, opts)
 end
 
+function Un._fork_ports(ports)
+    local items = {}
+    if type(ports) == "table" then
+        for idx = 1, #ports do
+            table.insert(items, ports[idx])
+        end
+    elseif type(ports) == "string" then
+        local start_idx = 1
+        while true do
+            local comma = ports:find(",", start_idx, true)
+            if comma then
+                table.insert(items, ports:sub(start_idx, comma - 1))
+                start_idx = comma + 1
+            else
+                table.insert(items, ports:sub(start_idx))
+                break
+            end
+        end
+    else
+        Un.set_error("Invalid ports list")
+        return nil
+    end
+    if #items == 0 then
+        Un.set_error("Invalid ports list")
+        return nil
+    end
+    local out = {}
+    for _, p in ipairs(items) do
+        local n = nil
+        if type(p) == "number" then
+            if p == math.floor(p) then n = p end
+        elseif type(p) == "string" then
+            local s = p:match("^%s*(.-)%s*$")
+            if s:match("^[0-9]+$") then
+                n = tonumber(s)
+            end
+        end
+        if not n or n < 1 or n > 65535 then
+            Un.set_error("Invalid ports list")
+            return nil
+        end
+        table.insert(out, n)
+    end
+    return out
+end
+
+function Un.service_fork(service_id, opts)
+    if not Un.path_id(service_id, "service id") then return nil end
+    opts = opts or {}
+    local body = {}
+    if opts.name and opts.name ~= "" then
+        body.name = tostring(opts.name)
+    end
+    if opts.ports ~= nil and opts.ports ~= "" and not (type(opts.ports) == "table" and next(opts.ports) == nil) then
+        local parsed = Un._fork_ports(opts.ports)
+        if not parsed then return nil end
+        body.ports = parsed
+    end
+    if opts.vcpu ~= nil then
+        if type(opts.vcpu) ~= "number" or opts.vcpu ~= math.floor(opts.vcpu) or opts.vcpu < 1 or opts.vcpu > 8 then
+            Un.set_error("vcpu must be an integer 1-8")
+            return nil
+        end
+        body.vcpu = opts.vcpu
+    end
+    if opts.network ~= nil and opts.network ~= "" then
+        if opts.network ~= "zerotrust" and opts.network ~= "semitrusted" then
+            Un.set_error("network must be 'zerotrust' or 'semitrusted'")
+            return nil
+        end
+        body.network_mode = tostring(opts.network)
+    end
+    if opts.start ~= nil then
+        body.start = (opts.start == true)
+    end
+    local payload = (next(body) == nil) and "{}" or body
+    return Un.api_request("POST", "/services/" .. service_id .. "/fork", payload, opts)
+end
+
 -- ============================================================================
 -- Snapshot Functions (9)
 -- ============================================================================
@@ -2596,6 +2675,9 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         local sfp_enabled = nil
         local domains_provided = false
         local domains_list = {}
+        local fork_no_start = false
+        local service_json = false
+        local raw_ports_str = nil
 
         while i <= #args do
             if args[i] == "--list" or args[i] == "-l" then
@@ -2609,11 +2691,24 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 i = i + 1
             elseif args[i] == "--hot" then
                 snap.hot = true
+            elseif args[i] == "--fork" then
+                if i + 1 > #args or not args[i + 1] or args[i + 1] == "" or args[i + 1]:sub(1, 1) == "-" then
+                    io.stderr:write(RED .. "Error: --fork requires a service ID" .. RESET .. "\n")
+                    os.exit(2)
+                end
+                action = "fork"
+                target = args[i + 1]
+                i = i + 1
+            elseif args[i] == "--no-start" then
+                fork_no_start = true
+            elseif args[i] == "--json" then
+                service_json = true
             elseif args[i] == "--name" then
                 create.name = require_arg(args, i + 1, "--name")
                 i = i + 1
             elseif args[i] == "--ports" then
                 local raw_ports = require_arg(args, i + 1, "--ports")
+                raw_ports_str = raw_ports
                 create.ports = {}
                 for p in raw_ports:gmatch("[^,]+") do
                     local n = tonumber(p)
@@ -2865,6 +2960,11 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             i = i + 1
         end
 
+        if fork_no_start and action ~= "fork" then
+            io.stderr:write(RED .. "Error: --no-start applies to --fork" .. RESET .. "\n")
+            os.exit(2)
+        end
+
         if action == "list" then
             local result = Un.service_list()
             if not result then
@@ -3112,6 +3212,42 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             end
             print(GREEN .. "Snapshot created" .. RESET)
             print(json.encode(result))
+        elseif action == "fork" then
+            local fork_opts = {}
+            if create.name then fork_opts.name = create.name end
+            if raw_ports_str ~= nil then
+                local parsed_ports = Un._fork_ports(raw_ports_str)
+                if not parsed_ports then
+                    io.stderr:write(RED .. "Error: " .. (Un.last_error() or "Invalid ports list") .. RESET .. "\n")
+                    os.exit(2)
+                end
+                fork_opts.ports = parsed_ports
+            end
+            if create.vcpu ~= nil then fork_opts.vcpu = create.vcpu end
+            if create.network ~= nil then fork_opts.network = create.network end
+            if fork_no_start then fork_opts.start = false end
+            local result = Un.service_fork(target, fork_opts)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "service fork failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            if service_json then
+                print(json.encode(result))
+            else
+                local svc = (type(result) == "table" and type(result.service) == "table") and result.service or result
+                print(GREEN .. "Service forked" .. RESET)
+                local sid = svc.id or svc.service_id
+                if sid and sid ~= "" then print("Service ID: " .. tostring(sid)) end
+                if svc.name and svc.name ~= "" then print("Name: " .. tostring(svc.name)) end
+                local from = svc.forked_from or result.forked_from or target
+                print("Forked from: " .. tostring(from))
+                local state = svc.state or svc.status
+                if state and state ~= "" then print("State: " .. tostring(state)) end
+                if svc.url and svc.url ~= "" then print("URL: " .. tostring(svc.url)) end
+                local fork_ms = svc.fork_ms
+                if fork_ms == nil then fork_ms = result.fork_ms end
+                if fork_ms ~= nil then print("Fork time: " .. tostring(fork_ms) .. " ms") end
+            end
         elseif create.name then
             create.os = target_os
             if has_env then create.env = env_map end
@@ -3123,7 +3259,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             print(GREEN .. "Service created" .. RESET)
             print(json.encode(result))
         else
-            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--lock ID|--unlock ID|--add-domain ID --domains D|--remove-domain ID --domains D|--set-domains ID --domains D|--redeploy ID [--bootstrap CMD|--bootstrap-file F] [-f FILE]|--freeze ID|--unfreeze ID|--logs ID|--tail ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--show-freeze-page ID|--no-show-freeze-page ID|--auto-unfreeze ID|--no-auto-unfreeze ID|--snapshot ID [--snapshot-name N] [--hot]|--name NAME [--ports P] [--domains D] [--type T] [--unfreeze-on-demand] [-e KEY=VAL] [--env-file F] [-f FILE] [--bootstrap CMD|--bootstrap-file F]")
+            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--lock ID|--unlock ID|--add-domain ID --domains D|--remove-domain ID --domains D|--set-domains ID --domains D|--redeploy ID [--bootstrap CMD|--bootstrap-file F] [-f FILE]|--freeze ID|--unfreeze ID|--logs ID|--tail ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--show-freeze-page ID|--no-show-freeze-page ID|--auto-unfreeze ID|--no-auto-unfreeze ID|--snapshot ID [--snapshot-name N] [--hot]|--fork ID [--name NAME] [--ports P] [-v N] [-n MODE] [--no-start] [--json]|--name NAME [--ports P] [--domains D] [--type T] [--unfreeze-on-demand] [-e KEY=VAL] [--env-file F] [-f FILE] [--bootstrap CMD|--bootstrap-file F]")
             os.exit(1)
         end
     elseif cmd == "snapshot" then
@@ -3521,6 +3657,9 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         print("  --auto-unfreeze ID          Enable auto-unfreeze on HTTP request")
         print("  --no-auto-unfreeze ID       Disable auto-unfreeze on HTTP request")
         print("  --set-unfreeze-on-demand ID true|false  Set unfreeze_on_demand for service")
+        print("  --fork ID                   Fork a service into a new service (--name, --ports, -v, -n, --no-start, --json)")
+        print("  --no-start                  Create forked service without starting it (with --fork)")
+        print("  --json                      Output raw JSON response (with --fork)")
         print("")
         print("Image options:")
         print("  --list               List all images")
