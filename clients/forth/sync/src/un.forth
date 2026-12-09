@@ -1633,6 +1633,52 @@ variable uod-buf-len
     1 (bye)
 ;
 
+\ Service custom domains: PUT /services/ID/domains
+\ Handles --add-domain ID --domains D, --remove-domain ID --domains D, --set-domains ID --domains D
+: service-domains-update ( -- )
+    get-api-key 2drop
+    script-begin >r
+    s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
+    s\" PUBLIC_KEY=" r@ write-file throw
+    get-public-key r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    r@ write-sk
+    s\" FLAG=''; WIRE_KEY=''; SERVICE_ID=''; DOMAINS=''; HAS_DOMAINS=0" r@ write-line throw
+    2 r@ write-set-args
+    s\" while [ $# -gt 0 ]; do" r@ write-line throw
+    s\"   case \"$1\" in" r@ write-line throw
+    s\"     --add-domain|--remove-domain|--set-domains)" r@ write-line throw
+    s\"       FLAG=\"$1\"" r@ write-line throw
+    s\"       if [ $# -lt 2 ] || [ -z \"$2\" ] || [ \"${2#-}\" != \"$2\" ]; then" r@ write-line throw
+    s\"         printf '\\033[31mError: %s requires a service ID\\033[0m\\n' \"$FLAG\" >&2; exit 1" r@ write-line throw
+    s\"       fi" r@ write-line throw
+    s\"       SERVICE_ID=\"$2\"" r@ write-line throw
+    s\"       case \"$FLAG\" in" r@ write-line throw
+    s\"         --add-domain) WIRE_KEY=add ;;" r@ write-line throw
+    s\"         --remove-domain) WIRE_KEY=remove ;;" r@ write-line throw
+    s\"         --set-domains) WIRE_KEY=custom_domains ;;" r@ write-line throw
+    s\"       esac" r@ write-line throw
+    s\"       shift 2 ;;" r@ write-line throw
+    s\"     --domains)" r@ write-line throw
+    s\"       if [ $# -lt 2 ]; then" r@ write-line throw
+    s\"         printf '\\033[31mError: --domains requires a value\\033[0m\\n' >&2; exit 1" r@ write-line throw
+    s\"       fi" r@ write-line throw
+    s\"       DOMAINS=\"$2\"; HAS_DOMAINS=1; shift 2 ;;" r@ write-line throw
+    s\"     *) shift ;;" r@ write-line throw
+    s\"   esac" r@ write-line throw
+    s\" done" r@ write-line throw
+    s\" if [ -z \"$FLAG\" ]; then printf '\\033[31mError: --domains requires --add-domain, --remove-domain, --set-domains, or --name\\033[0m\\n' >&2; exit 1; fi" r@ write-line throw
+    s\" if [ \"$HAS_DOMAINS\" != \"1\" ]; then printf '\\033[31mError: --domains required with %s\\033[0m\\n' \"$FLAG\" >&2; exit 1; fi" r@ write-line throw
+    s\" unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
+    s\" BODY=$(jq -cn --arg k \"$WIRE_KEY\" --arg d \"$DOMAINS\" '($d | split(\",\") | map(gsub(\"^[[:space:]]+|[[:space:]]+$\"; \"\")) | map(select(length > 0))) as $arr | if ($k == \"add\" or $k == \"remove\") and ($arr | length) == 0 then error(\"empty\") else {($k): $arr} end' 2>/dev/null) || { printf '\\033[31mError: --domains must contain at least one domain\\033[0m\\n' >&2; exit 1; }" r@ write-line throw
+    s\" TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\" MESSAGE=\"$TIMESTAMP:PUT:/services/$SERVICE_ID/domains:$BODY\"" r@ write-line throw
+    s\" SIGNATURE=$(printf '%s' \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\" printf '%s' \"$BODY\" | curl -s -X PUT \"$UN_API/services/$SERVICE_ID/domains\" -H 'Content-Type: application/json' --un-auth --data-binary @- || exit $?" r@ write-line throw
+    r> close-file throw
+    script-run
+;
+
 \ Snapshot a session or service: --snapshot ID [--snapshot-name NAME] [--hot]
 \ (--hot sends "hot": true for a live snapshot without freezing). kind is
 \ our literal sessions / services; options reach bash only as $1 $2 ...
@@ -2308,6 +2354,24 @@ variable rot-len
         last-rc @ (bye)
     then
 
+    2dup s\" --add-domain" compare 0=
+    >r 2dup s\" --remove-domain" compare 0= r> or
+    >r 2dup s\" --set-domains" compare 0= r> or if
+        2drop
+        sargc 4 < if
+            s\" Error: --add-domain/--remove-domain/--set-domains requires service ID" stderr write-line drop
+            1 (bye)
+        then
+        service-domains-update
+        last-rc @ (bye)
+    then
+
+    2dup s\" --domains" compare 0= if
+        2drop
+        service-domains-update
+        last-rc @ (bye)
+    then
+
     2dup s\" --resize" compare 0= if
         2drop
         sargc 4 < if
@@ -2417,7 +2481,7 @@ variable rot-len
     then
 
     2drop
-    s\" Error: Use --name (create), --list, --info, --logs, --tail, --freeze, --unfreeze, --destroy, --lock, --unlock, --redeploy, --execute, --resize, --snapshot, --auto-unfreeze, --no-auto-unfreeze, --dump-bootstrap, or env" type cr
+    s\" Error: Use --name (create), --list, --info, --logs, --tail, --freeze, --unfreeze, --destroy, --lock, --unlock, --redeploy, --execute, --resize, --snapshot, --add-domain, --remove-domain, --set-domains, --auto-unfreeze, --no-auto-unfreeze, --dump-bootstrap, or env" type cr
     1 (bye)
 ;
 

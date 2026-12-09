@@ -5484,8 +5484,12 @@ public class Un {
                 : (removeDomainId != null ? "--remove-domain" : "--set-domains");
             String action = addDomainId != null ? "add"
                 : (removeDomainId != null ? "remove" : "custom_domains");
-            if (domainList.isEmpty()) {
+            if (domains == null) {
                 System.err.println("Error: --domains required with " + flag);
+                System.exit(2);
+            }
+            if (!action.equals("custom_domains") && domainList.isEmpty()) {
+                System.err.println("Error: --domains requires at least one domain with " + flag);
                 System.exit(2);
             }
             Map<String, Object> result = updateServiceDomains(domainsTargetId, domainList, action, publicKey, secretKey);

@@ -8131,5 +8131,171 @@ if [ -n "$w65_create_hits" ]; then
     fail=1
 fi
 
+# Wave 66-1: all 51 primary SDKs must support --add-domain, --remove-domain,
+# --set-domains, /domains endpoint suffix, PUT HTTP method, and custom_domains
+# wire key in non-comment code.
+w66_domains_parity_hits=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    w66_res=$(awk '
+        function is_comment(s) {
+            return (s ~ /^[[:space:]]*(#|\/\/|\/\*|\*|--([[:space:]]|$|-)|;|%|!|\*>|\(\*|\\[[:space:]])/)
+        }
+        {
+            if (is_comment($0)) next
+            if ($0 ~ /--add-domain([^A-Za-z0-9_-]|$)/) has_add = 1
+            if ($0 ~ /--remove-domain([^A-Za-z0-9_-]|$)/) has_remove = 1
+            if ($0 ~ /--set-domains([^A-Za-z0-9_-]|$)/) has_set = 1
+            if ($0 ~ /\/domains([^A-Za-z0-9_-]|$)/) has_ep = 1
+            if ($0 ~ /([[:space:]"'\''(:.-]|^)PUT([^A-Za-z0-9_]|$)|MethodPut|HttpMethod\.Put|Method::PUT/) has_put = 1
+            if ($0 ~ /custom_domains/) has_wire = 1
+        }
+        END {
+            miss = ""
+            if (!has_add) miss = "--add-domain"
+            if (!has_remove) miss = (miss != "" ? miss ", " : "") "--remove-domain"
+            if (!has_set) miss = (miss != "" ? miss ", " : "") "--set-domains"
+            if (!has_ep) miss = (miss != "" ? miss ", " : "") "/domains"
+            if (!has_put) miss = (miss != "" ? miss ", " : "") "PUT"
+            if (!has_wire) miss = (miss != "" ? miss ", " : "") "custom_domains"
+            if (miss != "") print FILENAME ": missing " miss
+        }
+    ' "$f" 2>/dev/null)
+    [ -n "$w66_res" ] && w66_domains_parity_hits="${w66_domains_parity_hits}${w66_res}
+"
+done
+if [ -n "$w66_domains_parity_hits" ]; then
+    echo "FAIL: primary SDK missing service domains CLI/wire parity (Wave 66-1)"
+    printf '%s' "$w66_domains_parity_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 66-2: /services/.../domains requests must use PUT and application/json
+# (never text/plain, never POST/PATCH/DELETE).
+w66_method_hits=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    w66_mres=$(awk '
+        function is_comment(s) {
+            return (s ~ /^[[:space:]]*(#|\/\/|\/\*|\*|--([[:space:]]|$|-)|;|%|!|\*>|\(\*|\\[[:space:]])/)
+        }
+        function has_put(s) {
+            return (s ~ /([[:space:]"'\''(:.-]|^)PUT([^A-Za-z0-9_]|$)|MethodPut|HttpMethod\.Put|Method::PUT|curl[-_]put([^_-]|$)|curlPutJson/)
+        }
+        function has_bad_method(s) {
+            return (s ~ /-X[[:space:]]+(POST|PATCH|DELETE)([^A-Za-z0-9_]|$)/ \
+                || s ~ /["'\''](POST|PATCH|DELETE)["'\'']/ \
+                || s ~ /:(POST|PATCH|DELETE):\/services\/.*\/domains/ \
+                || s ~ /HttpMethod\.(Post|Patch|Delete)|Method::(POST|PATCH|DELETE)|Method(Post|Patch|Delete)/ \
+                || s ~ /(curl_post|curl_patch|curl_delete|curlPost|curlPatch|curlDelete|curl-post|curl-patch|curl-delete)([^A-Za-z0-9_-]|$)/)
+        }
+        function has_other_route(s) {
+            return (s ~ /\/(env|freeze|unfreeze|redeploy|resize|snapshot|lock|unlock|execute)([^A-Za-z0-9_-]|$)/)
+        }
+        {
+            if (is_comment($0)) next
+            N[++n] = $0; LN[n] = NR
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                line = N[i]
+                if (line !~ /\/domains([^A-Za-z0-9_-]|$)/) continue
+                if (line !~ /\/services\//) continue
+                if (line ~ /text\/plain/ || line ~ /curl[-_]put[-_]text/ || line ~ /curlPut([^A-Za-z0-9_]|$)/) {
+                    print FILENAME ":" LN[i] ": /domains request uses text/plain"
+                    continue
+                }
+                if (has_bad_method(line)) {
+                    print FILENAME ":" LN[i] ": /domains request uses non-PUT HTTP method"
+                    continue
+                }
+                lo = (i - 2 > 1 ? i - 2 : 1)
+                hi = (i + 2 < n ? i + 2 : n)
+                for (j = lo; j <= hi; j++) {
+                    if (j == i) continue
+                    if (has_other_route(N[j])) continue
+                    if (N[j] ~ /text\/plain/) {
+                        print FILENAME ":" LN[j] ": /domains request uses text/plain near line " LN[i]
+                    }
+                }
+                if (!has_put(line)) {
+                    lo_m = (i - 1 > 1 ? i - 1 : 1)
+                    hi_m = (i + 2 < n ? i + 2 : n)
+                    for (j = lo_m; j <= hi_m; j++) {
+                        if (j == i) continue
+                        if (has_other_route(N[j])) continue
+                        if (N[j] ~ /\/services\// && N[j] !~ /\/domains([^A-Za-z0-9_-]|$)/) continue
+                        if (has_put(N[j])) break
+                        if (has_bad_method(N[j])) {
+                            print FILENAME ":" LN[j] ": /domains request uses non-PUT HTTP method near line " LN[i]
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    ' "$f" 2>/dev/null)
+    [ -n "$w66_mres" ] && w66_method_hits="${w66_method_hits}${w66_mres}
+"
+done
+if [ -n "$w66_method_hits" ]; then
+    echo "FAIL: /domains request uses wrong HTTP method or text/plain Content-Type (Wave 66-2)"
+    printf '%s' "$w66_method_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 66-3: existing-SDK regression guards for --add-domain / --remove-domain / --set-domains.
+w66_reg_hits=""
+w66_forbid_line() {
+    local file="$1" pat="$2" cmt="$3"
+    [ -f "$file" ] || return 0
+    local hit
+    hit=$(grep -nHF -- "$pat" "$file" 2>/dev/null | grep -vE -- "$cmt" || true)
+    [ -n "$hit" ] && w66_reg_hits="${w66_reg_hits}${hit}
+"
+}
+w66_forbid_line clients/java/async/src/UnsandboxAsync.java '--set-domains requires ID and domains' '^[^:]+:[0-9]+:[[:space:]]*(//|/?\*)'
+w66_forbid_line clients/java/async/src/UnsandboxAsync.java '--add-domain requires ID and domain' '^[^:]+:[0-9]+:[[:space:]]*(//|/?\*)'
+w66_forbid_line clients/java/async/src/UnsandboxAsync.java '--remove-domain requires ID and domain' '^[^:]+:[0-9]+:[[:space:]]*(//|/?\*)'
+w66_forbid_line clients/c/src/un.c 'strcmp(argv[i], "--add-domain") == 0 && i + 1 < argc' '^[^:]+:[0-9]+:[[:space:]]*(//|/?\*)'
+w66_forbid_line clients/c/src/un.c 'strcmp(argv[i], "--remove-domain") == 0 && i + 1 < argc' '^[^:]+:[0-9]+:[[:space:]]*(//|/?\*)'
+w66_forbid_line clients/c/src/un.c 'strcmp(argv[i], "--set-domains") == 0 && i + 1 < argc' '^[^:]+:[0-9]+:[[:space:]]*(//|/?\*)'
+for pyf in clients/python/sync/src/un.py clients/python/async/src/un_async.py; do
+    [ -f "$pyf" ] || continue
+    w66_py=$(awk '
+        BEGIN { in_set = 0; set_ind = -1 }
+        {
+            if ($0 ~ /^[[:space:]]*#/) next
+            if ($0 ~ /\[d\.strip\(\)[[:space:]]+for[[:space:]]+d[[:space:]]+in[[:space:]]+args\.domains\.split\(["'\''],["'\'']\)\]/) {
+                print FILENAME ":" NR ": raw [d.strip() for d in args.domains.split(\",\")] without if d.strip()"
+            }
+            match($0, /^[[:space:]]*/)
+            ind = RLENGTH
+            if (in_set && $0 !~ /^[[:space:]]*$/ && ind <= set_ind) {
+                in_set = 0
+            }
+            if ($0 ~ /^[[:space:]]*(el)?if[[:space:]]+args\.set_domains[[:space:]]*:/) {
+                in_set = 1; set_ind = ind; next
+            }
+            if (in_set && $0 ~ /^[[:space:]]*if[[:space:]]+not[[:space:]]+args\.domains[[:space:]]*:/) {
+                print FILENAME ":" NR ": if not args.domains: directly guards --set-domains (blocks clearing with --domains \"\")"
+            }
+        }
+    ' "$pyf" 2>/dev/null)
+    [ -n "$w66_py" ] && w66_reg_hits="${w66_reg_hits}${w66_py}
+"
+done
+if [ -f clients/java/sync/src/Un.java ]; then
+    w66_java=$(grep -nHE 'if[[:space:]]*\([[:space:]]*domainList\.isEmpty\(\)[[:space:]]*\)' clients/java/sync/src/Un.java 2>/dev/null \
+        | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(//|/?\*)' || true)
+    [ -n "$w66_java" ] && w66_reg_hits="${w66_reg_hits}${w66_java}
+"
+fi
+if [ -n "$w66_reg_hits" ]; then
+    echo "FAIL: existing-SDK service domains regression guard failed (Wave 66-3)"
+    printf '%s' "$w66_reg_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

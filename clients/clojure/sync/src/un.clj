@@ -754,6 +754,38 @@
           resp (try (curl-run args) (finally (io/delete-file tmp-file true)))]
       (body-or-fail resp))))
 
+(defn curl-put [api-key endpoint json-data]
+  (let [tmp-file (secure-temp-file "un_clj_" ".json")
+        [public-key secret-key] (get-api-keys)
+        auth-headers (build-auth-headers public-key secret-key "PUT" endpoint json-data)]
+    (spit tmp-file json-data)
+    (let [args (concat ["curl" "-s" "-X" "PUT"
+                        (str api-base endpoint)
+                        "-H" "Content-Type: application/json"]
+                       auth-headers
+                       ["--data-binary" (str "@" (.getPath tmp-file))])
+          resp (try (curl-run args) (finally (io/delete-file tmp-file true)))]
+      (body-or-fail resp))))
+
+(defn service-domains-update [service-id mode domains-str]
+  (let [api-key (get-api-key)
+        valid-id (validate-resource-id! service-id)
+        domains (->> (if (string? domains-str) (str/split domains-str #",") [])
+                     (map str/trim)
+                     (remove str/blank?))
+        _ (when (and (or (= mode :add) (= mode :remove)) (empty? domains))
+            (binding [*out* *err*]
+              (println (str red "Error: --domains must contain at least one domain" reset)))
+            (System/exit 1))
+        wire-key (case mode
+                   :add "add"
+                   :remove "remove"
+                   :set "custom_domains")
+        items (str/join "," (map #(str "\"" (escape-json %) "\"") domains))
+        json (str "{\"" wire-key "\":[" items "]}")
+        endpoint (str "/services/" valid-id "/domains")]
+    (println (curl-put api-key endpoint json))))
+
 (defn set-unfreeze-on-demand [service-id enabled]
   (let [api-key (get-api-key)
         json (str "{\"unfreeze_on_demand\":" (if enabled "true" "false") "}")]
@@ -1252,6 +1284,24 @@
                     (println (str green "Service resized to " vcpu " vCPU, " ram " GB RAM" reset)))))
       :set-unfreeze-on-demand (when sid
                                 (set-unfreeze-on-demand sid unfreeze-on-demand))
+      :add-domain (if (nil? @service-custom-domains)
+                    (do
+                      (binding [*out* *err*]
+                        (println (str red "Error: --domains required with --add-domain" reset)))
+                      (System/exit 1))
+                    (service-domains-update sid :add @service-custom-domains))
+      :remove-domain (if (nil? @service-custom-domains)
+                       (do
+                         (binding [*out* *err*]
+                           (println (str red "Error: --domains required with --remove-domain" reset)))
+                         (System/exit 1))
+                       (service-domains-update sid :remove @service-custom-domains))
+      :set-domains (if (nil? @service-custom-domains)
+                     (do
+                       (binding [*out* *err*]
+                         (println (str red "Error: --domains required with --set-domains" reset)))
+                       (System/exit 1))
+                     (service-domains-update sid :set @service-custom-domains))
       :execute (when (and sid bootstrap)
                  (let [result (service-execute-result api-key sid bootstrap)
                        stdout-val (non-empty-str (get result "stdout"))
@@ -2365,6 +2415,7 @@
 
 (defn parse-args [args]
   (reset! execute-input-files [])
+  (reset! service-custom-domains nil)
   (loop [args args
          file nil
          env-vars []
@@ -2411,7 +2462,7 @@
                        (println "  --os OS        Target OS: linux (default) or freebsd (execute, session, service)")
                        (println "       un.clj languages [--json]")
                        (println "       un.clj session [options]  (--list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID)")
-                       (println "       un.clj service [options]  (--list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID, --dump-bootstrap ID [FILE], --dump-file FILE)")
+                       (println "       un.clj service [options]  (--list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID, --add-domain ID --domains D, --remove-domain ID --domains D, --set-domains ID --domains D, --dump-bootstrap ID [FILE], --dump-file FILE)")
                        (println "       un.clj service env <action> <service_id>")
                        (println "       un.clj image [options]")
                        (println "       un.clj key [options]")
@@ -2783,6 +2834,33 @@
       (let [v (require-arg args)]
         (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
                :create service-id v service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
+      (and (= mode :service) (= (first args) "--add-domain"))
+      (if (or (< (count args) 2) (str/blank? (second args)) (.startsWith ^String (second args) "-"))
+        (do
+          (binding [*out* *err*]
+            (println (str red "Error: --add-domain requires service ID" reset)))
+          (System/exit 1))
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               :add-domain (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
+      (and (= mode :service) (= (first args) "--remove-domain"))
+      (if (or (< (count args) 2) (str/blank? (second args)) (.startsWith ^String (second args) "-"))
+        (do
+          (binding [*out* *err*]
+            (println (str red "Error: --remove-domain requires service ID" reset)))
+          (System/exit 1))
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               :remove-domain (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
+      (and (= mode :service) (= (first args) "--set-domains"))
+      (if (or (< (count args) 2) (str/blank? (second args)) (.startsWith ^String (second args) "-"))
+        (do
+          (binding [*out* *err*]
+            (println (str red "Error: --set-domains requires service ID" reset)))
+          (System/exit 1))
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               :set-domains (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--domains"))
       (let [v (require-arg args)]

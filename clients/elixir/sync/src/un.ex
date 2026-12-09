@@ -1813,6 +1813,7 @@ defmodule Un do
     IO.puts("Execute options: -a/--artifacts, -o/--output DIR (implies -a), -e KEY=VALUE, -f/--file FILE, -F/--file-path FILE, -n MODE, -v N")
     IO.puts("Session options: --list, --kill ID, --freeze ID, --unfreeze ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --tmux, --screen, --snapshot ID, --restore ID")
     IO.puts("Service options: --list, --info ID, --logs ID, --tail ID, --name, --ports, --domains, --bootstrap, --dump-bootstrap ID [FILE], --dump-file FILE, -e KEY=VALUE, --env-file FILE")
+    IO.puts("                --add-domain ID --domains DOMAINS, --remove-domain ID --domains DOMAINS, --set-domains ID --domains DOMAINS")
     IO.puts("                --unfreeze-on-demand, --set-unfreeze-on-demand ID true|false")
     IO.puts("Service env commands: status, set, export, delete")
     IO.puts("Snapshot options: --list, --info ID, --delete ID, --restore ID, --lock ID, --unlock ID, --clone ID --type TYPE")
@@ -2397,6 +2398,18 @@ defmodule Un do
     System.halt(1)
   end
 
+  defp service_command(["--add-domain" | _] = args) do
+    handle_service_domains(args, "--add-domain", "add")
+  end
+
+  defp service_command(["--remove-domain" | _] = args) do
+    handle_service_domains(args, "--remove-domain", "remove")
+  end
+
+  defp service_command(["--set-domains" | _] = args) do
+    handle_service_domains(args, "--set-domains", "custom_domains")
+  end
+
   defp service_command(["--snapshot", service_id | rest]) do
     api_key = get_api_key()
     name = get_opt(rest, "--snapshot-name", nil, nil)
@@ -2566,71 +2579,138 @@ defmodule Un do
   end
 
   defp service_command(args) do
-    name = get_opt(args, "--name", nil, nil)
+    cond do
+      "--add-domain" in args -> handle_service_domains(args, "--add-domain", "add")
+      "--remove-domain" in args -> handle_service_domains(args, "--remove-domain", "remove")
+      "--set-domains" in args -> handle_service_domains(args, "--set-domains", "custom_domains")
+      true ->
+        name = get_opt(args, "--name", nil, nil)
 
-    if is_nil(name) do
-      IO.puts(:stderr, "Error: --name required to create service")
+        if is_nil(name) do
+          IO.puts(:stderr, "Error: --name required to create service")
+          System.halt(1)
+        end
+
+        api_key = get_api_key()
+        ports = get_opt(args, "--ports", nil, nil)
+        domains = get_opt(args, "--domains", nil, nil)
+        bootstrap = get_opt(args, "--bootstrap", nil, nil)
+        bootstrap_file = get_opt(args, "--bootstrap-file", nil, nil)
+        network = get_opt(args, "--network", "-n", nil)
+        vcpu = get_opt(args, "--vcpu", "-v", nil)
+        service_type = get_opt(args, "--type", nil, nil)
+        unfreeze_on_demand = "--unfreeze-on-demand" in args
+        input_files = get_all_input_files(args)
+        envs = get_all_opts(args, ["-e", "--env"])
+        env_file = get_opt(args, "--env-file", nil, nil)
+
+        ports_json = if ports, do: ",\"ports\":[#{ports_json_list(ports)}]", else: ""
+        domains_json = if domains, do: ",\"custom_domains\":[#{domains_json_list(domains)}]", else: ""
+        bootstrap_json = if bootstrap, do: ",\"bootstrap\":\"#{escape_json(bootstrap)}\"", else: ""
+        bootstrap_content_json = if bootstrap_file do
+          case File.read(bootstrap_file) do
+            {:ok, content} -> ",\"bootstrap_content\":\"#{escape_json(content)}\""
+            {:error, _} ->
+              IO.puts(:stderr, "#{@red}Error: Bootstrap file not found: #{bootstrap_file}#{@reset}")
+              System.halt(1)
+          end
+        else
+          ""
+        end
+        network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
+        vcpu_json = if vcpu, do: ",\"vcpu\":#{cli_vcpu(vcpu)}", else: ""
+        type_json = if service_type, do: ",\"service_type\":\"#{escape_json(service_type)}\"", else: ""
+        unfreeze_on_demand_json = if unfreeze_on_demand, do: ",\"unfreeze_on_demand\":true", else: ""
+        input_files_json = build_input_files_json(input_files)
+
+        os_json = os_json(Process.get(:target_os))
+
+        json = "{\"name\":\"#{escape_json(name)}\"#{ports_json}#{domains_json}#{bootstrap_json}#{bootstrap_content_json}#{network_json}#{vcpu_json}#{type_json}#{unfreeze_on_demand_json}#{input_files_json}#{os_json}}"
+        response = curl_post(api_key, "/services", json)
+        IO.puts("#{@green}Service created#{@reset}")
+        IO.puts(response)
+
+        # Auto-set vault if env vars were provided
+        service_id = extract_json_value(response, "service_id") || extract_json_value(response, "id")
+        wants_vault = not Enum.empty?(envs) or env_file != nil
+
+        if wants_vault and is_nil(service_id) do
+          IO.puts(:stderr, "#{@red}Error: no service id in response; vault not set#{@reset}")
+          System.halt(1)
+        end
+
+        if service_id && wants_vault do
+          env_content = build_env_content(envs, env_file)
+          if String.length(env_content) > 0 do
+            if cli_service_env_set(service_id, env_content) do
+              IO.puts("#{@green}Vault configured with environment variables#{@reset}")
+            else
+              IO.puts("#{@yellow}Warning: Failed to set vault#{@reset}")
+            end
+          end
+        end
+    end
+  end
+
+  defp handle_service_domains(args, flag, wire_key) do
+    {service_id, has_domains, domains_raw} = parse_service_domains_args(args, flag, nil, false, "")
+
+    if is_nil(service_id) or service_id == "" or String.starts_with?(service_id, "-") do
+      IO.puts(:stderr, "#{@red}Error: #{flag} requires a service ID#{@reset}")
+      System.halt(1)
+    end
+
+    if not has_domains do
+      IO.puts(:stderr, "#{@red}Error: --domains required with #{flag}#{@reset}")
+      System.halt(1)
+    end
+
+    domains =
+      domains_raw
+      |> String.split(",")
+      |> Enum.map(&String.trim/1)
+      |> Enum.reject(&(&1 == ""))
+
+    if wire_key in ["add", "remove"] and domains == [] do
+      IO.puts(:stderr, "#{@red}Error: --domains must contain at least one domain#{@reset}")
       System.halt(1)
     end
 
     api_key = get_api_key()
-    ports = get_opt(args, "--ports", nil, nil)
-    domains = get_opt(args, "--domains", nil, nil)
-    bootstrap = get_opt(args, "--bootstrap", nil, nil)
-    bootstrap_file = get_opt(args, "--bootstrap-file", nil, nil)
-    network = get_opt(args, "--network", "-n", nil)
-    vcpu = get_opt(args, "--vcpu", "-v", nil)
-    service_type = get_opt(args, "--type", nil, nil)
-    unfreeze_on_demand = "--unfreeze-on-demand" in args
-    input_files = get_all_input_files(args)
-    envs = get_all_opts(args, ["-e", "--env"])
-    env_file = get_opt(args, "--env-file", nil, nil)
-
-    ports_json = if ports, do: ",\"ports\":[#{ports_json_list(ports)}]", else: ""
-    domains_json = if domains, do: ",\"custom_domains\":[#{domains_json_list(domains)}]", else: ""
-    bootstrap_json = if bootstrap, do: ",\"bootstrap\":\"#{escape_json(bootstrap)}\"", else: ""
-    bootstrap_content_json = if bootstrap_file do
-      case File.read(bootstrap_file) do
-        {:ok, content} -> ",\"bootstrap_content\":\"#{escape_json(content)}\""
-        {:error, _} ->
-          IO.puts(:stderr, "#{@red}Error: Bootstrap file not found: #{bootstrap_file}#{@reset}")
-          System.halt(1)
-      end
-    else
-      ""
-    end
-    network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
-    vcpu_json = if vcpu, do: ",\"vcpu\":#{cli_vcpu(vcpu)}", else: ""
-    type_json = if service_type, do: ",\"service_type\":\"#{escape_json(service_type)}\"", else: ""
-    unfreeze_on_demand_json = if unfreeze_on_demand, do: ",\"unfreeze_on_demand\":true", else: ""
-    input_files_json = build_input_files_json(input_files)
-
-    os_json = os_json(Process.get(:target_os))
-
-    json = "{\"name\":\"#{escape_json(name)}\"#{ports_json}#{domains_json}#{bootstrap_json}#{bootstrap_content_json}#{network_json}#{vcpu_json}#{type_json}#{unfreeze_on_demand_json}#{input_files_json}#{os_json}}"
-    response = curl_post(api_key, "/services", json)
-    IO.puts("#{@green}Service created#{@reset}")
+    items = Enum.map_join(domains, ",", &"\"#{escape_json(&1)}\"")
+    json = "{\"#{wire_key}\":[#{items}]}"
+    response = curl_put(api_key, "/services/#{cli_resource_id(service_id)}/domains", json)
     IO.puts(response)
+  end
 
-    # Auto-set vault if env vars were provided
-    service_id = extract_json_value(response, "service_id") || extract_json_value(response, "id")
-    wants_vault = not Enum.empty?(envs) or env_file != nil
+  defp parse_service_domains_args([], _flag, sid, has_domains, domains_raw) do
+    {sid, has_domains, domains_raw}
+  end
 
-    if wants_vault and is_nil(service_id) do
-      IO.puts(:stderr, "#{@red}Error: no service id in response; vault not set#{@reset}")
+  defp parse_service_domains_args([flag, id | rest], flag, _sid, has_domains, domains_raw) do
+    if id == "" or String.starts_with?(id, "-") do
+      IO.puts(:stderr, "#{@red}Error: #{flag} requires a service ID#{@reset}")
       System.halt(1)
     end
+    parse_service_domains_args(rest, flag, id, has_domains, domains_raw)
+  end
 
-    if service_id && wants_vault do
-      env_content = build_env_content(envs, env_file)
-      if String.length(env_content) > 0 do
-        if cli_service_env_set(service_id, env_content) do
-          IO.puts("#{@green}Vault configured with environment variables#{@reset}")
-        else
-          IO.puts("#{@yellow}Warning: Failed to set vault#{@reset}")
-        end
-      end
-    end
+  defp parse_service_domains_args([flag], flag, _sid, _has_domains, _domains_raw) do
+    IO.puts(:stderr, "#{@red}Error: #{flag} requires a service ID#{@reset}")
+    System.halt(1)
+  end
+
+  defp parse_service_domains_args(["--domains", val | rest], flag, sid, _has_domains, _domains_raw) do
+    parse_service_domains_args(rest, flag, sid, true, val)
+  end
+
+  defp parse_service_domains_args(["--domains"], _flag, _sid, _has_domains, _domains_raw) do
+    IO.puts(:stderr, "#{@red}Error: --domains requires a value#{@reset}")
+    System.halt(1)
+  end
+
+  defp parse_service_domains_args([_other | rest], flag, sid, has_domains, domains_raw) do
+    parse_service_domains_args(rest, flag, sid, has_domains, domains_raw)
   end
 
   defp dump_bootstrap_to_file(service_id, file) do
@@ -3927,6 +4007,12 @@ defmodule Un do
 
   defp curl_patch(_api_key, endpoint, json) do
     output = signed_curl(get_api_keys(), "PATCH", endpoint, json)
+    check_clock_drift(output)
+    output
+  end
+
+  defp curl_put(_api_key, endpoint, json) do
+    output = signed_curl(get_api_keys(), "PUT", endpoint, json)
     check_clock_drift(output)
     output
   end

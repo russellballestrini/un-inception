@@ -249,6 +249,9 @@ data class Args(
     var serviceName: String? = null,
     var servicePorts: String? = null,
     var serviceDomains: String? = null,
+    var serviceAddDomain: String? = null,
+    var serviceRemoveDomain: String? = null,
+    var serviceSetDomains: String? = null,
     var serviceType: String? = null,
     var serviceBootstrap: String? = null,
     var serviceBootstrapFile: String? = null,
@@ -723,6 +726,34 @@ fun cmdService(args: Args) {
         apiRequestPatch("/services/${pathSeg(args.serviceResize)}", payload, publicKey, secretKey)
         val ram = args.vcpu * 2
         println("${GREEN}Service resized to ${args.vcpu} vCPU, ${ram} GB RAM${RESET}")
+        return
+    }
+
+    if (args.serviceAddDomain != null || args.serviceRemoveDomain != null || args.serviceSetDomains != null) {
+        val targetId = args.serviceAddDomain ?: args.serviceRemoveDomain ?: args.serviceSetDomains!!
+        val flag = when {
+            args.serviceAddDomain != null -> "--add-domain"
+            args.serviceRemoveDomain != null -> "--remove-domain"
+            else -> "--set-domains"
+        }
+        val action = when {
+            args.serviceAddDomain != null -> "add"
+            args.serviceRemoveDomain != null -> "remove"
+            else -> "custom_domains"
+        }
+        if (args.serviceDomains == null) {
+            System.err.println("${RED}Error: --domains required with $flag${RESET}")
+            exitProcess(1)
+        }
+        val domainList = args.serviceDomains!!.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        if (action != "custom_domains" && domainList.isEmpty()) {
+            System.err.println("${RED}Error: --domains requires at least one domain with $flag${RESET}")
+            exitProcess(1)
+        }
+        val payload: Map<String, Any> = mapOf(action to domainList)
+        val result = apiRequest("/services/${pathSeg(targetId)}/domains", "PUT", payload, publicKey, secretKey)
+        println("${GREEN}Service domains updated: $targetId${RESET}")
+        println(toJson(result))
         return
     }
 
@@ -2356,6 +2387,9 @@ fun parseArgs(args: Array<String>): Args {
             "--destroy" -> result.serviceDestroy = requireArg(flag)
             "--redeploy" -> result.serviceRedeploy = requireArg(flag)
             "--resize" -> result.serviceResize = requireArg(flag)
+            "--add-domain" -> result.serviceAddDomain = requireArg(flag)
+            "--remove-domain" -> result.serviceRemoveDomain = requireArg(flag)
+            "--set-domains" -> result.serviceSetDomains = requireArg(flag)
             "--unfreeze-on-demand" -> result.serviceCreateUnfreezeOnDemand = true
             "--set-unfreeze-on-demand" -> {
                 if (i + 2 >= args.size) {
@@ -2915,6 +2949,15 @@ fun serviceResize(serviceId: String, vcpu: Int, publicKey: String? = null, secre
     return apiRequestPatch("/services/${pathSeg(serviceId)}", mapOf("vcpu" to vcpu), pk, sk)
 }
 
+fun updateServiceDomains(serviceId: String, domains: List<String>, action: String = "custom_domains", publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
+    val key = if (action.isEmpty()) "custom_domains" else action
+    if (key != "custom_domains" && key != "add" && key != "remove") {
+        throw IllegalArgumentException("action must be custom_domains, add, or remove")
+    }
+    val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
+    return apiRequest("/services/${pathSeg(serviceId)}/domains", "PUT", mapOf(key to domains), pk, sk)
+}
+
 // Snapshot functions
 fun snapshotList(publicKey: String? = null, secretKey: String? = null): List<Map<String, Any>> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
@@ -3386,6 +3429,7 @@ Service options:
   --list            List services
   --name NAME       Service name
   --ports PORTS     Comma-separated ports
+  --domains DOMAINS Comma-separated custom domains
   --type TYPE       Service type (minecraft/mumble/teamspeak/source/tcp/udp)
   --bootstrap CMD   Bootstrap command
   -e KEY=VALUE      Environment variable for vault
@@ -3399,6 +3443,9 @@ Service options:
   --unlock ID       Unlock service
   --destroy ID      Destroy service
   --resize ID       Resize service (requires --vcpu N)
+  --add-domain ID   Add custom domains (requires --domains)
+  --remove-domain ID  Remove custom domains (requires --domains)
+  --set-domains ID  Replace all custom domains (requires --domains)
   --unfreeze-on-demand  Enable auto-unfreeze on HTTP request (with --name)
   --set-unfreeze-on-demand ID true|false  Enable/disable auto-unfreeze on HTTP request
   --show-freeze-page ID true|false  Enable/disable showing freeze page when frozen

@@ -1581,7 +1581,10 @@ contains
         write(*, '(A)') '  --unlock ID     Unlock service'
         write(*, '(A)') '  --redeploy ID   Redeploy service (re-run bootstrap)'
         write(*, '(A)') '  --resize ID     Resize service (with -v N)'
-        write(*, '(A)') '  --domains D1,D2 Custom domains (with --name)'
+        write(*, '(A)') '  --add-domain ID Add custom domains (with --domains)'
+        write(*, '(A)') '  --remove-domain ID  Remove custom domains (with --domains)'
+        write(*, '(A)') '  --set-domains ID    Replace all custom domains (with --domains)'
+        write(*, '(A)') '  --domains D1,D2 Custom domains (with --name or domain actions)'
         write(*, '(A)') '  --bootstrap CMD Bootstrap command (with --name or --redeploy)'
         write(*, '(A)') '  --bootstrap-file FILE  Upload FILE as bootstrap script'
         write(*, '(A)') '  --snapshot ID   Snapshot service (--snapshot-name N, --hot = live)'
@@ -2208,11 +2211,12 @@ contains
         character(len=4096) :: bootstrap
         character(len=256) :: snap_name
         integer :: i, stat, ios, resize_vcpu, boot_unit
-        logical :: list_mode, hot_mode, uod_mode
+        logical :: list_mode, hot_mode, uod_mode, domains_set
 
         list_mode = .false.
         hot_mode = .false.
         uod_mode = .false.
+        domains_set = .false.
         svc_domains = ''
         svc_ports = ''
         svc_network = ''
@@ -2260,7 +2264,11 @@ contains
             else if (trim(arg) == '--domains') then
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, svc_domains)
+                    domains_set = .true.
                     i = i + 1
+                else
+                    write(0, '(A)') 'Error: --domains requires a value'
+                    stop 1
                 end if
             else if (trim(arg) == '--ports') then
                 if (i+1 <= arg_count()) then
@@ -2480,9 +2488,34 @@ contains
                     write(0, '(A)') 'Error: --set-unfreeze-on-demand requires service ID and true|false'
                     stop 1
                 end if
+            else if (trim(arg) == '--add-domain' .or. trim(arg) == '--remove-domain' &
+                .or. trim(arg) == '--set-domains') then
+                if (trim(arg) == '--add-domain') then
+                    operation = 'add-domain'
+                else if (trim(arg) == '--remove-domain') then
+                    operation = 'remove-domain'
+                else
+                    operation = 'set-domains'
+                end if
+                if (i+1 > arg_count()) then
+                    write(0, '(A,A,A)') 'Error: ', trim(arg), ' requires service ID'
+                    stop 1
+                end if
+                call get_arg(i+1, service_id)
+                i = i + 1
+                if (len_trim(service_id) == 0 .or. service_id(1:1) == '-') then
+                    write(0, '(A,A,A)') 'Error: ', trim(arg), ' requires service ID'
+                    stop 1
+                end if
             end if
             i = i + 1
         end do
+
+        if ((trim(operation) == 'add-domain' .or. trim(operation) == 'remove-domain' &
+            .or. trim(operation) == 'set-domains') .and. .not. domains_set) then
+            write(0, '(A,A)') 'Error: --domains required with --', trim(operation)
+            stop 1
+        end if
 
         ! Get API keys
         call get_credentials(public_key, secret_key, stat, account_index)
@@ -2768,6 +2801,29 @@ contains
                 '--data-binary @-) || exit 1; ', &
                 'printf "\033[32m%s\033[0m\n" "Service unfreeze_on_demand set to $ENABLED: $UN_ID"'
             call run_cli(full_cmd)
+        else if ((trim(operation) == 'add-domain' .or. trim(operation) == 'remove-domain' &
+            .or. trim(operation) == 'set-domains') .and. len_trim(service_id) > 0) then
+            if (trim(operation) == 'add-domain') then
+                call set_env('UN_DOMAINS_KEY', 'add')
+            else if (trim(operation) == 'remove-domain') then
+                call set_env('UN_DOMAINS_KEY', 'remove')
+            else
+                call set_env('UN_DOMAINS_KEY', 'custom_domains')
+            end if
+            write(full_cmd, '(40A)') &
+                'BODY=$(jq -cn --arg k "$UN_DOMAINS_KEY" --arg d "$UN_DOMAINS" ', &
+                '''($d | split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) | ', &
+                'map(select(length > 0))) as $arr | ', &
+                'if ($k == "add" or $k == "remove") and ($arr | length) == 0 ', &
+                'then error("empty") else {($k): $arr} end'' 2>/dev/null) || ', &
+                '{ echo "Error: --domains must contain at least one domain" >&2; exit 1; }; ', &
+                'TS=$(date +%s); ', &
+                'SIG=$(printf %s "$TS:PUT:/services/$UN_ID/domains:$BODY" | sh -c "$UNSB_HMAC"); ', &
+                'printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X PUT ', &
+                '"$UN_API/services/$UN_ID/domains" ', &
+                '-H "Content-Type: application/json" ', &
+                '--data-binary @-'
+            call run_cli(full_cmd)
         else if (trim(operation) == 'dump-bootstrap' .and. len_trim(service_id) > 0) then
             ! An async run answers HTTP 202 {job_id} with no stdout: poll
             ! GET /jobs/ID (signed like every GET) with a 1,2,4,5,5.. s backoff
@@ -2908,6 +2964,7 @@ contains
         else
             write(0, '(A)') 'Error: Use --list, --info, --logs, --tail, --freeze, --unfreeze, --destroy, ' // &
                 '--lock, --unlock, --redeploy, --resize, --execute, --snapshot, ' // &
+                '--add-domain, --remove-domain, --set-domains, ', &
                 '--set-unfreeze-on-demand, --dump-bootstrap, --name, or env'
             stop 1
         end if

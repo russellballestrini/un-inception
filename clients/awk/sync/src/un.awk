@@ -1405,6 +1405,54 @@ function set_unfreeze_on_demand(id, enabled    , endpoint, json, tmp, timestamp,
     print GREEN "Service unfreeze_on_demand set to " enabled_str RESET
 }
 
+function service_domains_update(id, mode, domains_csv    , endpoint, key, n_dom, domain_arr, i, d, items, count, json, tmp, timestamp, signature, sig_input, cmd) {
+    get_api_keys()
+    endpoint = "/services/" path_id(id) "/domains"
+
+    items = ""
+    count = 0
+    if (domains_csv != "") {
+        n_dom = split(domains_csv, domain_arr, ",")
+        for (i = 1; i <= n_dom; i++) {
+            d = domain_arr[i]
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", d)
+            if (d != "") {
+                if (count > 0) items = items ","
+                items = items "\"" escape_json(d) "\""
+                count++
+            }
+        }
+    }
+
+    if ((mode == "add" || mode == "remove") && count == 0) {
+        print RED "Error: --domains must contain at least one domain" RESET > "/dev/stderr"
+        exit 1
+    }
+
+    if (mode == "add") key = "add"
+    else if (mode == "remove") key = "remove"
+    else key = "custom_domains"
+
+    json = "{\"" key "\":[" items "]}"
+
+    tmp = body_file(json)
+
+    timestamp = systime()
+    if (GLOBAL_SECRET_KEY != "") {
+        sig_input = timestamp ":PUT:" endpoint ":" json
+        signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
+    }
+
+    cmd = CURL " -s -X PUT " shq(API_BASE endpoint) " " \
+          "-H 'Content-Type: application/json' " \
+          auth_k(timestamp, signature) \
+          "--data-binary @" shq(tmp)
+    api_system(cmd)
+    print ""
+
+    body_rm(tmp)
+}
+
 function service_dump_bootstrap(id, dump_file    , endpoint, json_body, timestamp, signature, sig_input, sig_cmd, code) {
     get_api_keys()
     print "Fetching bootstrap script from " id "..." > "/dev/stderr"
@@ -3389,6 +3437,9 @@ function show_help() {
     print "       awk -f un.awk service --logs ID"
     print "       awk -f un.awk service --tail ID"
     print "       awk -f un.awk service --resize ID -v VCPU"
+    print "       awk -f un.awk service --add-domain ID --domains DOMAINS"
+    print "       awk -f un.awk service --remove-domain ID --domains DOMAINS"
+    print "       awk -f un.awk service --set-domains ID --domains DOMAINS"
     print "       awk -f un.awk service --execute ID CMD"
     print "       awk -f un.awk service --dump-bootstrap ID [--dump-file FILE]"
     print "       awk -f un.awk service --snapshot SERVICE_ID [--snapshot-name NAME] [--hot]"
@@ -3438,6 +3489,9 @@ function show_help() {
     print "  --logs ID          Get all service logs"
     print "  --tail ID          Get last 9000 lines of service logs"
     print "  --resize ID        Resize service (requires -v)"
+    print "  --add-domain ID    Add custom domains (requires --domains)"
+    print "  --remove-domain ID Remove custom domains (requires --domains)"
+    print "  --set-domains ID   Replace all custom domains (requires --domains)"
     print "  --execute ID CMD   Execute command in service"
     print "  --dump-bootstrap ID    Dump bootstrap script from service"
     print "  --dump-file FILE       Save bootstrap to file (with --dump-bootstrap)"
@@ -4029,6 +4083,46 @@ END {
                 exit 1
             }
             set_unfreeze_on_demand(set_uod_id, set_uod_bool)
+        } else if (ARGC >= 3 && (ARGV[2] == "--add-domain" || ARGV[2] == "--remove-domain" || ARGV[2] == "--set-domains" || ARGV[2] == "--domains")) {
+            dom_flag = ""
+            dom_mode = ""
+            dom_id = ""
+            dom_csv = ""
+            has_domains = 0
+            i = 2
+            while (i < ARGC) {
+                if (ARGV[i] == "--add-domain" || ARGV[i] == "--remove-domain" || ARGV[i] == "--set-domains") {
+                    dom_flag = ARGV[i]
+                    if (i + 1 >= ARGC || ARGV[i + 1] == "" || substr(ARGV[i + 1], 1, 1) == "-") {
+                        print RED "Error: " dom_flag " requires a service ID" RESET > "/dev/stderr"
+                        exit 1
+                    }
+                    dom_id = ARGV[i + 1]
+                    if (dom_flag == "--add-domain") dom_mode = "add"
+                    else if (dom_flag == "--remove-domain") dom_mode = "remove"
+                    else dom_mode = "set"
+                    i += 2
+                } else if (ARGV[i] == "--domains") {
+                    if (i + 1 >= ARGC) {
+                        print RED "Error: --domains requires a value" RESET > "/dev/stderr"
+                        exit 1
+                    }
+                    dom_csv = ARGV[i + 1]
+                    has_domains = 1
+                    i += 2
+                } else {
+                    i++
+                }
+            }
+            if (dom_flag == "") {
+                print RED "Error: --domains requires --add-domain, --remove-domain, --set-domains, or --name" RESET > "/dev/stderr"
+                exit 1
+            }
+            if (!has_domains) {
+                print RED "Error: --domains required with " dom_flag RESET > "/dev/stderr"
+                exit 1
+            }
+            service_domains_update(dom_id, dom_mode, dom_csv)
         } else if (ARGC >= 3 && ARGV[2] == "--execute") {
             if (ARGC < 5 || ARGV[3] == "" || ARGV[4] == "") {
                 print RED "Error: --execute requires service ID and command" RESET > "/dev/stderr"

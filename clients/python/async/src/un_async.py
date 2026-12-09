@@ -2102,6 +2102,8 @@ async def update_service_domains(
     Returns:
         Response dict with updated domains
     """
+    if action not in ("custom_domains", "add", "remove"):
+        raise ValueError(f"Invalid action '{action}': must be 'custom_domains', 'add', or 'remove'")
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     return await _make_request("PUT", f"/services/{_validate_path_segment(service_id, 'service_id')}/domains", public_key, secret_key, {action: domains})
 
@@ -4630,26 +4632,32 @@ async def _handle_service_command(args, public_key: str, secret_key: str):
         result = await unlock_service(args.unlock, public_key, secret_key)
         print(f"Service {args.unlock} unlocked")
     elif getattr(args, 'add_domain', None):
-        if not args.domains:
+        if args.domains is None:
             print("Error: --domains required with --add-domain", file=sys.stderr)
             sys.exit(2)
-        domains = [d.strip() for d in args.domains.split(",")]
+        domains = [d.strip() for d in args.domains.split(",") if d.strip()]
+        if not domains:
+            print("Error: --domains must specify at least one domain with --add-domain", file=sys.stderr)
+            sys.exit(2)
         result = await update_service_domains(args.add_domain, domains, "add", public_key, secret_key)
         print(f"Domains added to {args.add_domain}")
         print(f"Domains: {result.get('custom_domains', [])}")
     elif getattr(args, 'remove_domain', None):
-        if not args.domains:
+        if args.domains is None:
             print("Error: --domains required with --remove-domain", file=sys.stderr)
             sys.exit(2)
-        domains = [d.strip() for d in args.domains.split(",")]
+        domains = [d.strip() for d in args.domains.split(",") if d.strip()]
+        if not domains:
+            print("Error: --domains must specify at least one domain with --remove-domain", file=sys.stderr)
+            sys.exit(2)
         result = await update_service_domains(args.remove_domain, domains, "remove", public_key, secret_key)
         print(f"Domains removed from {args.remove_domain}")
         print(f"Domains: {result.get('custom_domains', [])}")
     elif getattr(args, 'set_domains', None):
-        if not args.domains:
+        if args.domains is None:
             print("Error: --domains required with --set-domains", file=sys.stderr)
             sys.exit(2)
-        domains = [d.strip() for d in args.domains.split(",")]
+        domains = [d.strip() for d in args.domains.split(",") if d.strip()]
         result = await update_service_domains(args.set_domains, domains, "custom_domains", public_key, secret_key)
         print(f"Domains set for {args.set_domains}")
         print(f"Domains: {result.get('custom_domains', [])}")
@@ -4782,7 +4790,7 @@ async def _handle_service_command(args, public_key: str, secret_key: str):
 
         custom_domains = None
         if args.domains:
-            custom_domains = [d.strip() for d in args.domains.split(",")]
+            custom_domains = [d.strip() for d in args.domains.split(",") if d.strip()] or None
 
         # Build input_files from -f/-F args
         service_input_files = _build_cli_input_files(args)

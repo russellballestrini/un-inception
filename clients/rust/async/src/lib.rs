@@ -3133,6 +3133,46 @@ pub async fn set_unfreeze_on_demand(service_id: &str, enabled: bool, creds: &Cre
     parse_service_response(v, service_id)
 }
 
+/// Update custom domains for a service (`PUT /services/{id}/domains`).
+///
+/// # Arguments
+/// * `service_id` - Service ID to update
+/// * `action` - One of `"custom_domains"`, `"add"`, or `"remove"`
+/// * `domains` - Domain names (trimmed, empty entries dropped)
+/// * `creds` - API credentials
+pub async fn update_service_domains(
+    service_id: &str,
+    action: &str,
+    domains: &[String],
+    creds: &Credentials,
+) -> Result<serde_json::Value> {
+    let sid = validate_path_segment(service_id, "service_id")?;
+    let cleaned: Vec<String> = domains
+        .iter()
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .collect();
+    if matches!(action, "add" | "remove") && cleaned.is_empty() {
+        return Err(UnsandboxError::InvalidInput {
+            label: "domains",
+            value: String::new(),
+        });
+    }
+    let body = match action {
+        "custom_domains" => serde_json::json!({ "custom_domains": cleaned }),
+        "add" => serde_json::json!({ "add": cleaned }),
+        "remove" => serde_json::json!({ "remove": cleaned }),
+        _ => {
+            return Err(UnsandboxError::InvalidInput {
+                label: "action",
+                value: action.to_string(),
+            });
+        }
+    };
+    let path = format!("/services/{}/domains", sid);
+    make_request("PUT", &path, creds, Some(&body)).await
+}
+
 /// Get bootstrap logs for a service.
 ///
 /// # Arguments
@@ -4346,6 +4386,9 @@ struct CliOptions {
     service_destroy: Option<String>,
     service_lock: Option<String>,
     service_unlock: Option<String>,
+    service_add_domain: Option<String>,
+    service_remove_domain: Option<String>,
+    service_set_domains: Option<String>,
     service_resize: Option<String>,
     service_redeploy: Option<String>,
     service_execute: Option<String>,
@@ -4441,6 +4484,9 @@ SERVICE COMMANDS:
     un service --destroy ID                    Delete service
     un service --lock ID                       Prevent deletion
     un service --unlock ID                     Allow deletion
+    un service --add-domain ID --domains D     Add custom domains
+    un service --remove-domain ID --domains D  Remove custom domains
+    un service --set-domains ID --domains D    Replace all custom domains
     un service --execute ID 'cmd'              Run command
     un service --dump-bootstrap ID [FILE]      Dump bootstrap script (--dump-file FILE)
     un service --redeploy ID                   Re-run bootstrap
@@ -4848,6 +4894,34 @@ fn parse_args(args: &[String]) -> CliOptions {
                     opts.service_domains = Some(args[i + 1].clone());
                     i += 2;
                 } else {
+                    opts.service_parse_error = Some("--domains requires a value".to_string());
+                    i += 1;
+                }
+            }
+            "--add-domain" => {
+                if i + 1 < args.len() && !args[i + 1].is_empty() {
+                    opts.service_add_domain = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    opts.service_parse_error = Some("--add-domain requires a service ID".to_string());
+                    i += 1;
+                }
+            }
+            "--remove-domain" => {
+                if i + 1 < args.len() && !args[i + 1].is_empty() {
+                    opts.service_remove_domain = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    opts.service_parse_error = Some("--remove-domain requires a service ID".to_string());
+                    i += 1;
+                }
+            }
+            "--set-domains" => {
+                if i + 1 < args.len() && !args[i + 1].is_empty() {
+                    opts.service_set_domains = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    opts.service_parse_error = Some("--set-domains requires a service ID".to_string());
                     i += 1;
                 }
             }
@@ -5662,6 +5736,49 @@ async fn cmd_service(opts: &CliOptions) -> i32 {
         match unlock_service(id, &creds).await {
             Ok(service) => {
                 println!("Service {} unlocked.", service.service_id);
+                return EXIT_SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                return EXIT_API_ERROR;
+            }
+        }
+    }
+
+    if let Some((target_id, action, flag_name)) = opts
+        .service_add_domain
+        .as_deref()
+        .map(|id| (id, "add", "--add-domain"))
+        .or_else(|| {
+            opts.service_remove_domain
+                .as_deref()
+                .map(|id| (id, "remove", "--remove-domain"))
+        })
+        .or_else(|| {
+            opts.service_set_domains
+                .as_deref()
+                .map(|id| (id, "custom_domains", "--set-domains"))
+        })
+    {
+        let raw_domains = match opts.service_domains.as_deref() {
+            Some(d) => d,
+            None => {
+                eprintln!("Error: --domains required with {}", flag_name);
+                return EXIT_INVALID_ARGS;
+            }
+        };
+        let domain_list: Vec<String> = raw_domains
+            .split(',')
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .collect();
+        if matches!(action, "add" | "remove") && domain_list.is_empty() {
+            eprintln!("Error: --domains must contain at least one domain with {}", flag_name);
+            return EXIT_INVALID_ARGS;
+        }
+        match update_service_domains(target_id, action, &domain_list, &creds).await {
+            Ok(val) => {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()));
                 return EXIT_SUCCESS;
             }
             Err(e) => {

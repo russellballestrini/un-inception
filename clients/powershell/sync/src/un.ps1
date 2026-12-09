@@ -553,6 +553,23 @@ function Invoke-ServiceUnlock {
     return Invoke-ApiWithSudo -Endpoint "/services/$(Assert-PathId $ServiceId)/unlock" -Method "POST" -Body "{}"
 }
 
+function Invoke-ServiceUpdateDomains {
+    param(
+        [Parameter(Mandatory=$true)][string]$ServiceId,
+        [AllowEmptyCollection()][string[]]$Domains = @(),
+        [string]$Action = "custom_domains"
+    )
+    if (@("custom_domains", "add", "remove") -notcontains $Action) {
+        throw "Invalid domains action '$Action': must be 'custom_domains', 'add', or 'remove'"
+    }
+    $safeId = Assert-PathId $ServiceId
+    $domainList = @($Domains | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+    $payload = @{}
+    $payload[$Action] = @($domainList)
+    $body = $payload | ConvertTo-Json -Compress -Depth 5
+    return Invoke-Api -Endpoint "/services/$safeId/domains" -Method "PUT" -Body $body
+}
+
 function Invoke-ServiceEnvStatus {
     param($ServiceId)
 
@@ -2233,6 +2250,47 @@ function Invoke-Service {
         return
     }
 
+    foreach ($domainFlag in @("--add-domain", "--remove-domain", "--set-domains")) {
+        if ($CmdArgs -contains $domainFlag) {
+            $idx = [array]::IndexOf($CmdArgs, $domainFlag)
+            if (($idx + 1) -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1] -or "$($CmdArgs[$idx + 1])".StartsWith("-")) {
+                [Console]::Error.WriteLine("Error: $domainFlag requires a service ID")
+                exit 1
+            }
+            $serviceId = "$($CmdArgs[$idx + 1])"
+            if (-not ($CmdArgs -contains "--domains")) {
+                [Console]::Error.WriteLine("Error: --domains required with $domainFlag")
+                exit 1
+            }
+            $dIdx = [array]::IndexOf($CmdArgs, "--domains")
+            if (($dIdx + 1) -ge $CmdArgs.Count -or $null -eq $CmdArgs[$dIdx + 1]) {
+                [Console]::Error.WriteLine("Error: --domains requires a value")
+                exit 1
+            }
+            $rawDomains = "$($CmdArgs[$dIdx + 1])"
+            $domains = @($rawDomains -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+            $action = switch ($domainFlag) {
+                "--add-domain" { "add" }
+                "--remove-domain" { "remove" }
+                "--set-domains" { "custom_domains" }
+            }
+            if (($action -eq "add" -or $action -eq "remove") -and $domains.Count -eq 0) {
+                [Console]::Error.WriteLine("Error: --domains must specify at least one domain with $domainFlag")
+                exit 1
+            }
+            $result = Invoke-ServiceUpdateDomains -ServiceId $serviceId -Domains $domains -Action $action
+            $verb = switch ($action) {
+                "add" { "added to" }
+                "remove" { "removed from" }
+                "custom_domains" { "set for" }
+            }
+            Write-Host "`e[32mDomains $verb ${serviceId}`e[0m"
+            $outDomains = if ($result -and $result.custom_domains) { ($result.custom_domains -join ", ") } else { "" }
+            Write-Host "Domains: $outDomains"
+            return
+        }
+    }
+
     if ($CmdArgs -contains "--redeploy") {
         $idx = [array]::IndexOf($CmdArgs, "--redeploy")
         if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1]) {
@@ -3074,6 +3132,10 @@ Service options:
   --destroy ID         Destroy service
   --lock ID            Lock service to prevent deletion
   --unlock ID          Unlock service
+  --add-domain ID      Add custom domains (requires --domains)
+  --remove-domain ID   Remove custom domains (requires --domains)
+  --set-domains ID     Replace all custom domains (requires --domains)
+  --domains DOMAINS    Custom domains (comma-separated)
   --redeploy ID        Redeploy service (re-run bootstrap; optional --bootstrap CMD)
   --resize ID          Resize service (requires --vcpu or -v)
   --set-unfreeze-on-demand ID true|false  Enable/disable unfreeze-on-demand

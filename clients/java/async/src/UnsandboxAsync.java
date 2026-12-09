@@ -4335,6 +4335,7 @@ public class UnsandboxAsync {
         System.out.println("  --list, -l            List all services");
         System.out.println("  --name NAME           Service name (creates new)");
         System.out.println("  --ports PORTS         Comma-separated ports");
+        System.out.println("  --domains DOMAINS     Comma-separated custom domains");
         System.out.println("  --bootstrap CMD       Bootstrap command");
         System.out.println("  --bootstrap-file FILE Upload local file as bootstrap script");
         System.out.println("  --type TYPE           Service type (minecraft/mumble/teamspeak/source/tcp/udp)");
@@ -4356,6 +4357,9 @@ public class UnsandboxAsync {
         System.out.println("  --dump-file FILE      File to save bootstrap (with --dump-bootstrap)");
         System.out.println("  --redeploy ID         Re-run bootstrap");
         System.out.println("  --resize ID           Resize (with -v/--vcpu N, 1-8)");
+        System.out.println("  --add-domain ID       Add domains (requires --domains)");
+        System.out.println("  --remove-domain ID    Remove domains (requires --domains)");
+        System.out.println("  --set-domains ID      Replace all domains (requires --domains)");
         System.out.println("  --snapshot ID         Create snapshot");
         System.out.println();
         System.out.println("Service Env Subcommand:");
@@ -5207,28 +5211,25 @@ public class UnsandboxAsync {
                 domains = args.get(++i);
                 i++;
             } else if (arg.equals("--set-domains")) {
-                if (i + 2 >= args.size()) {
-                    System.err.println("Error: --set-domains requires ID and domains");
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --set-domains requires an ID");
                     System.exit(2);
                 }
                 setDomainsId = args.get(++i);
-                domains = args.get(++i);
                 i++;
             } else if (arg.equals("--add-domain")) {
-                if (i + 2 >= args.size()) {
-                    System.err.println("Error: --add-domain requires ID and domain");
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --add-domain requires an ID");
                     System.exit(2);
                 }
                 addDomainId = args.get(++i);
-                domains = args.get(++i);
                 i++;
             } else if (arg.equals("--remove-domain")) {
-                if (i + 2 >= args.size()) {
-                    System.err.println("Error: --remove-domain requires ID and domain");
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --remove-domain requires an ID");
                     System.exit(2);
                 }
                 removeDomainId = args.get(++i);
-                domains = args.get(++i);
                 i++;
             } else {
                 i++;
@@ -5242,11 +5243,21 @@ public class UnsandboxAsync {
             Map<String, Object> service = getService(infoId, publicKey, secretKey).get();
             printMap(service);
         } else if (setDomainsId != null || addDomainId != null || removeDomainId != null) {
-            String domainsTargetId = setDomainsId != null ? setDomainsId
-                : (addDomainId != null ? addDomainId : removeDomainId);
+            String domainsTargetId = addDomainId != null ? addDomainId
+                : (removeDomainId != null ? removeDomainId : setDomainsId);
+            String flag = addDomainId != null ? "--add-domain"
+                : (removeDomainId != null ? "--remove-domain" : "--set-domains");
             String action = addDomainId != null ? "add"
                 : (removeDomainId != null ? "remove" : "custom_domains");
+            if (domains == null) {
+                System.err.println("Error: --domains required with " + flag);
+                System.exit(2);
+            }
             List<String> domainList = parseDomainList(domains);
+            if (!action.equals("custom_domains") && domainList.isEmpty()) {
+                System.err.println("Error: --domains requires at least one domain with " + flag);
+                System.exit(2);
+            }
             Map<String, Object> result = updateServiceDomains(domainsTargetId, domainList, action, publicKey, secretKey).get();
             System.out.println("Service domains updated:");
             printMap(result);

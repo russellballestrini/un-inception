@@ -1123,6 +1123,22 @@ namespace eval Un {
         return [api_request_with_sudo "/services/[path_id $service_id]/unlock" "POST" "\{\}" $public_key $secret_key]
     }
 
+    proc service_update_domains {service_id domains {action "custom_domains"} {public_key ""} {secret_key ""}} {
+        if {$action ni {custom_domains add remove}} {
+            set_error "Invalid domains action '$action': must be custom_domains, add, or remove"
+            error "Invalid domains action '$action': must be custom_domains, add, or remove"
+        }
+        set domain_items {}
+        foreach d $domains {
+            set d [string trim $d]
+            if {$d ne ""} {
+                lappend domain_items [::json::write string $d]
+            }
+        }
+        set body "\{\"$action\":\[[join $domain_items ,]\]\}"
+        return [api_request_json "/services/[path_id $service_id]/domains" "PUT" $body $public_key $secret_key]
+    }
+
     proc service_set_unfreeze_on_demand {service_id enabled {public_key ""} {secret_key ""}} {
         # Spliced into JSON unquoted: only a literal boolean may pass.
         if {$enabled ne "true" && $enabled ne "false"} {
@@ -2046,6 +2062,7 @@ Requires a partner API key with log access enabled."
         set name ""
         set ports ""
         set domains ""
+        set domains_set 0
         set service_type ""
         set bootstrap ""
         set bootstrap_file ""
@@ -2078,6 +2095,36 @@ Requires a partner API key with log access enabled."
                 --unfreeze { set action "unfreeze"; incr i; set target [require_arg $args $i $arg] }
                 --lock { set action "lock"; incr i; set target [require_arg $args $i $arg] }
                 --unlock { set action "unlock"; incr i; set target [require_arg $args $i $arg] }
+                --add-domain {
+                    incr i
+                    set id [require_arg $args $i $arg]
+                    if {$id eq "" || [string index $id 0] eq "-"} {
+                        puts stderr "${RED}Error: --add-domain requires a service ID${RESET}"
+                        exit 1
+                    }
+                    set action "add-domain"
+                    set target $id
+                }
+                --remove-domain {
+                    incr i
+                    set id [require_arg $args $i $arg]
+                    if {$id eq "" || [string index $id 0] eq "-"} {
+                        puts stderr "${RED}Error: --remove-domain requires a service ID${RESET}"
+                        exit 1
+                    }
+                    set action "remove-domain"
+                    set target $id
+                }
+                --set-domains {
+                    incr i
+                    set id [require_arg $args $i $arg]
+                    if {$id eq "" || [string index $id 0] eq "-"} {
+                        puts stderr "${RED}Error: --set-domains requires a service ID${RESET}"
+                        exit 1
+                    }
+                    set action "set-domains"
+                    set target $id
+                }
                 --logs { set action "logs"; incr i; set target [require_arg $args $i $arg] }
                 --tail { set action "tail"; incr i; set target [require_arg $args $i $arg] }
                 --execute {
@@ -2176,7 +2223,7 @@ Requires a partner API key with log access enabled."
                 }
                 --name { incr i; set name [require_arg $args $i $arg] }
                 --ports { incr i; set ports [require_arg $args $i $arg] }
-                --domains { incr i; set domains [require_arg $args $i $arg] }
+                --domains { incr i; set domains [require_arg $args $i $arg]; set domains_set 1 }
                 --type { incr i; set service_type [require_arg $args $i $arg] }
                 --bootstrap { incr i; set bootstrap [require_arg $args $i $arg] }
                 --bootstrap-file { incr i; set bootstrap_file [require_arg $args $i $arg] }
@@ -2265,6 +2312,62 @@ Requires a partner API key with log access enabled."
             unlock {
                 service_unlock $target
                 puts "${GREEN}Service unlocked: $target${RESET}"
+            }
+            add-domain {
+                if {!$domains_set} {
+                    puts stderr "${RED}Error: --domains required with --add-domain${RESET}"
+                    exit 1
+                }
+                set dom_list {}
+                foreach d [split $domains ","] {
+                    set d [string trim $d]
+                    if {$d ne ""} { lappend dom_list $d }
+                }
+                if {[llength $dom_list] == 0} {
+                    puts stderr "${RED}Error: --domains must specify at least one domain with --add-domain${RESET}"
+                    exit 1
+                }
+                set result [service_update_domains $target $dom_list "add"]
+                puts "${GREEN}Domains added to $target${RESET}"
+                if {![catch {dict exists $result custom_domains} has] && $has} {
+                    puts "Domains: [join [dict get $result custom_domains] {, }]"
+                }
+            }
+            remove-domain {
+                if {!$domains_set} {
+                    puts stderr "${RED}Error: --domains required with --remove-domain${RESET}"
+                    exit 1
+                }
+                set dom_list {}
+                foreach d [split $domains ","] {
+                    set d [string trim $d]
+                    if {$d ne ""} { lappend dom_list $d }
+                }
+                if {[llength $dom_list] == 0} {
+                    puts stderr "${RED}Error: --domains must specify at least one domain with --remove-domain${RESET}"
+                    exit 1
+                }
+                set result [service_update_domains $target $dom_list "remove"]
+                puts "${GREEN}Domains removed from $target${RESET}"
+                if {![catch {dict exists $result custom_domains} has] && $has} {
+                    puts "Domains: [join [dict get $result custom_domains] {, }]"
+                }
+            }
+            set-domains {
+                if {!$domains_set} {
+                    puts stderr "${RED}Error: --domains required with --set-domains${RESET}"
+                    exit 1
+                }
+                set dom_list {}
+                foreach d [split $domains ","] {
+                    set d [string trim $d]
+                    if {$d ne ""} { lappend dom_list $d }
+                }
+                set result [service_update_domains $target $dom_list "custom_domains"]
+                puts "${GREEN}Domains set for $target${RESET}"
+                if {![catch {dict exists $result custom_domains} has] && $has} {
+                    puts "Domains: [join [dict get $result custom_domains] {, }]"
+                }
             }
             logs {
                 set result [service_logs $target]
@@ -2394,7 +2497,7 @@ Requires a partner API key with log access enabled."
                     puts "${GREEN}Service created${RESET}"
                     puts $result
                 } else {
-                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--logs ID|--tail ID|--redeploy ID \[--bootstrap CMD\] \[--bootstrap-file FILE\] \[-f FILE\]|--execute ID CMD|--dump-bootstrap ID \[FILE\] \[--dump-file FILE\]|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--vcpu N\] \[-n MODE\] \[--unfreeze-on-demand\] \[-f FILE\] \[-e KEY=VAL\] \[--env-file FILE\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
+                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--add-domain ID --domains D|--remove-domain ID --domains D|--set-domains ID --domains D|--logs ID|--tail ID|--redeploy ID \[--bootstrap CMD\] \[--bootstrap-file FILE\] \[-f FILE\]|--execute ID CMD|--dump-bootstrap ID \[FILE\] \[--dump-file FILE\]|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--vcpu N\] \[-n MODE\] \[--unfreeze-on-demand\] \[-f FILE\] \[-e KEY=VAL\] \[--env-file FILE\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
                     exit 1
                 }
             }
@@ -2787,6 +2890,10 @@ Commands:
   image         Manage images
 
 Service options:
+  --add-domain ID             Add custom domains (requires --domains)
+  --remove-domain ID          Remove custom domains (requires --domains)
+  --set-domains ID            Replace all custom domains (requires --domains)
+  --domains DOMAINS           Custom domains (comma-separated)
   --logs ID                   Get all service logs
   --tail ID                   Get last 9000 lines of service logs
   --dump-bootstrap ID [FILE]  Dump bootstrap script from service

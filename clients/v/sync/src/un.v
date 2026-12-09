@@ -1617,10 +1617,28 @@ fn cmd_session(list bool, kill string, freeze string, unfreeze string, boost str
 	println(exec_curl_body(cmd, json))
 }
 
-fn cmd_service(name string, ports string, service_type string, bootstrap string, bootstrap_file string, list bool, info string, logs string, tail string, sleep string, wake string, destroy string, lock_id string, unlock_id string, resize string, redeploy string, execute string, command string, dump_bootstrap string, dump_file string, network string, vcpu int, target_os string, input_files []string, input_files_path []string, svc_envs []string, svc_env_file string, unfreeze_on_demand bool, set_unfreeze_on_demand_id string, set_unfreeze_on_demand_enabled string, api_key string, domains string) {
+fn update_service_domains(service_id string, action string, domains string, pub_key string, secret_key string) string {
+	if action != 'custom_domains' && action != 'add' && action != 'remove' {
+		eprintln('${red}Error: invalid domain action \'${action}\' (allowed: custom_domains, add, remove)${reset}')
+		exit(1)
+	}
+	require_path_ids([service_id])
+	items := json_domains(domains)
+	if (action == 'add' || action == 'remove') && items == '' {
+		eprintln('${red}Error: --domains must contain at least one domain${reset}')
+		exit(1)
+	}
+	json := '{"${action}":[${items}]}'
+	endpoint := '/services/${service_id}/domains'
+	sig_prefix := signed_shell_prefix('PUT', endpoint, json, secret_key)
+	cmd := sig_prefix + curl_base('PUT', endpoint, pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
+	return exec_curl_body(cmd, json)
+}
+
+fn cmd_service(name string, ports string, service_type string, bootstrap string, bootstrap_file string, list bool, info string, logs string, tail string, sleep string, wake string, destroy string, lock_id string, unlock_id string, resize string, redeploy string, execute string, command string, dump_bootstrap string, dump_file string, network string, vcpu int, target_os string, input_files []string, input_files_path []string, svc_envs []string, svc_env_file string, unfreeze_on_demand bool, set_unfreeze_on_demand_id string, set_unfreeze_on_demand_enabled string, api_key string, domains string, add_domain_id string, remove_domain_id string, set_domains_id string, domains_set bool) {
 	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
-	require_path_ids([info, logs, tail, sleep, wake, destroy, lock_id, unlock_id, resize, redeploy, execute,
+	require_path_ids([info, logs, tail, sleep, wake, destroy, lock_id, unlock_id, add_domain_id, remove_domain_id, set_domains_id, resize, redeploy, execute,
 		dump_bootstrap, set_unfreeze_on_demand_id])
 
 	if list {
@@ -1696,6 +1714,39 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 			eprintln('${red}Error: Failed to unlock service${reset}')
 			exit(1)
 		}
+		return
+	}
+
+	if add_domain_id != '' {
+		if !domains_set {
+			eprintln('${red}Error: --domains required with --add-domain${reset}')
+			exit(1)
+		}
+		result := update_service_domains(add_domain_id, 'add', domains, pub_key, secret_key)
+		println('${green}Custom domains updated${reset}')
+		println(result)
+		return
+	}
+
+	if remove_domain_id != '' {
+		if !domains_set {
+			eprintln('${red}Error: --domains required with --remove-domain${reset}')
+			exit(1)
+		}
+		result := update_service_domains(remove_domain_id, 'remove', domains, pub_key, secret_key)
+		println('${green}Custom domains updated${reset}')
+		println(result)
+		return
+	}
+
+	if set_domains_id != '' {
+		if !domains_set {
+			eprintln('${red}Error: --domains required with --set-domains${reset}')
+			exit(1)
+		}
+		result := update_service_domains(set_domains_id, 'custom_domains', domains, pub_key, secret_key)
+		println('${green}Custom domains updated${reset}')
+		println(result)
 		return
 	}
 
@@ -3311,6 +3362,11 @@ fn main() {
 		eprintln('  service env export <id>   Export vault contents')
 		eprintln('  service env delete <id>   Delete vault')
 		eprintln('')
+		eprintln('Service domain commands:')
+		eprintln('  service --add-domain ID --domains D     Add custom domains')
+		eprintln('  service --remove-domain ID --domains D  Remove custom domains')
+		eprintln('  service --set-domains ID --domains D    Replace all custom domains')
+		eprintln('')
 		eprintln('Image commands:')
 		eprintln('  image --list              List all images')
 		eprintln('  image --owned             List images we own')
@@ -3538,6 +3594,10 @@ fn main() {
 		mut set_unfreeze_on_demand_id := ''
 		mut set_unfreeze_on_demand_enabled := ''
 		mut domains := ''
+		mut domains_set := false
+		mut add_domain_id := ''
+		mut remove_domain_id := ''
+		mut set_domains_id := ''
 		mut snapshot_id := ''
 		mut snapshot_name := ''
 		mut hot := false
@@ -3547,6 +3607,7 @@ fn main() {
 			match args[i] {
 				'--domains' {
 					domains = require_arg(args, i, '--domains')
+					domains_set = true
 					i++
 				}
 				'env' {
@@ -3610,6 +3671,30 @@ fn main() {
 				}
 				'--unlock' {
 					unlock_id = require_arg(args, i, '--unlock')
+					i++
+				}
+				'--add-domain' {
+					add_domain_id = require_arg(args, i, '--add-domain')
+					if add_domain_id == '' {
+						eprintln('${red}Error: --add-domain requires a service ID${reset}')
+						exit(1)
+					}
+					i++
+				}
+				'--remove-domain' {
+					remove_domain_id = require_arg(args, i, '--remove-domain')
+					if remove_domain_id == '' {
+						eprintln('${red}Error: --remove-domain requires a service ID${reset}')
+						exit(1)
+					}
+					i++
+				}
+				'--set-domains' {
+					set_domains_id = require_arg(args, i, '--set-domains')
+					if set_domains_id == '' {
+						eprintln('${red}Error: --set-domains requires a service ID${reset}')
+						exit(1)
+					}
 					i++
 				}
 				'--resize' {
@@ -3735,7 +3820,7 @@ fn main() {
 		}
 
 		cmd_service(name, ports, service_type, bootstrap, bootstrap_file, list, info, logs, tail, sleep, wake, destroy, lock_id, unlock_id, resize, redeploy, execute, command, dump_bootstrap, dump_file, network,
-			vcpu, target_os, input_files, input_files_path, svc_envs, svc_env_file, unfreeze_on_demand, set_unfreeze_on_demand_id, set_unfreeze_on_demand_enabled, api_key, domains)
+			vcpu, target_os, input_files, input_files_path, svc_envs, svc_env_file, unfreeze_on_demand, set_unfreeze_on_demand_id, set_unfreeze_on_demand_enabled, api_key, domains, add_domain_id, remove_domain_id, set_domains_id, domains_set)
 		return
 	}
 

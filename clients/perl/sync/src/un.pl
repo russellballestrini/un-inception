@@ -744,6 +744,18 @@ sub service_unlock {
     return api_request_with_sudo('POST', "/services/$service_id/unlock", {}, %opts);
 }
 
+sub service_update_domains {
+    my ($service_id, $domains, $action, %opts) = @_;
+    $action = 'custom_domains' unless defined $action && $action ne '';
+    unless ($action eq 'custom_domains' || $action eq 'add' || $action eq 'remove') {
+        set_error("Invalid domains action: $action");
+        return undef;
+    }
+    _seg($service_id) or return undef;
+    my @list = ref($domains) eq 'ARRAY' ? @$domains : ();
+    return api_request('PUT', "/services/$service_id/domains", { $action => \@list }, %opts);
+}
+
 sub service_set_unfreeze_on_demand {
     my ($service_id, $enabled, %opts) = @_;
     _seg($service_id) or return undef;
@@ -1681,6 +1693,62 @@ sub cmd_service {
         return;
     }
 
+    if ($options->{add_domain}) {
+        unless (defined $options->{domains}) {
+            print STDERR "${RED}Error: --domains required with --add-domain${RESET}\n";
+            exit 1;
+        }
+        my @domains = grep { $_ ne '' } map { s/^\s+|\s+$//gr } split(/,/, $options->{domains});
+        unless (@domains) {
+            print STDERR "${RED}Error: --domains must specify at least one domain with --add-domain${RESET}\n";
+            exit 1;
+        }
+        my $result = Un::service_update_domains($options->{add_domain}, \@domains, 'add');
+        unless (defined $result) {
+            print STDERR "${RED}Error: " . (Un::last_error() || 'add-domain failed') . "${RESET}\n";
+            exit 1;
+        }
+        print "${GREEN}Domains added to $options->{add_domain}${RESET}\n";
+        print "Domains: " . join(', ', @{$result->{custom_domains} || []}) . "\n";
+        return;
+    }
+
+    if ($options->{remove_domain}) {
+        unless (defined $options->{domains}) {
+            print STDERR "${RED}Error: --domains required with --remove-domain${RESET}\n";
+            exit 1;
+        }
+        my @domains = grep { $_ ne '' } map { s/^\s+|\s+$//gr } split(/,/, $options->{domains});
+        unless (@domains) {
+            print STDERR "${RED}Error: --domains must specify at least one domain with --remove-domain${RESET}\n";
+            exit 1;
+        }
+        my $result = Un::service_update_domains($options->{remove_domain}, \@domains, 'remove');
+        unless (defined $result) {
+            print STDERR "${RED}Error: " . (Un::last_error() || 'remove-domain failed') . "${RESET}\n";
+            exit 1;
+        }
+        print "${GREEN}Domains removed from $options->{remove_domain}${RESET}\n";
+        print "Domains: " . join(', ', @{$result->{custom_domains} || []}) . "\n";
+        return;
+    }
+
+    if ($options->{set_domains}) {
+        unless (defined $options->{domains}) {
+            print STDERR "${RED}Error: --domains required with --set-domains${RESET}\n";
+            exit 1;
+        }
+        my @domains = grep { $_ ne '' } map { s/^\s+|\s+$//gr } split(/,/, $options->{domains});
+        my $result = Un::service_update_domains($options->{set_domains}, \@domains, 'custom_domains');
+        unless (defined $result) {
+            print STDERR "${RED}Error: " . (Un::last_error() || 'set-domains failed') . "${RESET}\n";
+            exit 1;
+        }
+        print "${GREEN}Domains set for $options->{set_domains}${RESET}\n";
+        print "Domains: " . join(', ', @{$result->{custom_domains} || []}) . "\n";
+        return;
+    }
+
     if ($options->{destroy}) {
         Un::service_destroy($options->{destroy});
         print "${GREEN}Service destroyed: $options->{destroy}${RESET}\n";
@@ -1808,8 +1876,9 @@ sub cmd_service {
         if (defined $options->{ports}) {
             $opts{ports} = parse_ports_csv($options->{ports});
         }
-        if ($options->{domains}) {
-            $opts{domains} = [split(',', $options->{domains})];
+        if (defined $options->{domains}) {
+            my @d = grep { $_ ne '' } map { s/^\s+|\s+$//gr } split(/,/, $options->{domains});
+            $opts{domains} = \@d if @d;
         }
         $opts{service_type} = $options->{type} if $options->{type};
         $opts{bootstrap} = $options->{bootstrap} if $options->{bootstrap};
@@ -2469,6 +2538,10 @@ Service options:
   --destroy ID      Destroy service
   --resize ID       Resize (with -v)
   --redeploy ID     Redeploy service
+  --add-domain ID     Add custom domains (requires --domains)
+  --remove-domain ID  Remove custom domains (requires --domains)
+  --set-domains ID    Replace all custom domains (requires --domains)
+  --domains DOMAINS   Custom domains (comma-separated)
   --execute ID      Execute command (with --command)
   --dump-bootstrap ID [FILE]  Dump bootstrap script from service
   --dump-file FILE            Output file path for --dump-bootstrap
@@ -2611,6 +2684,27 @@ sub main {
             $options{resize} = $require_arg->($arg);
         } elsif ($arg eq '--redeploy') {
             $options{redeploy} = $require_arg->($arg);
+        } elsif ($arg eq '--add-domain') {
+            my $id = $require_arg->($arg);
+            if ($id eq '' || $id =~ /^-/) {
+                print STDERR "${RED}Error: --add-domain requires a service ID${RESET}\n";
+                exit 1;
+            }
+            $options{add_domain} = $id;
+        } elsif ($arg eq '--remove-domain') {
+            my $id = $require_arg->($arg);
+            if ($id eq '' || $id =~ /^-/) {
+                print STDERR "${RED}Error: --remove-domain requires a service ID${RESET}\n";
+                exit 1;
+            }
+            $options{remove_domain} = $id;
+        } elsif ($arg eq '--set-domains') {
+            my $id = $require_arg->($arg);
+            if ($id eq '' || $id =~ /^-/) {
+                print STDERR "${RED}Error: --set-domains requires a service ID${RESET}\n";
+                exit 1;
+            }
+            $options{set_domains} = $id;
         } elsif ($arg eq '--logs') {
             $options{logs} = $require_arg->($arg);
         } elsif ($arg eq '--tail') {

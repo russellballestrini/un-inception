@@ -6479,20 +6479,10 @@ static int update_service_domains(const UnsandboxCredentials *creds, const char 
         fprintf(stderr, "Error: invalid service id (allowed: A-Z a-z 0-9 . _ -)\n");
         return 1;
     }
-    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
-    if (!curl) return 1;
-
-    struct ResponseBuffer response = {0};
-    if (!response_buffer_init(&response)) {
-        curl_easy_cleanup(curl);
-        return 1;
-    }
-
-    char url[1024];
-    char path[256];
-    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/domains", service_id) != 0) {
-        curl_easy_cleanup(curl);
-        free(response.data);
+    if (!action || (strcmp(action, "custom_domains") != 0 &&
+                    strcmp(action, "add") != 0 &&
+                    strcmp(action, "remove") != 0)) {
+        fprintf(stderr, "Error: invalid domain action (allowed: custom_domains, add, remove)\n");
         return 1;
     }
 
@@ -6503,30 +6493,61 @@ static int update_service_domains(const UnsandboxCredentials *creds, const char 
     jb_append_escaped_str(&jb, action);
     jb_append_raw(&jb, ":[");
 
-    char *domains_copy = strdup(domains);
+    int domain_count = 0;
+    char *domains_copy = strdup(domains ? domains : "");
     if (!domains_copy) {
         jb.error = 1;
     } else {
         char *tsave = NULL;
         char *token = strtok_r(domains_copy, ",", &tsave);
-        int first = 1;
         while (token) {
-            while (*token == ' ') token++;
+            while (*token == ' ' || *token == '\t' || *token == '\r' || *token == '\n') token++;
             size_t tlen = strlen(token);
-            while (tlen > 0 && token[tlen - 1] == ' ') token[--tlen] = '\0';
-            if (!first) jb_append_char(&jb, ',');
-            jb_append_escaped_str(&jb, token);
-            first = 0;
+            while (tlen > 0 && (token[tlen - 1] == ' ' || token[tlen - 1] == '\t' ||
+                                token[tlen - 1] == '\r' || token[tlen - 1] == '\n')) {
+                token[--tlen] = '\0';
+            }
+            if (tlen > 0) {
+                if (domain_count > 0) jb_append_char(&jb, ',');
+                jb_append_escaped_str(&jb, token);
+                domain_count++;
+            }
             token = strtok_r(NULL, ",", &tsave);
         }
         free(domains_copy);
     }
     jb_append_raw(&jb, "]}");
 
+    if (domain_count == 0 && strcmp(action, "custom_domains") != 0) {
+        free(jb_finish(&jb));
+        fprintf(stderr, "Error: --domains must contain at least one domain for %s\n", action);
+        return 1;
+    }
+
     char *payload = jb_finish(&jb);
     if (!payload) {
+        return 1;
+    }
+
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
+    if (!curl) {
+        free(payload);
+        return 1;
+    }
+
+    struct ResponseBuffer response = {0};
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        free(payload);
+        return 1;
+    }
+
+    char url[1024];
+    char path[256];
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/domains", service_id) != 0) {
         curl_easy_cleanup(curl);
         free(response.data);
+        free(payload);
         return 1;
     }
 
@@ -11008,6 +11029,9 @@ void print_usage(const char *prog) {
     fprintf(stderr, "  --destroy ID       Destroy a service\n");
     fprintf(stderr, "  --lock ID          Lock a service to prevent deletion\n");
     fprintf(stderr, "  --unlock ID        Unlock a service to allow deletion\n");
+    fprintf(stderr, "  --add-domain ID    Add custom domains to a service (requires --domains)\n");
+    fprintf(stderr, "  --remove-domain ID Remove custom domains from a service (requires --domains)\n");
+    fprintf(stderr, "  --set-domains ID   Replace all custom domains on a service (requires --domains)\n");
     fprintf(stderr, "  --set-unfreeze-on-demand ID true|false  Set auto-unfreeze on HTTP request\n");
     fprintf(stderr, "  --auto-unfreeze ID     Enable auto-unfreeze on HTTP request\n");
     fprintf(stderr, "  --no-auto-unfreeze ID  Disable auto-unfreeze on HTTP request\n");
@@ -15397,7 +15421,13 @@ int main(int argc, char *argv[]) {
             } else if (strcmp(argv[i], "--ports") == 0 && i + 1 < argc) {
                 i++;
                 service_ports = argv[i];
-            } else if (strcmp(argv[i], "--domains") == 0 && i + 1 < argc) {
+            } else if (strcmp(argv[i], "--domains") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: --domains requires a value\n");
+                    cli_free_input_files(service_input_files, &service_input_file_count);
+                    free(service_env_content);
+                    return 1;
+                }
                 i++;
                 service_domains = argv[i];
             } else if (strcmp(argv[i], "--type") == 0 && i + 1 < argc) {
@@ -15527,15 +15557,33 @@ int main(int argc, char *argv[]) {
                 do_unlock = 1;
                 i++;
                 service_id = argv[i];
-            } else if (strcmp(argv[i], "--add-domain") == 0 && i + 1 < argc) {
+            } else if (strcmp(argv[i], "--add-domain") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: --add-domain requires a service ID\n");
+                    cli_free_input_files(service_input_files, &service_input_file_count);
+                    free(service_env_content);
+                    return 1;
+                }
                 do_add_domain = 1;
                 i++;
                 service_id = argv[i];
-            } else if (strcmp(argv[i], "--remove-domain") == 0 && i + 1 < argc) {
+            } else if (strcmp(argv[i], "--remove-domain") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: --remove-domain requires a service ID\n");
+                    cli_free_input_files(service_input_files, &service_input_file_count);
+                    free(service_env_content);
+                    return 1;
+                }
                 do_remove_domain = 1;
                 i++;
                 service_id = argv[i];
-            } else if (strcmp(argv[i], "--set-domains") == 0 && i + 1 < argc) {
+            } else if (strcmp(argv[i], "--set-domains") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: --set-domains requires a service ID\n");
+                    cli_free_input_files(service_input_files, &service_input_file_count);
+                    free(service_env_content);
+                    return 1;
+                }
                 do_set_domains = 1;
                 i++;
                 service_id = argv[i];
@@ -15857,6 +15905,8 @@ int main(int argc, char *argv[]) {
         } else if (do_add_domain) {
             if (!service_domains) {
                 fprintf(stderr, "Error: --domains required with --add-domain\n");
+                cli_free_input_files(service_input_files, &service_input_file_count);
+                free(service_env_content);
                 curl_global_cleanup();
                 free_credentials(creds);
                 return 2;
@@ -15865,6 +15915,8 @@ int main(int argc, char *argv[]) {
         } else if (do_remove_domain) {
             if (!service_domains) {
                 fprintf(stderr, "Error: --domains required with --remove-domain\n");
+                cli_free_input_files(service_input_files, &service_input_file_count);
+                free(service_env_content);
                 curl_global_cleanup();
                 free_credentials(creds);
                 return 2;
@@ -15873,6 +15925,8 @@ int main(int argc, char *argv[]) {
         } else if (do_set_domains) {
             if (!service_domains) {
                 fprintf(stderr, "Error: --domains required with --set-domains\n");
+                cli_free_input_files(service_input_files, &service_input_file_count);
+                free(service_env_content);
                 curl_global_cleanup();
                 free_credentials(creds);
                 return 2;

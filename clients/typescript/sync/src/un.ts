@@ -309,6 +309,9 @@ interface Args {
   name: string | null;
   ports: string | null;
   domains: string | null;
+  addDomain: string | null;
+  removeDomain: string | null;
+  setDomains: string | null;
   type: string | null;
   bootstrap: string | null;
   bootstrapFile: string | null;
@@ -1301,6 +1304,15 @@ export async function serviceUnlock(serviceId: string, publicKey: string | null 
   return apiRequestWithSudo(`/services/${validatePathSegment(serviceId)}/unlock`, "POST", {}, keys);
 }
 
+export async function updateServiceDomains(serviceId: string, domains: string[], action: string = 'custom_domains', publicKey: string | null = null, secretKey: string | null = null, account: number | null = null): Promise<any> {
+  const key = action || 'custom_domains';
+  if (key !== 'custom_domains' && key !== 'add' && key !== 'remove') {
+    throw new Error('action must be custom_domains, add, or remove');
+  }
+  const keys = getApiKeys(publicKey, secretKey, account);
+  return apiRequest(`/services/${validatePathSegment(serviceId)}/domains`, "PUT", { [key]: Array.isArray(domains) ? domains : [] }, keys);
+}
+
 async function cmdService(args: Args): Promise<void> {
   const keys = getApiKeys(args.publicKey, args.apiKey, args.account);
 
@@ -1384,6 +1396,28 @@ async function cmdService(args: Args): Promise<void> {
     const payload = { vcpu: args.vcpu };
     await apiRequest(`/services/${validatePathSegment(args.resize)}`, "PATCH", payload, keys);
     console.log(`${GREEN}Service resized to ${args.vcpu} vCPU, ${args.vcpu * 2}GB RAM${RESET}`);
+    return;
+  }
+
+  if (args.addDomain !== null || args.removeDomain !== null || args.setDomains !== null) {
+    const targetId = args.addDomain !== null ? args.addDomain
+      : (args.removeDomain !== null ? args.removeDomain : args.setDomains!);
+    const flag = args.addDomain !== null ? '--add-domain'
+      : (args.removeDomain !== null ? '--remove-domain' : '--set-domains');
+    const action = args.addDomain !== null ? 'add'
+      : (args.removeDomain !== null ? 'remove' : 'custom_domains');
+    if (args.domains === null) {
+      console.error(`${RED}Error: --domains required with ${flag}${RESET}`);
+      process.exit(1);
+    }
+    const domainList = args.domains.split(',').map((d) => d.trim()).filter((d) => d.length > 0);
+    if (action !== 'custom_domains' && domainList.length === 0) {
+      console.error(`${RED}Error: --domains requires at least one domain with ${flag}${RESET}`);
+      process.exit(1);
+    }
+    const result = await apiRequest(`/services/${validatePathSegment(targetId)}/domains`, "PUT", { [action]: domainList }, keys);
+    console.log(`${GREEN}Service domains updated: ${targetId}${RESET}`);
+    console.log(JSON.stringify(result, null, 2));
     return;
   }
 
@@ -2636,6 +2670,9 @@ function parseArgs(argv: string[]): Args {
     name: null,
     ports: null,
     domains: null,
+    addDomain: null,
+    removeDomain: null,
+    setDomains: null,
     type: null,
     bootstrap: null,
     bootstrapFile: null,
@@ -2910,6 +2947,15 @@ function parseArgs(argv: string[]): Args {
     } else if (arg === '--resize') {
       args.resize = requireArg(argv, i++, arg);
       i++;
+    } else if (arg === '--add-domain') {
+      args.addDomain = requireArg(argv, i++, arg);
+      i++;
+    } else if (arg === '--remove-domain') {
+      args.removeDomain = requireArg(argv, i++, arg);
+      i++;
+    } else if (arg === '--set-domains') {
+      args.setDomains = requireArg(argv, i++, arg);
+      i++;
     } else if (arg === '--execute') {
       args.execute = requireArg(argv, i++, arg);
       i++;
@@ -3107,6 +3153,9 @@ Service options:
   --lock ID        Lock service to prevent deletion
   --unlock ID      Unlock service
   --resize ID      Resize service (requires -v)
+  --add-domain ID  Add custom domains (requires --domains)
+  --remove-domain ID  Remove custom domains (requires --domains)
+  --set-domains ID Replace all custom domains (requires --domains)
   --redeploy ID    Re-run bootstrap (with optional --bootstrap, --bootstrap-file, -f)
   --execute ID     Execute command in service
   --command CMD    Command to execute (with --execute)

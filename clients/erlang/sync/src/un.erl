@@ -1220,7 +1220,7 @@ dispatch([]) ->
     io:format("  --account N    Use accounts.csv row N (bypasses env vars)~n"),
     io:format("  --os OS        Target OS: linux (default) or freebsd (execute, session, service)~n"),
     io:format("Session options: --list, --kill ID, --freeze ID, --unfreeze ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --tmux, --screen, --snapshot ID, --restore ID~n"),
-    io:format("Service options: --list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID, --lock ID, --unlock ID, --dump-bootstrap ID [FILE], --dump-file FILE, --name NAME~n"),
+    io:format("Service options: --list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID, --lock ID, --unlock ID, --add-domain ID --domains DOMAINS, --remove-domain ID --domains DOMAINS, --set-domains ID --domains DOMAINS, --dump-bootstrap ID [FILE], --dump-file FILE, --name NAME~n"),
     io:format("Snapshot options: --list, --info ID, --delete ID, --restore ID, --lock ID, --unlock ID, --clone ID --type TYPE~n"),
     halt(1);
 
@@ -1830,6 +1830,15 @@ service_command(["--set-unfreeze-on-demand" | _]) ->
     io:format(standard_error, "\033[31mError: --set-unfreeze-on-demand requires <service_id> <true|false>\033[0m~n", []),
     halt(1);
 
+service_command(["--add-domain" | _] = Args) ->
+    cli_service_domains_update(Args, "--add-domain", "add");
+
+service_command(["--remove-domain" | _] = Args) ->
+    cli_service_domains_update(Args, "--remove-domain", "remove");
+
+service_command(["--set-domains" | _] = Args) ->
+    cli_service_domains_update(Args, "--set-domains", "custom_domains");
+
 service_command(["--execute", ServiceId, "--command", Command | _]) ->
     ApiKey = get_api_key(),
     Json = "{\"command\":\"" ++ escape_json(Command) ++ "\"}",
@@ -1990,78 +1999,90 @@ service_command(["env" | _]) ->
     halt(1);
 
 service_command(Args) ->
-    case get_service_name(Args) of
-        undefined ->
-            io:format("Error: --name required to create service~n"),
-            halt(1);
-        Name ->
-            ApiKey = get_api_key(),
-            Ports = get_service_ports(Args),
-            Bootstrap = get_service_bootstrap(Args),
-            BootstrapFile = get_service_bootstrap_file(Args),
-            Network = get_network_opt(Args),
-            Vcpu = get_vcpu_opt(Args),
-            Type = get_service_type(Args),
-            InputFiles = get_input_files(Args),
-            EnvVars = get_env_vars(Args),
-            EnvFile = get_env_file(Args),
-            PortsJson = case Ports of
-                undefined -> "";
-                P -> ",\"ports\":[" ++ ports_json_list(P) ++ "]"
-            end,
-            BootstrapJson = case Bootstrap of
-                undefined -> "";
-                B -> ",\"bootstrap\":\"" ++ escape_json(B) ++ "\""
-            end,
-            BootstrapContentJson = case BootstrapFile of
-                undefined -> "";
-                BF ->
-                    case file:read_file(BF) of
-                        {ok, ContentBin} ->
-                            Content = binary_to_list(ContentBin),
-                            ",\"bootstrap_content\":\"" ++ escape_json(Content) ++ "\"";
-                        {error, _} ->
-                            io:format(standard_error, "\033[31mError: Bootstrap file not found: ~s\033[0m~n", [BF]),
-                            halt(1)
-                    end
-            end,
-            NetworkJson = case Network of
-                undefined -> "";
-                N -> ",\"network_mode\":\"" ++ escape_json(N) ++ "\""
-            end,
-            VcpuJson = case Vcpu of
-                undefined -> "";
-                V -> ",\"vcpu\":" ++ integer_to_list(V)
-            end,
-            TypeJson = case Type of
-                undefined -> "";
-                T -> ",\"service_type\":\"" ++ escape_json(T) ++ "\""
-            end,
-            UnfreezeOnDemandJson = case has_unfreeze_on_demand_flag(Args) of
-                true -> ",\"unfreeze_on_demand\":true";
-                false -> ""
-            end,
-            InputFilesJson = build_input_files_json(InputFiles),
-            DomainsJson = domains_json(get_service_domains(Args)),
-            Json = "{\"name\":\"" ++ escape_json(Name) ++ "\"" ++ PortsJson ++ BootstrapJson ++ BootstrapContentJson ++ NetworkJson ++ VcpuJson ++ TypeJson ++ UnfreezeOnDemandJson ++ InputFilesJson ++ DomainsJson ++ cli_os_json() ++ "}",
-            TmpFile = write_temp_file(Json),
-            Response = curl_post(ApiKey, "/services", TmpFile),
-            file:delete(TmpFile),
-            io:format("\033[32mService created\033[0m~n"),
-            io:format("~s~n", [Response]),
-            %% Auto-vault: set env vars if provided
-            EnvContent = build_env_content(EnvVars, EnvFile),
-            case EnvContent of
-                "" -> ok;
-                _ ->
-                    ServiceId = json_id_field(Response, "service_id"),
-                    case ServiceId of
-                        "" ->
-                            io:format(standard_error, "\033[31mError: no service id in response; vault not set\033[0m~n", []),
-                            halt(1);
-                        _ ->
-                            io:format("Setting vault for ~s...~n", [ServiceId]),
-                            cli_service_env_set(ServiceId, EnvContent)
+    case lists:member("--add-domain", Args) of
+        true -> cli_service_domains_update(Args, "--add-domain", "add");
+        false ->
+            case lists:member("--remove-domain", Args) of
+                true -> cli_service_domains_update(Args, "--remove-domain", "remove");
+                false ->
+                    case lists:member("--set-domains", Args) of
+                        true -> cli_service_domains_update(Args, "--set-domains", "custom_domains");
+                        false ->
+                            case get_service_name(Args) of
+                                undefined ->
+                                    io:format("Error: --name required to create service~n"),
+                                    halt(1);
+                                Name ->
+                                    ApiKey = get_api_key(),
+                                    Ports = get_service_ports(Args),
+                                    Bootstrap = get_service_bootstrap(Args),
+                                    BootstrapFile = get_service_bootstrap_file(Args),
+                                    Network = get_network_opt(Args),
+                                    Vcpu = get_vcpu_opt(Args),
+                                    Type = get_service_type(Args),
+                                    InputFiles = get_input_files(Args),
+                                    EnvVars = get_env_vars(Args),
+                                    EnvFile = get_env_file(Args),
+                                    PortsJson = case Ports of
+                                        undefined -> "";
+                                        P -> ",\"ports\":[" ++ ports_json_list(P) ++ "]"
+                                    end,
+                                    BootstrapJson = case Bootstrap of
+                                        undefined -> "";
+                                        B -> ",\"bootstrap\":\"" ++ escape_json(B) ++ "\""
+                                    end,
+                                    BootstrapContentJson = case BootstrapFile of
+                                        undefined -> "";
+                                        BF ->
+                                            case file:read_file(BF) of
+                                                {ok, ContentBin} ->
+                                                    Content = binary_to_list(ContentBin),
+                                                    ",\"bootstrap_content\":\"" ++ escape_json(Content) ++ "\"";
+                                                {error, _} ->
+                                                    io:format(standard_error, "\033[31mError: Bootstrap file not found: ~s\033[0m~n", [BF]),
+                                                    halt(1)
+                                            end
+                                    end,
+                                    NetworkJson = case Network of
+                                        undefined -> "";
+                                        N -> ",\"network_mode\":\"" ++ escape_json(N) ++ "\""
+                                    end,
+                                    VcpuJson = case Vcpu of
+                                        undefined -> "";
+                                        V -> ",\"vcpu\":" ++ integer_to_list(V)
+                                    end,
+                                    TypeJson = case Type of
+                                        undefined -> "";
+                                        T -> ",\"service_type\":\"" ++ escape_json(T) ++ "\""
+                                    end,
+                                    UnfreezeOnDemandJson = case has_unfreeze_on_demand_flag(Args) of
+                                        true -> ",\"unfreeze_on_demand\":true";
+                                        false -> ""
+                                    end,
+                                    InputFilesJson = build_input_files_json(InputFiles),
+                                    DomainsJson = domains_json(get_service_domains(Args)),
+                                    Json = "{\"name\":\"" ++ escape_json(Name) ++ "\"" ++ PortsJson ++ BootstrapJson ++ BootstrapContentJson ++ NetworkJson ++ VcpuJson ++ TypeJson ++ UnfreezeOnDemandJson ++ InputFilesJson ++ DomainsJson ++ cli_os_json() ++ "}",
+                                    TmpFile = write_temp_file(Json),
+                                    Response = curl_post(ApiKey, "/services", TmpFile),
+                                    file:delete(TmpFile),
+                                    io:format("\033[32mService created\033[0m~n"),
+                                    io:format("~s~n", [Response]),
+                                    %% Auto-vault: set env vars if provided
+                                    EnvContent = build_env_content(EnvVars, EnvFile),
+                                    case EnvContent of
+                                        "" -> ok;
+                                        _ ->
+                                            ServiceId = json_id_field(Response, "service_id"),
+                                            case ServiceId of
+                                                "" ->
+                                                    io:format(standard_error, "\033[31mError: no service id in response; vault not set\033[0m~n", []),
+                                                    halt(1);
+                                                _ ->
+                                                    io:format("Setting vault for ~s...~n", [ServiceId]),
+                                                    cli_service_env_set(ServiceId, EnvContent)
+                                            end
+                                    end
+                            end
                     end
             end
     end.
@@ -3745,6 +3766,13 @@ curl_patch(ApiKey, Endpoint, TmpFile) ->
     check_clock_drift_error(Result),
     Result.
 
+curl_put(ApiKey, Endpoint, TmpFile) ->
+    {ok, Body} = file:read_file(TmpFile),
+    {_, SecretKey} = get_api_keys(),
+    Result = signed_curl({ApiKey, SecretKey}, "PUT", Endpoint, binary_to_list(Body), #{}),
+    check_clock_drift_error(Result),
+    Result.
+
 curl_put_text(Endpoint, Content) ->
     Result = signed_curl(get_api_keys(), "PUT", Endpoint, Content,
                          #{content_type => "text/plain", curl_args => " -w '\\n%{http_code}'",
@@ -3840,6 +3868,65 @@ cli_service_set_unfreeze_on_demand(ServiceId, EnabledStr) ->
     _ = curl_patch(ApiKey, "/services/" ++ rid(ServiceId), TmpFile),
     file:delete(TmpFile),
     io:format("\033[32mService unfreeze_on_demand set to ~s: ~s\033[0m~n", [Enabled, ServiceId]).
+
+cli_service_domains_update(Args, Flag, WireKey) ->
+    {ServiceId, HasDomains, DomainsRaw} = parse_service_domains_args(Args, Flag, undefined, false, ""),
+    case ServiceId of
+        undefined ->
+            io:format(standard_error, "\033[31mError: ~s requires a service ID\033[0m~n", [Flag]),
+            halt(1);
+        "" ->
+            io:format(standard_error, "\033[31mError: ~s requires a service ID\033[0m~n", [Flag]),
+            halt(1);
+        [$- | _] ->
+            io:format(standard_error, "\033[31mError: ~s requires a service ID\033[0m~n", [Flag]),
+            halt(1);
+        _ -> ok
+    end,
+    case HasDomains of
+        false ->
+            io:format(standard_error, "\033[31mError: --domains required with ~s\033[0m~n", [Flag]),
+            halt(1);
+        true -> ok
+    end,
+    Tokens = [string:trim(T) || T <- string:split(DomainsRaw, ",", all)],
+    Ds = [T || T <- Tokens, T =/= ""],
+    case (WireKey =:= "add" orelse WireKey =:= "remove") andalso Ds =:= [] of
+        true ->
+            io:format(standard_error, "\033[31mError: --domains must contain at least one domain\033[0m~n", []),
+            halt(1);
+        false -> ok
+    end,
+    ApiKey = get_api_key(),
+    Json = "{\"" ++ WireKey ++ "\":[" ++ string:join(["\"" ++ escape_json(D) ++ "\"" || D <- Ds], ",") ++ "]}",
+    TmpFile = write_temp_file(Json),
+    Response = curl_put(ApiKey, "/services/" ++ rid(ServiceId) ++ "/domains", TmpFile),
+    file:delete(TmpFile),
+    io:format("~s~n", [Response]).
+
+parse_service_domains_args([], _Flag, ServiceId, HasDomains, DomainsRaw) ->
+    {ServiceId, HasDomains, DomainsRaw};
+parse_service_domains_args([Flag, Id | Rest], Flag, _ServiceId, HasDomains, DomainsRaw) ->
+    case Id of
+        "" ->
+            io:format(standard_error, "\033[31mError: ~s requires a service ID\033[0m~n", [Flag]),
+            halt(1);
+        [$- | _] ->
+            io:format(standard_error, "\033[31mError: ~s requires a service ID\033[0m~n", [Flag]),
+            halt(1);
+        _ ->
+            parse_service_domains_args(Rest, Flag, Id, HasDomains, DomainsRaw)
+    end;
+parse_service_domains_args([Flag], Flag, _ServiceId, _HasDomains, _DomainsRaw) ->
+    io:format(standard_error, "\033[31mError: ~s requires a service ID\033[0m~n", [Flag]),
+    halt(1);
+parse_service_domains_args(["--domains", Val | Rest], Flag, ServiceId, _HasDomains, _DomainsRaw) ->
+    parse_service_domains_args(Rest, Flag, ServiceId, true, Val);
+parse_service_domains_args(["--domains"], _Flag, _ServiceId, _HasDomains, _DomainsRaw) ->
+    io:format(standard_error, "\033[31mError: --domains requires a value\033[0m~n", []),
+    halt(1);
+parse_service_domains_args([_Other | Rest], Flag, ServiceId, HasDomains, DomainsRaw) ->
+    parse_service_domains_args(Rest, Flag, ServiceId, HasDomains, DomainsRaw).
 
 %% Argument parsing
 parse_exec_args([], Opts) ->

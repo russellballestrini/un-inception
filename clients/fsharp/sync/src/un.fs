@@ -180,6 +180,9 @@ type Args = {
     mutable ServiceBootstrap: string option
     mutable ServiceBootstrapFile: string option
     mutable ServiceDomains: string option
+    mutable ServiceAddDomain: string option
+    mutable ServiceRemoveDomain: string option
+    mutable ServiceSetDomains: string option
     mutable ServiceInfo: string option
     mutable ServiceLogs: string option
     mutable ServiceTail: string option
@@ -961,6 +964,14 @@ let serviceEnvDelete (serviceId: string) (publicKey: string) (secretKey: string)
         true
     with _ ->
         false
+
+let updateServiceDomains (serviceId: string) (domains: string list) (action: string) (publicKey: string) (secretKey: string) =
+    let key = if String.IsNullOrEmpty(action) then "custom_domains" else action
+    if key <> "custom_domains" && key <> "add" && key <> "remove" then
+        failwith "action must be custom_domains, add, or remove"
+    let boxed = domains |> List.map box
+    let payload = [(key, box (ResizeArray<obj>(boxed)))]
+    apiRequest (sprintf "/services/%s/domains" (validatePathId serviceId)) "PUT" (Some payload) publicKey secretKey
 
 let cmdServiceEnv (args: Args) (publicKey: string) (secretKey: string) =
     match args.EnvAction with
@@ -2319,6 +2330,25 @@ let cmdService (args: Args) =
         let result = apiRequestPatch (sprintf "/services/%s" (validatePathId args.ServiceResize.Value)) payload publicKey secretKey
         let ram = args.Vcpu * 2
         printfn "%sService resized to %d vCPU, %d GB RAM%s" green args.Vcpu ram reset
+    elif args.ServiceAddDomain.IsSome || args.ServiceRemoveDomain.IsSome || args.ServiceSetDomains.IsSome then
+        let (targetId, flag, action) =
+            if args.ServiceAddDomain.IsSome then (args.ServiceAddDomain.Value, "--add-domain", "add")
+            elif args.ServiceRemoveDomain.IsSome then (args.ServiceRemoveDomain.Value, "--remove-domain", "remove")
+            else (args.ServiceSetDomains.Value, "--set-domains", "custom_domains")
+        if args.ServiceDomains.IsNone then
+            eprintfn "%sError: --domains required with %s%s" red flag reset
+            exit 1
+        let domainList =
+            args.ServiceDomains.Value.Split(',')
+            |> Array.map (fun d -> d.Trim())
+            |> Array.filter (fun d -> d <> "")
+            |> Array.toList
+        if action <> "custom_domains" && domainList.IsEmpty then
+            eprintfn "%sError: --domains requires at least one domain with %s%s" red flag reset
+            exit 1
+        let result = updateServiceDomains targetId domainList action publicKey secretKey
+        printfn "%sService domains updated: %s%s" green targetId reset
+        printfn "%s" (toJson (box result))
     elif args.ServiceRedeploy.IsSome then
         let mutable payload : list<string * obj> = []
         if args.ServiceBootstrap.IsSome then
@@ -2515,6 +2545,9 @@ let parseArgs (argv: string[]) =
         ServiceBootstrap = None
         ServiceBootstrapFile = None
         ServiceDomains = None
+        ServiceAddDomain = None
+        ServiceRemoveDomain = None
+        ServiceSetDomains = None
         ServiceInfo = None
         ServiceLogs = None
         ServiceTail = None
@@ -2752,6 +2785,9 @@ let parseArgs (argv: string[]) =
         | "--unfreeze" -> args.ServiceWake <- Some (requireArg "--unfreeze")
         | "--destroy" -> args.ServiceDestroy <- Some (requireArg "--destroy")
         | "--resize" -> args.ServiceResize <- Some (requireArg "--resize")
+        | "--add-domain" -> args.ServiceAddDomain <- Some (requireArg "--add-domain")
+        | "--remove-domain" -> args.ServiceRemoveDomain <- Some (requireArg "--remove-domain")
+        | "--set-domains" -> args.ServiceSetDomains <- Some (requireArg "--set-domains")
         | "--redeploy" -> args.ServiceRedeploy <- Some (requireArg "--redeploy")
         | "--unfreeze-on-demand" -> args.ServiceUnfreezeOnDemand <- true
         | "--set-unfreeze-on-demand" ->
@@ -2882,6 +2918,7 @@ let printHelp () =
     printfn "  --list            List services"
     printfn "  --name NAME       Service name"
     printfn "  --ports PORTS     Comma-separated ports"
+    printfn "  --domains DOMAINS Comma-separated custom domains"
     printfn "  --type TYPE       Service type (minecraft/mumble/teamspeak/source/tcp/udp)"
     printfn "  --bootstrap CMD   Bootstrap command"
     printfn "  --info ID         Get service details"
@@ -2893,6 +2930,9 @@ let printHelp () =
     printfn "  --lock ID         Lock service to prevent deletion"
     printfn "  --unlock ID       Unlock service"
     printfn "  --resize ID       Resize service (requires --vcpu N)"
+    printfn "  --add-domain ID   Add custom domains (requires --domains)"
+    printfn "  --remove-domain ID  Remove custom domains (requires --domains)"
+    printfn "  --set-domains ID  Replace all custom domains (requires --domains)"
     printfn "  --unfreeze-on-demand  Enable auto-unfreeze on HTTP request (with --name)"
     printfn "  --set-unfreeze-on-demand ID true|false"
     printfn "                    Set unfreeze_on_demand for service"

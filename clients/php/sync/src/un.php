@@ -1481,6 +1481,34 @@ class Unsandbox {
     }
 
     /**
+     * Update custom domains for a service.
+     *
+     * @param string $serviceId Service ID
+     * @param array $domains List of domain strings
+     * @param string $action "custom_domains" (replace), "add" (merge), or "remove" (subtract)
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return array Response array with updated domains
+     * @throws \InvalidArgumentException Invalid action or service ID
+     * @throws CredentialsException Missing credentials
+     * @throws ApiException API request failed
+     */
+    public function updateServiceDomains(
+        string $serviceId,
+        array $domains,
+        string $action = 'custom_domains',
+        ?string $publicKey = null,
+        ?string $secretKey = null
+    ): array {
+        if (!in_array($action, ['custom_domains', 'add', 'remove'], true)) {
+            throw new \InvalidArgumentException("Invalid domains action '{$action}': must be 'custom_domains', 'add', or 'remove'");
+        }
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
+        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+        return $this->makeRequest('PUT', "/services/{$sid}/domains", $publicKey, $secretKey, [$action => array_values($domains)]);
+    }
+
+    /**
      * Set unfreeze_on_demand flag for a service.
      *
      * @param string $serviceId Service ID
@@ -3893,6 +3921,50 @@ HELP;
             return;
         }
 
+        if ($serviceOpts['add_domain'] !== null) {
+            if ($serviceOpts['domains'] === null) {
+                $this->cliError('--domains required with --add-domain');
+                exit(1);
+            }
+            $domains = array_values(array_filter(array_map('trim', explode(',', $serviceOpts['domains'])), fn($d) => $d !== ''));
+            if (empty($domains)) {
+                $this->cliError('--domains must specify at least one domain with --add-domain');
+                exit(1);
+            }
+            $result = $this->updateServiceDomains($serviceOpts['add_domain'], $domains, 'add');
+            echo "Domains added to " . $serviceOpts['add_domain'] . "\n";
+            echo "Domains: " . implode(', ', $result['custom_domains'] ?? []) . "\n";
+            return;
+        }
+
+        if ($serviceOpts['remove_domain'] !== null) {
+            if ($serviceOpts['domains'] === null) {
+                $this->cliError('--domains required with --remove-domain');
+                exit(1);
+            }
+            $domains = array_values(array_filter(array_map('trim', explode(',', $serviceOpts['domains'])), fn($d) => $d !== ''));
+            if (empty($domains)) {
+                $this->cliError('--domains must specify at least one domain with --remove-domain');
+                exit(1);
+            }
+            $result = $this->updateServiceDomains($serviceOpts['remove_domain'], $domains, 'remove');
+            echo "Domains removed from " . $serviceOpts['remove_domain'] . "\n";
+            echo "Domains: " . implode(', ', $result['custom_domains'] ?? []) . "\n";
+            return;
+        }
+
+        if ($serviceOpts['set_domains'] !== null) {
+            if ($serviceOpts['domains'] === null) {
+                $this->cliError('--domains required with --set-domains');
+                exit(1);
+            }
+            $domains = array_values(array_filter(array_map('trim', explode(',', $serviceOpts['domains'])), fn($d) => $d !== ''));
+            $result = $this->updateServiceDomains($serviceOpts['set_domains'], $domains, 'custom_domains');
+            echo "Domains set for " . $serviceOpts['set_domains'] . "\n";
+            echo "Domains: " . implode(', ', $result['custom_domains'] ?? []) . "\n";
+            return;
+        }
+
         if ($serviceOpts['execute']) {
             $result = $this->executeInService($serviceOpts['execute'], $serviceOpts['execute_cmd']);
             if (isset($result['stdout'])) {
@@ -4028,7 +4100,10 @@ HELP;
                 $createOpts['service_type'] = $serviceOpts['type'];
             }
             if (!empty($serviceOpts['domains'])) {
-                $createOpts['custom_domains'] = explode(',', $serviceOpts['domains']);
+                $parsedDomains = array_values(array_filter(array_map('trim', explode(',', $serviceOpts['domains'])), fn($d) => $d !== ''));
+                if (!empty($parsedDomains)) {
+                    $createOpts['custom_domains'] = $parsedDomains;
+                }
             }
             if ($serviceOpts['unfreeze_on_demand']) {
                 $createOpts['unfreeze_on_demand'] = true;
@@ -4151,6 +4226,9 @@ HELP;
             'destroy' => null,
             'lock' => null,
             'unlock' => null,
+            'add_domain' => null,
+            'remove_domain' => null,
+            'set_domains' => null,
             'resize' => null,
             'redeploy' => null,
             'execute' => null,
@@ -4179,8 +4257,12 @@ HELP;
                 $i++;
                 $opts['ports'] = $args[$i] ?? null;
             } elseif ($arg === '--domains') {
+                if ($i + 1 >= count($args)) {
+                    $this->cliError('--domains requires a value');
+                    exit(1);
+                }
                 $i++;
-                $opts['domains'] = $args[$i] ?? null;
+                $opts['domains'] = $args[$i];
             } elseif ($arg === '--type') {
                 $i++;
                 $opts['type'] = $args[$i] ?? null;
@@ -4217,6 +4299,27 @@ HELP;
             } elseif ($arg === '--unlock') {
                 $i++;
                 $opts['unlock'] = $args[$i] ?? null;
+            } elseif ($arg === '--add-domain') {
+                if ($i + 1 >= count($args) || $args[$i + 1] === '' || $args[$i + 1][0] === '-') {
+                    $this->cliError('--add-domain requires a service ID');
+                    exit(1);
+                }
+                $i++;
+                $opts['add_domain'] = $args[$i];
+            } elseif ($arg === '--remove-domain') {
+                if ($i + 1 >= count($args) || $args[$i + 1] === '' || $args[$i + 1][0] === '-') {
+                    $this->cliError('--remove-domain requires a service ID');
+                    exit(1);
+                }
+                $i++;
+                $opts['remove_domain'] = $args[$i];
+            } elseif ($arg === '--set-domains') {
+                if ($i + 1 >= count($args) || $args[$i + 1] === '' || $args[$i + 1][0] === '-') {
+                    $this->cliError('--set-domains requires a service ID');
+                    exit(1);
+                }
+                $i++;
+                $opts['set_domains'] = $args[$i];
             } elseif ($arg === '--resize') {
                 $i++;
                 $opts['resize'] = $args[$i] ?? null;
@@ -5321,6 +5424,9 @@ SERVICE OPTIONS:
     --destroy ID            Delete service (requires -y)
     --lock ID               Prevent service deletion
     --unlock ID             Allow service deletion
+    --add-domain ID         Add custom domains (requires --domains)
+    --remove-domain ID      Remove custom domains (requires --domains)
+    --set-domains ID        Replace all custom domains (requires --domains)
     --resize ID             Resize service (with --vcpu)
     --redeploy ID           Re-run bootstrap (supports -f/-F for input files)
     --execute ID 'cmd'      Execute command in service

@@ -939,6 +939,24 @@ service_unlock() {
     api_request_with_sudo "POST" "/services/$service_id/unlock" "{}"
 }
 
+service_update_domains() {
+    local service_id="$1"
+    local action="$2"
+    local domains_csv="$3"
+    _valid_id "$service_id" || return 1
+    case "$action" in
+        custom_domains|add|remove) ;;
+        *)
+            set_error "Invalid domains action: $action"
+            echo -e "${RED}Error: invalid domains action: $action${RESET}" >&2
+            return 1
+            ;;
+    esac
+    local body
+    body=$(jq -cn --arg k "$action" --arg d "$domains_csv" '{($k): ($d | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)))}')
+    api_request "PUT" "/services/$service_id/domains" "$body"
+}
+
 service_set_unfreeze_on_demand() {
     local service_id="$1"
     _valid_id "$service_id" || return 1
@@ -2244,6 +2262,7 @@ cmd_service() {
     local bootstrap=""
     local bootstrap_file=""
     local domains=""
+    local domains_set=0
     local service_type=""
     local snapshot_name=""
     local hot="false"
@@ -2271,6 +2290,27 @@ cmd_service() {
             --unfreeze) action="unfreeze"; target="$2"; shift ;;
             --lock) action="lock"; target="$2"; shift ;;
             --unlock) action="unlock"; target="$2"; shift ;;
+            --add-domain)
+                if [ $# -lt 2 ] || [ -z "${2:-}" ] || [[ "$2" == -* ]]; then
+                    echo -e "${RED}Error: --add-domain requires a service ID${RESET}" >&2
+                    exit 1
+                fi
+                action="add-domain"; target="$2"; shift
+                ;;
+            --remove-domain)
+                if [ $# -lt 2 ] || [ -z "${2:-}" ] || [[ "$2" == -* ]]; then
+                    echo -e "${RED}Error: --remove-domain requires a service ID${RESET}" >&2
+                    exit 1
+                fi
+                action="remove-domain"; target="$2"; shift
+                ;;
+            --set-domains)
+                if [ $# -lt 2 ] || [ -z "${2:-}" ] || [[ "$2" == -* ]]; then
+                    echo -e "${RED}Error: --set-domains requires a service ID${RESET}" >&2
+                    exit 1
+                fi
+                action="set-domains"; target="$2"; shift
+                ;;
             --logs)
                 if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
                     echo -e "${RED}Error: --logs requires a service ID${RESET}" >&2
@@ -2348,7 +2388,13 @@ cmd_service() {
                 ;;
             --name) name="$2"; shift ;;
             --ports) ports="$2"; shift ;;
-            --domains) domains="$2"; shift ;;
+            --domains)
+                if [ $# -lt 2 ]; then
+                    echo -e "${RED}Error: --domains requires a value${RESET}" >&2
+                    exit 1
+                fi
+                domains="$2"; domains_set=1; shift
+                ;;
             --type) service_type="$2"; shift ;;
             --bootstrap) bootstrap="$2"; shift ;;
             --bootstrap-file) bootstrap_file="$2"; shift ;;
@@ -2442,6 +2488,48 @@ cmd_service() {
         unlock)
             service_unlock "$target"
             echo -e "${GREEN}Service unlocked: $target${RESET}"
+            ;;
+        add-domain)
+            if [ "$domains_set" -eq 0 ]; then
+                echo -e "${RED}Error: --domains required with --add-domain${RESET}" >&2
+                exit 1
+            fi
+            local domain_count
+            domain_count=$(jq -n --arg d "$domains" '$d | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | length')
+            if [ "$domain_count" -eq 0 ]; then
+                echo -e "${RED}Error: --domains must specify at least one domain with --add-domain${RESET}" >&2
+                exit 1
+            fi
+            local result
+            result=$(service_update_domains "$target" "add" "$domains") || exit 1
+            echo -e "${GREEN}Domains added to $target${RESET}"
+            echo "$result" | jq -r '"Domains: \((.custom_domains // []) | join(", "))"' 2>/dev/null || true
+            ;;
+        remove-domain)
+            if [ "$domains_set" -eq 0 ]; then
+                echo -e "${RED}Error: --domains required with --remove-domain${RESET}" >&2
+                exit 1
+            fi
+            local domain_count
+            domain_count=$(jq -n --arg d "$domains" '$d | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | length')
+            if [ "$domain_count" -eq 0 ]; then
+                echo -e "${RED}Error: --domains must specify at least one domain with --remove-domain${RESET}" >&2
+                exit 1
+            fi
+            local result
+            result=$(service_update_domains "$target" "remove" "$domains") || exit 1
+            echo -e "${GREEN}Domains removed from $target${RESET}"
+            echo "$result" | jq -r '"Domains: \((.custom_domains // []) | join(", "))"' 2>/dev/null || true
+            ;;
+        set-domains)
+            if [ "$domains_set" -eq 0 ]; then
+                echo -e "${RED}Error: --domains required with --set-domains${RESET}" >&2
+                exit 1
+            fi
+            local result
+            result=$(service_update_domains "$target" "custom_domains" "$domains") || exit 1
+            echo -e "${GREEN}Domains set for $target${RESET}"
+            echo "$result" | jq -r '"Domains: \((.custom_domains // []) | join(", "))"' 2>/dev/null || true
             ;;
         logs)
             local result
@@ -2554,7 +2642,7 @@ cmd_service() {
                 echo -e "${GREEN}Service created${RESET}"
                 echo "$result" | jq -r '"ID: \(.service_id // .id)\nName: \(.name)"'
             else
-                echo "Usage: bash un.sh service --list|--info ID|--destroy ID|--logs ID|--tail ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--redeploy ID|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--name NAME [--unfreeze-on-demand]" >&2
+                echo "Usage: bash un.sh service --list|--info ID|--destroy ID|--add-domain ID --domains D|--remove-domain ID --domains D|--set-domains ID --domains D|--logs ID|--tail ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--redeploy ID|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--name NAME [--unfreeze-on-demand]" >&2
                 exit 1
             fi
             ;;
@@ -2804,6 +2892,10 @@ Service options:
   --unfreeze ID Unfreeze service
   --lock ID     Lock service
   --unlock ID   Unlock service
+  --add-domain ID     Add custom domains (requires --domains)
+  --remove-domain ID  Remove custom domains (requires --domains)
+  --set-domains ID    Replace all custom domains (requires --domains)
+  --domains DOMAINS   Custom domains (comma-separated)
   --logs ID     Get service logs
   --tail ID     Get last 9000 lines of service logs
   --execute ID CMD      Execute command in service

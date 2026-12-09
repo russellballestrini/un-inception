@@ -1376,6 +1376,23 @@ func setUnfreezeOnDemand(_ serviceId: String, enabled: Bool, publicKey: String? 
     return try makeRequest(method: "PATCH", path: "/services/\(sid)", publicKey: pk, secretKey: sk, data: ["unfreeze_on_demand": enabled])
 }
 
+/// Update custom domains for a service (PUT /services/{id}/domains)
+/// action must be "custom_domains", "add", or "remove"
+func updateServiceDomains(_ serviceId: String, action: String, domains: [String], publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    guard action == "custom_domains" || action == "add" || action == "remove" else {
+        throw UnsandboxError.invalidArgument("invalid domain action '\(action)' (allowed: custom_domains, add, remove)")
+    }
+    let sid = try validatePathSegment(serviceId, name: "serviceId")
+    let cleaned = domains
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+    if (action == "add" || action == "remove") && cleaned.isEmpty {
+        throw UnsandboxError.invalidArgument("domains must contain at least one domain for \(action)")
+    }
+    let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
+    return try makeRequest(method: "PUT", path: "/services/\(sid)/domains", publicKey: pk, secretKey: sk, data: [action: cleaned])
+}
+
 /// Get bootstrap/runtime logs for a service
 func getServiceLogs(_ serviceId: String, allLogs: Bool = false, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
     let sid = try validatePathSegment(serviceId, name: "serviceId")
@@ -2065,6 +2082,10 @@ func printHelp() {
         --destroy ID          Delete service
         --lock ID             Prevent deletion
         --unlock ID           Allow deletion
+        --add-domain ID       Add custom domains (requires --domains)
+        --remove-domain ID    Remove custom domains (requires --domains)
+        --set-domains ID      Replace all custom domains (requires --domains)
+        --domains DOMAINS     Comma-separated custom domains
         --resize ID           Resize service (with --vcpu)
         --redeploy ID         Re-run bootstrap
         --execute ID CMD      Run command in service
@@ -2172,6 +2193,9 @@ class CLIArgs {
     var destroy: String?
     var lock: String?
     var unlock: String?
+    var addDomain: String?
+    var removeDomain: String?
+    var setDomains: String?
     var resize: String?
     var redeploy: String?
     var execute: (String, String)?
@@ -2413,6 +2437,27 @@ class CLIArgs {
             case "--unlock":
                 i += 1
                 if i < args.count { unlock = args[i] }
+            case "--add-domain":
+                i += 1
+                if i >= args.count || args[i].isEmpty {
+                    fputs("Error: --add-domain requires a service ID\n", stderr)
+                    exit(1)
+                }
+                addDomain = args[i]
+            case "--remove-domain":
+                i += 1
+                if i >= args.count || args[i].isEmpty {
+                    fputs("Error: --remove-domain requires a service ID\n", stderr)
+                    exit(1)
+                }
+                removeDomain = args[i]
+            case "--set-domains":
+                i += 1
+                if i >= args.count || args[i].isEmpty {
+                    fputs("Error: --set-domains requires a service ID\n", stderr)
+                    exit(1)
+                }
+                setDomains = args[i]
             case "--resize":
                 i += 1
                 if i < args.count { resize = args[i] }
@@ -2460,7 +2505,11 @@ class CLIArgs {
                 if i < args.count { ports = args[i] }
             case "--domains":
                 i += 1
-                if i < args.count { domains = args[i] }
+                if i >= args.count {
+                    fputs("Error: --domains requires a value\n", stderr)
+                    exit(1)
+                }
+                domains = args[i]
             case "--type":
                 i += 1
                 if i < args.count {
@@ -2804,6 +2853,38 @@ func handleServiceCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
     } else if let unlockId = args.unlock {
         _ = try unlockService(unlockId, publicKey: pk, secretKey: sk)
         print("Service \(unlockId) unlocked")
+    } else if args.addDomain != nil || args.removeDomain != nil || args.setDomains != nil {
+        let targetId: String
+        let action: String
+        let flagName: String
+        if let id = args.addDomain {
+            targetId = id
+            action = "add"
+            flagName = "--add-domain"
+        } else if let id = args.removeDomain {
+            targetId = id
+            action = "remove"
+            flagName = "--remove-domain"
+        } else {
+            targetId = args.setDomains!
+            action = "custom_domains"
+            flagName = "--set-domains"
+        }
+        guard let rawDomains = args.domains else {
+            fputs("Error: --domains required with \(flagName)\n", stderr)
+            exit(1)
+        }
+        let domainList = rawDomains
+            .split(separator: ",", omittingEmptySubsequences: false)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if (action == "add" || action == "remove") && domainList.isEmpty {
+            fputs("Error: --domains must contain at least one domain with \(flagName)\n", stderr)
+            exit(1)
+        }
+        let result = try updateServiceDomains(targetId, action: action, domains: domainList, publicKey: pk, secretKey: sk)
+        let jsonData = try JSONSerialization.data(withJSONObject: result, options: .prettyPrinted)
+        print(String(data: jsonData, encoding: .utf8) ?? "{}")
     } else if let resizeId = args.resize {
         _ = try updateService(resizeId, vcpu: args.vcpu, publicKey: pk, secretKey: sk)
         print("Service \(resizeId) resized to \(args.vcpu) vCPU(s)")

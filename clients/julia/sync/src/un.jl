@@ -462,6 +462,8 @@ function api_request(endpoint::String, public_key::String, secret_key::String; m
             response = HTTP.get(url, headers, redirect=false, connect_timeout=30, readtimeout=300)
         elseif method == "POST"
             response = HTTP.post(url, headers, body, redirect=false, connect_timeout=30, readtimeout=300)
+        elseif method == "PUT"
+            response = HTTP.put(url, headers, body, redirect=false, connect_timeout=30, readtimeout=300)
         elseif method == "DELETE"
             response = HTTP.delete(url, headers, body, redirect=false, connect_timeout=30, readtimeout=300)
         else
@@ -1089,6 +1091,28 @@ function cmd_service(args)
         api_request_patch("/services/$(validate_resource_id(args["resize"]))", public_key, secret_key, data=Dict("vcpu" => vcpu))
         ram = vcpu * 2
         println("$(GREEN)Service resized to $(vcpu) vCPU, $(ram) GB RAM$(RESET)")
+        return
+    end
+
+    add_domain_id = get(args, "add-domain", nothing)
+    remove_domain_id = get(args, "remove-domain", nothing)
+    set_domains_id = get(args, "set-domains", nothing)
+    if add_domain_id !== nothing || remove_domain_id !== nothing || set_domains_id !== nothing
+        target_id = add_domain_id !== nothing ? add_domain_id : (remove_domain_id !== nothing ? remove_domain_id : set_domains_id)
+        flag = add_domain_id !== nothing ? "--add-domain" : (remove_domain_id !== nothing ? "--remove-domain" : "--set-domains")
+        action = add_domain_id !== nothing ? "add" : (remove_domain_id !== nothing ? "remove" : "custom_domains")
+        if args["domains"] === nothing
+            println(stderr, "$(RED)Error: --domains required with $flag$(RESET)")
+            exit(1)
+        end
+        domain_list = String[String(strip(d)) for d in split(args["domains"], ',') if !isempty(strip(d))]
+        if action != "custom_domains" && isempty(domain_list)
+            println(stderr, "$(RED)Error: --domains requires at least one domain with $flag$(RESET)")
+            exit(1)
+        end
+        result = api_request("/services/$(validate_resource_id(target_id))/domains", public_key, secret_key, method="PUT", data=Dict(action => domain_list))
+        println("$(GREEN)Service domains updated: $target_id$(RESET)")
+        println(JSON.json(result, 2))
         return
     end
 
@@ -1997,6 +2021,12 @@ function main()
             action = :store_true
         "--resize"
             help = "Resize service (requires --vcpu N)"
+        "--add-domain"
+            help = "Add custom domains (requires --domains)"
+        "--remove-domain"
+            help = "Remove custom domains (requires --domains)"
+        "--set-domains"
+            help = "Replace all custom domains (requires --domains)"
         "--unfreeze-on-demand"
             help = "Enable auto-unfreeze on HTTP request when creating service"
             action = :store_true
@@ -3049,6 +3079,30 @@ function service_resize(service_id::String, vcpu::Int;
 
     api_request_patch("/services/$(validate_resource_id(service_id))", pk, sk, data=Dict("vcpu" => vcpu))
     return true
+end
+
+"""
+    update_service_domains(service_id::String, domains::Vector{String}; action="custom_domains", kwargs...) -> Dict
+
+Update a service's custom domains (PUT /services/{id}/domains).
+`action` must be `"custom_domains"` (replace), `"add"`, or `"remove"`.
+"""
+function update_service_domains(service_id::String, domains::Vector{String};
+                                action::String="custom_domains",
+                                public_key::Union{String,Nothing}=nothing,
+                                secret_key::Union{String,Nothing}=nothing)
+    key = isempty(action) ? "custom_domains" : action
+    if !(key in ("custom_domains", "add", "remove"))
+        throw(ArgumentError("action must be custom_domains, add, or remove"))
+    end
+    (pk, sk) = if public_key !== nothing && secret_key !== nothing
+        (public_key, secret_key)
+    else
+        get_api_keys(nothing)
+    end
+
+    return api_request("/services/$(validate_resource_id(service_id))/domains", pk, sk,
+                       method="PUT", data=Dict(key => domains))
 end
 
 """

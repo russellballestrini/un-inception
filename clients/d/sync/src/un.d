@@ -1101,6 +1101,23 @@ string serviceUnlock(string serviceId, string publicKey, string secretKey) {
     return libDestructiveCurl("POST", path, publicKey, secretKey);
 }
 
+string updateServiceDomains(string serviceId, string action, string domains, string publicKey, string secretKey) {
+    if (action != "custom_domains" && action != "add" && action != "remove") {
+        stderr.writefln("%sError: invalid domain action '%s' (allowed: custom_domains, add, remove)%s", RED, action, RESET);
+        exit(1);
+    }
+    string path = format("/services/%s/domains", pathId(serviceId));
+    string domainsArr = domainsJson(domains);
+    if ((action == "add" || action == "remove") && domainsArr == "[]") {
+        stderr.writefln("%sError: --domains must contain at least one domain%s", RED, RESET);
+        exit(1);
+    }
+    string body_ = format(`{"%s":%s}`, action, domainsArr);
+    string authHeaders = buildAuthHeaders("PUT", path, body_, publicKey, secretKey);
+    string cmd = format(`curl -s -X PUT %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
+    return execCurl(cmd);
+}
+
 string serviceRedeploy(string serviceId, string bootstrap, string publicKey, string secretKey) {
     string path = format("/services/%s/redeploy", pathId(serviceId));
     string body_ = bootstrap.empty ? "{}" : format(`{"bootstrap":"%s"}`, escapeJson(bootstrap));
@@ -2056,7 +2073,7 @@ void cmdSession(bool list, string kill, string shell, string network, int vcpu, 
     writeln(execCurl(cmd));
 }
 
-void cmdService(string name, string ports, string bootstrap, string bootstrapFile, string type, bool list, string info, string logs, string tail, string sleep, string wake, string destroy, string resize, int resizeVcpu, string execute, string command, string dumpBootstrap, string dumpFile, string unfreezeOnDemand, bool unfreezeOnDemandEnabled, bool createUnfreezeOnDemand, string network, int vcpu, string[] inputFiles, string[] svcEnvs, string svcEnvFile, string envAction, string envTarget, string publicKey, string secretKey, string domains = "", string snapshot = "", string snapshotName = "", bool hot = false, string redeploy = "", string lock = "", string unlock = "", string[] inputFilesPath = null) {
+void cmdService(string name, string ports, string bootstrap, string bootstrapFile, string type, bool list, string info, string logs, string tail, string sleep, string wake, string destroy, string resize, int resizeVcpu, string execute, string command, string dumpBootstrap, string dumpFile, string unfreezeOnDemand, bool unfreezeOnDemandEnabled, bool createUnfreezeOnDemand, string network, int vcpu, string[] inputFiles, string[] svcEnvs, string svcEnvFile, string envAction, string envTarget, string publicKey, string secretKey, string domains = "", string snapshot = "", string snapshotName = "", bool hot = false, string redeploy = "", string lock = "", string unlock = "", string[] inputFilesPath = null, string addDomain = "", string removeDomain = "", string setDomains = "", bool domainsSpecified = false) {
     // Handle env subcommand
     if (!envAction.empty) {
         cmdServiceEnv(envAction, envTarget, svcEnvs, svcEnvFile, publicKey, secretKey);
@@ -2116,6 +2133,33 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
 
     if (!unlock.empty) {
         writeln(serviceUnlock(unlock, publicKey, secretKey));
+        return;
+    }
+
+    if (!addDomain.empty) {
+        if (!domainsSpecified) {
+            stderr.writefln("%sError: --domains required with --add-domain%s", RED, RESET);
+            exit(1);
+        }
+        writeln(updateServiceDomains(addDomain, "add", domains, publicKey, secretKey));
+        return;
+    }
+
+    if (!removeDomain.empty) {
+        if (!domainsSpecified) {
+            stderr.writefln("%sError: --domains required with --remove-domain%s", RED, RESET);
+            exit(1);
+        }
+        writeln(updateServiceDomains(removeDomain, "remove", domains, publicKey, secretKey));
+        return;
+    }
+
+    if (!setDomains.empty) {
+        if (!domainsSpecified) {
+            stderr.writefln("%sError: --domains required with --set-domains%s", RED, RESET);
+            exit(1);
+        }
+        writeln(updateServiceDomains(setDomains, "custom_domains", domains, publicKey, secretKey));
         return;
     }
 
@@ -3271,8 +3315,10 @@ int main(string[] args) {
         string svcEnvFile;
         string envAction, envTarget;
         string domains;
+        bool domainsSpecified = false;
         string snapshot, snapshotName, redeploy;
         string lock, unlock;
+        string addDomain, removeDomain, setDomains;
         bool hot = false;
 
         // Check for env subcommand
@@ -3290,9 +3336,42 @@ int main(string[] args) {
         }
 
         for (size_t i = 2; i < args.length; i++) {
-            if (args[i] == "--name" && i+1 < args.length) name = args[++i];
+            if (args[i] == "--help" || args[i] == "-h") {
+                writefln("Usage: %s service [options]", args[0]);
+                writeln();
+                writeln("Service options:");
+                writeln("  --name NAME                    Create new service");
+                writeln("  --ports PORTS                  Comma-separated ports");
+                writeln("  --domains DOMAINS              Comma-separated custom domains");
+                writeln("  --list                         List all services");
+                writeln("  --info ID                      Get service details");
+                writeln("  --logs ID                      Get all bootstrap logs");
+                writeln("  --tail ID                      Get recent bootstrap logs");
+                writeln("  --freeze ID                    Freeze a service");
+                writeln("  --unfreeze ID                  Unfreeze a service");
+                writeln("  --lock ID                      Lock service to prevent deletion");
+                writeln("  --unlock ID                    Unlock service");
+                writeln("  --add-domain ID                Add custom domains (requires --domains)");
+                writeln("  --remove-domain ID             Remove custom domains (requires --domains)");
+                writeln("  --set-domains ID               Replace all custom domains (requires --domains)");
+                writeln("  --destroy ID                   Destroy a service");
+                writeln("  --resize ID                    Resize service (requires -v/--vcpu)");
+                writeln("  --set-unfreeze-on-demand ID true|false  Set auto-unfreeze on HTTP request");
+                writeln("  --execute ID --command CMD     Execute command in service");
+                writeln("  --redeploy ID                  Re-run bootstrap script");
+                writeln("  --snapshot ID                  Create snapshot of service");
+                return 0;
+            }
+            else if (args[i] == "--name" && i+1 < args.length) name = args[++i];
             else if (args[i] == "--ports" && i+1 < args.length) ports = args[++i];
-            else if (args[i] == "--domains" && i+1 < args.length) domains = args[++i];
+            else if (args[i] == "--domains") {
+                if (i + 1 >= args.length) {
+                    stderr.writefln("%sError: --domains requires a value%s", RED, RESET);
+                    return 1;
+                }
+                domains = args[++i];
+                domainsSpecified = true;
+            }
             else if (args[i] == "--bootstrap" && i+1 < args.length) bootstrap = args[++i];
             else if (args[i] == "--bootstrap-file" && i+1 < args.length) bootstrapFile = args[++i];
             else if (args[i] == "--type" && i+1 < args.length) type = args[++i];
@@ -3315,6 +3394,27 @@ int main(string[] args) {
                     return 1;
                 }
                 unlock = args[++i];
+            }
+            else if (args[i] == "--add-domain") {
+                if (i + 1 >= args.length) {
+                    stderr.writefln("%sError: --add-domain requires a service ID%s", RED, RESET);
+                    return 1;
+                }
+                addDomain = args[++i];
+            }
+            else if (args[i] == "--remove-domain") {
+                if (i + 1 >= args.length) {
+                    stderr.writefln("%sError: --remove-domain requires a service ID%s", RED, RESET);
+                    return 1;
+                }
+                removeDomain = args[++i];
+            }
+            else if (args[i] == "--set-domains") {
+                if (i + 1 >= args.length) {
+                    stderr.writefln("%sError: --set-domains requires a service ID%s", RED, RESET);
+                    return 1;
+                }
+                setDomains = args[++i];
             }
             else if (args[i] == "--destroy" && i+1 < args.length) destroy = args[++i];
             else if (args[i] == "--snapshot") {
@@ -3381,7 +3481,7 @@ int main(string[] args) {
             else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
         }
 
-        cmdService(name, ports, bootstrap, bootstrapFile, type, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, unfreezeOnDemand, unfreezeOnDemandEnabled, createUnfreezeOnDemand, network, vcpu, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains, snapshot, snapshotName, hot, redeploy, lock, unlock, inputFilesPath);
+        cmdService(name, ports, bootstrap, bootstrapFile, type, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, unfreezeOnDemand, unfreezeOnDemandEnabled, createUnfreezeOnDemand, network, vcpu, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains, snapshot, snapshotName, hot, redeploy, lock, unlock, inputFilesPath, addDomain, removeDomain, setDomains, domainsSpecified);
         return 0;
     }
 

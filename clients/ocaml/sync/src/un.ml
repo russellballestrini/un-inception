@@ -2946,6 +2946,24 @@ let set_service_unfreeze_on_demand service_id enabled =
   print_string body;
   true
 
+(* Update custom domains for a service via PUT /services/:id/domains *)
+let set_service_domains service_id wire_key domains_raw =
+  let valid_id = cli_resource_id service_id in
+  let ds = List.filter (fun x -> x <> "")
+      (List.map String.trim (String.split_on_char ',' domains_raw)) in
+  if (wire_key = "add" || wire_key = "remove") && ds = [] then begin
+    Printf.fprintf stderr "%sError: --domains must contain at least one domain%s\n" red reset;
+    exit 1
+  end;
+  let (public_key, secret_key) = get_api_keys () in
+  let items = String.concat "," (List.map (fun x -> Printf.sprintf "\"%s\"" (escape_json x)) ds) in
+  let json = Printf.sprintf "{\"%s\":[%s]}" wire_key items in
+  let endpoint = Printf.sprintf "/services/%s/domains" valid_id in
+  let auth_headers = build_auth_headers public_key secret_key "PUT" endpoint json in
+  let (_, body) = curl_request ~config:auth_headers ~data:json
+    (Printf.sprintf " -X PUT %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ endpoint))) in
+  Printf.printf "%s\n" body
+
 (* Service command *)
 let service_command action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand input_files envs env_file =
   let api_key = get_api_key () in
@@ -3100,6 +3118,20 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
        Printf.printf "%sUnfreeze-on-demand %s for service: %s%s\n" green status sid reset
      | _ ->
        Printf.fprintf stderr "%sError: --set-unfreeze-on-demand requires <service_id> <true|false>%s\n" red reset;
+       exit 1)
+  | ("add_domain" | "remove_domain" | "set_domains") as dom_act ->
+    let (flag, wire_key) = match dom_act with
+      | "add_domain" -> ("--add-domain", "add")
+      | "remove_domain" -> ("--remove-domain", "remove")
+      | _ -> ("--set-domains", "custom_domains")
+    in
+    (match (name, !cli_service_domains) with
+     | (Some sid, Some raw) -> set_service_domains sid wire_key raw
+     | (None, _) ->
+       Printf.fprintf stderr "%sError: %s requires a service ID%s\n" red flag reset;
+       exit 1
+     | (_, None) ->
+       Printf.fprintf stderr "%sError: --domains required with %s%s\n" red flag reset;
        exit 1)
   | "execute" ->
     (match name with
@@ -3927,7 +3959,7 @@ let main () =
     Printf.printf "  --account N    Use accounts.csv row N (bypasses env vars)\n";
     Printf.printf "  --os OS        Target OS: linux (default) or freebsd (execute, session, service)\n\n";
     Printf.printf "Session options: --list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --tmux, --screen, --snapshot ID\n";
-    Printf.printf "Service options: --list, --info ID, --logs ID, --tail ID, --name, --ports, --domains, --bootstrap, --bootstrap-file, --dump-bootstrap ID [FILE], --dump-file FILE, -e KEY=VALUE, --env-file FILE\n";
+    Printf.printf "Service options: --list, --info ID, --logs ID, --tail ID, --name, --ports, --domains, --add-domain ID, --remove-domain ID, --set-domains ID, --bootstrap, --bootstrap-file, --dump-bootstrap ID [FILE], --dump-file FILE, -e KEY=VALUE, --env-file FILE\n";
     Printf.printf "Service env commands: status, set, export, delete\n";
     Printf.printf "Image options: --list, --owned, --shared, --public, --info ID, --delete ID,\n";
     Printf.printf "               --lock ID, --unlock ID, --publish ID --source-type TYPE,\n";
@@ -4014,7 +4046,17 @@ let main () =
       | [] ->
         (match !cli_snapshot_id with
          | Some id -> cli_snapshot_create "service" id
-         | None -> service_command action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand input_files envs env_file)
+         | None ->
+           if (action = "add_domain" || action = "remove_domain" || action = "set_domains") && !cli_service_domains = None then begin
+             let flag = match action with
+               | "add_domain" -> "--add-domain"
+               | "remove_domain" -> "--remove-domain"
+               | _ -> "--set-domains"
+             in
+             Printf.fprintf stderr "%sError: --domains required with %s%s\n" red flag reset;
+             exit 1
+           end;
+           service_command action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand input_files envs env_file)
       | "--snapshot" :: id :: rest -> cli_snapshot_id := Some id; parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--snapshot-name" :: n :: rest -> cli_snapshot_name := Some n; parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--hot" :: rest -> cli_snapshot_hot := true; parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
@@ -4071,6 +4113,24 @@ let main () =
         exit 1
       | "--env-file" :: f :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand (Some f) rest
       | "--domains" :: d :: rest -> cli_service_domains := Some d; parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--domains" :: [] ->
+        Printf.fprintf stderr "%sError: --domains requires a value%s\n" red reset;
+        exit 1
+      | "--add-domain" :: id :: rest when String.length id > 0 && id.[0] <> '-' ->
+        parse_service "add_domain" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--add-domain" :: _ ->
+        Printf.fprintf stderr "%sError: --add-domain requires a service ID%s\n" red reset;
+        exit 1
+      | "--remove-domain" :: id :: rest when String.length id > 0 && id.[0] <> '-' ->
+        parse_service "remove_domain" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--remove-domain" :: _ ->
+        Printf.fprintf stderr "%sError: --remove-domain requires a service ID%s\n" red reset;
+        exit 1
+      | "--set-domains" :: id :: rest when String.length id > 0 && id.[0] <> '-' ->
+        parse_service "set_domains" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--set-domains" :: _ ->
+        Printf.fprintf stderr "%sError: --set-domains requires a service ID%s\n" red reset;
+        exit 1
       | "--unfreeze-on-demand" :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu true env_file rest
       | "--set-unfreeze-on-demand" :: id :: enabled :: rest when String.length id > 0 && id.[0] <> '-' ->
         parse_service "set_unfreeze_on_demand" (Some id) (Some enabled) bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest

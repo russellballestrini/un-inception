@@ -1182,7 +1182,26 @@ proc setServiceUnfreezeOnDemand(serviceId: string, enabled: bool, publicKey: str
     return false
   return true
 
-proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list: bool, info, logs, tail, sleep, wake, destroy, resize: string, resizeVcpu: int, execute, command, dumpBootstrap, dumpFile, network: string, vcpu: int, unfreezeOnDemand: bool, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy: string, inputFiles: seq[string], svcEnvs: seq[string], svcEnvFile, envAction, envTarget: string, publicKey: string, secretKey: string, domains = "", inputFilesPath: seq[string] = @[]) =
+proc updateServiceDomains(serviceId, action, domains, publicKey, secretKey: string): string =
+  if action != "custom_domains" and action != "add" and action != "remove":
+    stderr.writeLine(RED & "Error: invalid domain action '" & action & "' (allowed: custom_domains, add, remove)" & RESET)
+    quit(1)
+  let sid = pathId(serviceId)
+  var domainItems: seq[string] = @[]
+  for d in domains.split(','):
+    let dd = d.strip()
+    if dd != "":
+      domainItems.add("\"" & escapeJson(dd) & "\"")
+  if (action == "add" or action == "remove") and domainItems.len == 0:
+    stderr.writeLine(RED & "Error: --domains must contain at least one domain" & RESET)
+    quit(1)
+  let json = "{\"" & action & "\":[" & domainItems.join(",") & "]}"
+  let path = fmt"/services/{sid}/domains"
+  let authHeaders = buildAuthHeaders("PUT", path, json, publicKey, secretKey)
+  let cmd = fmt"""curl -s -X PUT {apiUrl("/services/" & sid & "/domains")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
+  return execCurlBody(cmd, json)
+
+proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list: bool, info, logs, tail, sleep, wake, destroy, resize: string, resizeVcpu: int, execute, command, dumpBootstrap, dumpFile, network: string, vcpu: int, unfreezeOnDemand: bool, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy: string, inputFiles: seq[string], svcEnvs: seq[string], svcEnvFile, envAction, envTarget: string, publicKey: string, secretKey: string, domains = "", inputFilesPath: seq[string] = @[], addDomain = "", removeDomain = "", setDomains = "", domainsSet = false) =
   # Handle env subcommand
   if envAction != "":
     cmdServiceEnv(envAction, envTarget, svcEnvs, svcEnvFile, publicKey, secretKey)
@@ -1291,6 +1310,33 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
     elif status != 428:
       stderr.writeLine(RED & "Error: Failed to unlock service" & RESET)
       quit(1)
+    return
+
+  if addDomain != "":
+    if not domainsSet:
+      stderr.writeLine(RED & "Error: --domains required with --add-domain" & RESET)
+      quit(1)
+    let response = updateServiceDomains(addDomain, "add", domains, publicKey, secretKey)
+    echo GREEN & "Custom domains updated" & RESET
+    echo response
+    return
+
+  if removeDomain != "":
+    if not domainsSet:
+      stderr.writeLine(RED & "Error: --domains required with --remove-domain" & RESET)
+      quit(1)
+    let response = updateServiceDomains(removeDomain, "remove", domains, publicKey, secretKey)
+    echo GREEN & "Custom domains updated" & RESET
+    echo response
+    return
+
+  if setDomains != "":
+    if not domainsSet:
+      stderr.writeLine(RED & "Error: --domains required with --set-domains" & RESET)
+      quit(1)
+    let response = updateServiceDomains(setDomains, "custom_domains", domains, publicKey, secretKey)
+    echo GREEN & "Custom domains updated" & RESET
+    echo response
     return
 
   if redeploy != "":
@@ -2536,6 +2582,10 @@ proc main() =
     stderr.writeLine("  env delete <id>     Delete vault")
     stderr.writeLine("")
     stderr.writeLine("Service options:")
+    stderr.writeLine("  --domains DOMAINS   Comma-separated custom domains")
+    stderr.writeLine("  --add-domain ID     Add custom domains (requires --domains)")
+    stderr.writeLine("  --remove-domain ID  Remove custom domains (requires --domains)")
+    stderr.writeLine("  --set-domains ID    Replace all custom domains (requires --domains)")
     stderr.writeLine("  -e KEY=VALUE        Set environment variable (for vault)")
     stderr.writeLine("  --env-file FILE     Load env vars from file (for vault)")
     stderr.writeLine("")
@@ -2740,6 +2790,7 @@ proc main() =
     var list = false
     var info, logs, tail, sleep, wake, destroy, resize, execute, command, dumpBootstrap, dumpFile, network = ""
     var lock, unlock, redeploy = ""
+    var addDomain, removeDomain, setDomains = ""
     var snapshotId, snapshotName = ""
     var hot = false
     var vcpu = 0
@@ -2752,6 +2803,7 @@ proc main() =
     var svcEnvFile = ""
     var envAction, envTarget = ""
     var domains = ""
+    var domainsSet = false
     var i = 1
 
     # Check for env subcommand
@@ -2777,7 +2829,9 @@ proc main() =
       case args[i]
       of "--name": name = requireArg(args, i, args[i])
       of "--ports": ports = requireArg(args, i, args[i])
-      of "--domains": domains = requireArg(args, i, args[i])
+      of "--domains":
+        domains = requireArg(args, i, args[i])
+        domainsSet = true
       of "--bootstrap": bootstrap = requireArg(args, i, args[i])
       of "--bootstrap-file": bootstrapFile = requireArg(args, i, args[i])
       of "--type": serviceType = requireArg(args, i, args[i])
@@ -2795,6 +2849,9 @@ proc main() =
       of "--dump-file": dumpFile = requireArg(args, i, args[i])
       of "--lock": lock = requireArg(args, i, args[i])
       of "--unlock": unlock = requireArg(args, i, args[i])
+      of "--add-domain": addDomain = requireArg(args, i, args[i])
+      of "--remove-domain": removeDomain = requireArg(args, i, args[i])
+      of "--set-domains": setDomains = requireArg(args, i, args[i])
       of "--redeploy": redeploy = requireArg(args, i, args[i])
       of "--snapshot": snapshotId = requireArg(args, i, args[i])
       of "--snapshot-name": snapshotName = requireArg(args, i, args[i])
@@ -2836,7 +2893,7 @@ proc main() =
     if snapshotId != "":
       cmdSnapshot(false, "", "", snapshotId, "", "", "", "", "", "", snapshotName, "", "", hot, publicKey, secretKey)
       return
-    cmdService(name, ports, bootstrap, bootstrapFile, serviceType, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, network, vcpu, unfreezeOnDemand, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains = domains, inputFilesPath = inputFilesPath)
+    cmdService(name, ports, bootstrap, bootstrapFile, serviceType, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, network, vcpu, unfreezeOnDemand, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains = domains, inputFilesPath = inputFilesPath, addDomain = addDomain, removeDomain = removeDomain, setDomains = setDomains, domainsSet = domainsSet)
     return
 
   # Execute mode

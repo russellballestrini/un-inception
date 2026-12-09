@@ -1390,6 +1390,25 @@ void set_unfreeze_on_demand(const string& service_id, bool enabled, const string
     cout << GREEN << "Service unfreeze_on_demand set to " << enabled_str << RESET << endl;
 }
 
+string update_service_domains(const string& service_id, const string& action, const string& domains, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
+    if (action != "custom_domains" && action != "add" && action != "remove") {
+        return invalid_arg_json("invalid domain action (allowed: custom_domains, add, remove)");
+    }
+    string domains_arr = domains_json_array(domains);
+    if ((action == "add" || action == "remove") && domains_arr == "[]") {
+        return invalid_arg_json("domains must contain at least one domain");
+    }
+    string path = "/services/" + service_id + "/domains";
+    string body = "{\"" + action + "\":" + domains_arr + "}";
+    string auth_headers = build_auth_headers("PUT", path, body, public_key, secret_key);
+    string cmd = "curl -s -X PUT " + shell_quote(API_BASE + path) + " "
+                 "-H 'Content-Type: application/json' "
+                 + auth_headers + " "
+                 "--data-binary " + body_arg(body);
+    return exec_curl(cmd);
+}
+
 // ============================================================================
 // Library Functions for C++ SDK (matching C reference un.h)
 // ============================================================================
@@ -2700,7 +2719,7 @@ static string resolve_service_exec_job(const string& initial, const string& publ
     return result;
 }
 
-void cmd_service(const string& name, const string& ports, const string& type, const string& bootstrap, const string& bootstrap_file, const vector<string>& files, bool list, const string& info, const string& logs, const string& tail, const string& sleep, const string& wake, const string& destroy, const string& resize, const string& execute, const string& command, const string& dump_bootstrap, const string& dump_file, const string& redeploy, const string& network, int vcpu, const vector<string>& envs, const string& env_file, const string& env_action, const string& env_target, const string& set_unfreeze_on_demand_id, int set_unfreeze_on_demand_enabled, int unfreeze_on_demand, const string& public_key, const string& secret_key, const string& domains = "", const string& lock = "", const string& unlock = "", const vector<string>& files_path = {}) {
+void cmd_service(const string& name, const string& ports, const string& type, const string& bootstrap, const string& bootstrap_file, const vector<string>& files, bool list, const string& info, const string& logs, const string& tail, const string& sleep, const string& wake, const string& destroy, const string& resize, const string& execute, const string& command, const string& dump_bootstrap, const string& dump_file, const string& redeploy, const string& network, int vcpu, const vector<string>& envs, const string& env_file, const string& env_action, const string& env_target, const string& set_unfreeze_on_demand_id, int set_unfreeze_on_demand_enabled, int unfreeze_on_demand, const string& public_key, const string& secret_key, const string& domains = "", const string& lock = "", const string& unlock = "", const vector<string>& files_path = {}, const string& add_domain = "", const string& remove_domain = "", const string& set_domains = "", bool domains_specified = false) {
     // Handle service env subcommand
     if (!env_action.empty()) {
         cmd_service_env(env_action, env_target, envs, env_file, public_key, secret_key);
@@ -2772,6 +2791,53 @@ void cmd_service(const string& name, const string& ports, const string& type, co
     if (!unlock.empty()) {
         require_path_id(unlock);
         string result = service_unlock(unlock, public_key, secret_key);
+        cout << result << endl;
+        string err;
+        if (json_object_string(result, "error", err)) exit(1);
+        return;
+    }
+
+    if (!add_domain.empty()) {
+        require_path_id(add_domain);
+        if (!domains_specified) {
+            cerr << RED << "Error: --domains required with --add-domain" << RESET << endl;
+            exit(1);
+        }
+        if (domains_json_array(domains) == "[]") {
+            cerr << RED << "Error: --domains must contain at least one domain with --add-domain" << RESET << endl;
+            exit(1);
+        }
+        string result = update_service_domains(add_domain, "add", domains, public_key, secret_key);
+        cout << result << endl;
+        string err;
+        if (json_object_string(result, "error", err)) exit(1);
+        return;
+    }
+
+    if (!remove_domain.empty()) {
+        require_path_id(remove_domain);
+        if (!domains_specified) {
+            cerr << RED << "Error: --domains required with --remove-domain" << RESET << endl;
+            exit(1);
+        }
+        if (domains_json_array(domains) == "[]") {
+            cerr << RED << "Error: --domains must contain at least one domain with --remove-domain" << RESET << endl;
+            exit(1);
+        }
+        string result = update_service_domains(remove_domain, "remove", domains, public_key, secret_key);
+        cout << result << endl;
+        string err;
+        if (json_object_string(result, "error", err)) exit(1);
+        return;
+    }
+
+    if (!set_domains.empty()) {
+        require_path_id(set_domains);
+        if (!domains_specified) {
+            cerr << RED << "Error: --domains required with --set-domains" << RESET << endl;
+            exit(1);
+        }
+        string result = update_service_domains(set_domains, "custom_domains", domains, public_key, secret_key);
         cout << result << endl;
         string err;
         if (json_object_string(result, "error", err)) exit(1);
@@ -4187,12 +4253,46 @@ int main(int argc, char* argv[]) {
         int unfreeze_on_demand = -1;  // For service creation
         string domains, snapshot_id, snapshot_name;
         string lock_id, unlock_id;
+        string add_domain_id, remove_domain_id, set_domains_id;
+        bool domains_specified = false;
         bool snapshot_hot = false;
 
         for (int i = 2; i < argc; i++) {
             string arg = argv[i];
-            if (arg == "--name" && i+1 < argc) name = argv[++i];
-            else if (arg == "--domains" && i+1 < argc) domains = argv[++i];
+            if (arg == "--help" || arg == "-h") {
+                cout << "Usage: " << argv[0] << " service [options]" << endl << endl;
+                cout << "Service options:" << endl;
+                cout << "  --name NAME                    Create new service" << endl;
+                cout << "  --ports PORTS                  Comma-separated ports" << endl;
+                cout << "  --domains DOMAINS              Comma-separated custom domains" << endl;
+                cout << "  -l, --list                     List all services" << endl;
+                cout << "  --info ID                      Get service details" << endl;
+                cout << "  --logs ID                      Get all bootstrap logs" << endl;
+                cout << "  --tail ID                      Get recent bootstrap logs" << endl;
+                cout << "  --freeze ID                    Freeze a service" << endl;
+                cout << "  --unfreeze ID                  Unfreeze a service" << endl;
+                cout << "  --lock ID                      Lock service to prevent deletion" << endl;
+                cout << "  --unlock ID                    Unlock service" << endl;
+                cout << "  --add-domain ID                Add custom domains (requires --domains)" << endl;
+                cout << "  --remove-domain ID             Remove custom domains (requires --domains)" << endl;
+                cout << "  --set-domains ID               Replace all custom domains (requires --domains)" << endl;
+                cout << "  --destroy ID                   Destroy a service" << endl;
+                cout << "  --resize ID                    Resize service (requires -v/--vcpu)" << endl;
+                cout << "  --set-unfreeze-on-demand ID true|false  Set auto-unfreeze on HTTP request" << endl;
+                cout << "  --execute ID --command CMD     Execute command in service" << endl;
+                cout << "  --redeploy ID                  Re-run bootstrap script" << endl;
+                cout << "  --snapshot ID                  Create snapshot of service" << endl;
+                return 0;
+            }
+            else if (arg == "--name" && i+1 < argc) name = argv[++i];
+            else if (arg == "--domains") {
+                if (i+1 >= argc) {
+                    cerr << RED << "Error: --domains requires a value" << RESET << endl;
+                    return 1;
+                }
+                domains = argv[++i];
+                domains_specified = true;
+            }
             else if (arg == "--snapshot" && i+1 < argc) snapshot_id = argv[++i];
             else if (arg == "--snapshot-name" && i+1 < argc) snapshot_name = argv[++i];
             else if (arg == "--hot") snapshot_hot = true;
@@ -4245,6 +4345,27 @@ int main(int argc, char* argv[]) {
                 }
                 unlock_id = argv[++i];
             }
+            else if (arg == "--add-domain") {
+                if (i+1 >= argc) {
+                    cerr << RED << "Error: --add-domain requires a service ID" << RESET << endl;
+                    return 1;
+                }
+                add_domain_id = argv[++i];
+            }
+            else if (arg == "--remove-domain") {
+                if (i+1 >= argc) {
+                    cerr << RED << "Error: --remove-domain requires a service ID" << RESET << endl;
+                    return 1;
+                }
+                remove_domain_id = argv[++i];
+            }
+            else if (arg == "--set-domains") {
+                if (i+1 >= argc) {
+                    cerr << RED << "Error: --set-domains requires a service ID" << RESET << endl;
+                    return 1;
+                }
+                set_domains_id = argv[++i];
+            }
             else if (arg == "--destroy" && i+1 < argc) destroy = argv[++i];
             else if (arg == "--resize" && i+1 < argc) resize = argv[++i];
             else if (arg == "--execute" && i+1 < argc) execute = argv[++i];
@@ -4296,7 +4417,7 @@ int main(int argc, char* argv[]) {
             return json_object_string(result, "error", err) ? 1 : 0;
         }
 
-        cmd_service(name, ports, type, bootstrap, bootstrap_file, files, list, info, logs, tail, sleep, wake, destroy, resize, execute, command, dump_bootstrap, dump_file, redeploy, network, vcpu, envs, env_file, env_action, env_target, set_unfreeze_on_demand_id, set_unfreeze_on_demand_enabled, unfreeze_on_demand, public_key, secret_key, domains, lock_id, unlock_id, files_path);
+        cmd_service(name, ports, type, bootstrap, bootstrap_file, files, list, info, logs, tail, sleep, wake, destroy, resize, execute, command, dump_bootstrap, dump_file, redeploy, network, vcpu, envs, env_file, env_action, env_target, set_unfreeze_on_demand_id, set_unfreeze_on_demand_enabled, unfreeze_on_demand, public_key, secret_key, domains, lock_id, unlock_id, files_path, add_domain_id, remove_domain_id, set_domains_id, domains_specified);
         return 0;
     }
 

@@ -175,6 +175,9 @@ class Args {
   String? serviceName;
   String? servicePorts;
   String? serviceDomains;
+  String? serviceAddDomain;
+  String? serviceRemoveDomain;
+  String? serviceSetDomains;
   String? serviceType;
   String? serviceBootstrap;
   String? serviceBootstrapFile;
@@ -952,6 +955,15 @@ Future<bool> serviceEnvDelete(String serviceId, String publicKey, String? secret
   }
 }
 
+Future<Map<String, dynamic>> updateServiceDomains(String serviceId, List<String> domains, String action, String publicKey, String? secretKey) async {
+  final key = action.isEmpty ? 'custom_domains' : action;
+  if (key != 'custom_domains' && key != 'add' && key != 'remove') {
+    throw ArgumentError('action must be custom_domains, add, or remove');
+  }
+  final payload = {key: domains};
+  return await apiRequestCurl('/services/${validatePathSegment(serviceId)}/domains', 'PUT', jsonEncode(payload), publicKey, secretKey);
+}
+
 Future<void> cmdServiceEnv(Args args) async {
   final keys = getApiKeys(args.apiKey, argsPublicKey: args.publicKey, account: args.account);
   final publicKey = keys[0]!;
@@ -1380,6 +1392,29 @@ Future<void> cmdService(Args args) async {
     await apiRequestCurl('/services/${validatePathSegment(args.serviceResize)}', 'PATCH', jsonEncode(payload), publicKey, secretKey);
     final ram = args.serviceResizeVcpu * 2;
     print('${green}Service resized to ${args.serviceResizeVcpu} vCPU, $ram GB RAM$reset');
+    return;
+  }
+
+  if (args.serviceAddDomain != null || args.serviceRemoveDomain != null || args.serviceSetDomains != null) {
+    final targetId = args.serviceAddDomain ?? args.serviceRemoveDomain ?? args.serviceSetDomains!;
+    final flag = args.serviceAddDomain != null
+        ? '--add-domain'
+        : (args.serviceRemoveDomain != null ? '--remove-domain' : '--set-domains');
+    final action = args.serviceAddDomain != null
+        ? 'add'
+        : (args.serviceRemoveDomain != null ? 'remove' : 'custom_domains');
+    if (args.serviceDomains == null) {
+      stderr.writeln('${red}Error: --domains required with $flag$reset');
+      exit(1);
+    }
+    final domainList = args.serviceDomains!.split(',').map((d) => d.trim()).where((d) => d.isNotEmpty).toList();
+    if (action != 'custom_domains' && domainList.isEmpty) {
+      stderr.writeln('${red}Error: --domains requires at least one domain with $flag$reset');
+      exit(1);
+    }
+    final result = await updateServiceDomains(targetId, domainList, action, publicKey, secretKey);
+    print('${green}Service domains updated: $targetId$reset');
+    print(jsonEncode(result));
     return;
   }
 
@@ -2878,6 +2913,15 @@ Args parseArgs(List<String> argv) {
       case '--resize':
         args.serviceResize = requireArg(flag);
         break;
+      case '--add-domain':
+        args.serviceAddDomain = requireArg(flag);
+        break;
+      case '--remove-domain':
+        args.serviceRemoveDomain = requireArg(flag);
+        break;
+      case '--set-domains':
+        args.serviceSetDomains = requireArg(flag);
+        break;
       case '--execute':
         args.serviceExecute = requireArg(flag);
         break;
@@ -3153,6 +3197,7 @@ Service options:
   --list            List services
   --name NAME       Service name
   --ports PORTS     Comma-separated ports
+  --domains DOMAINS Comma-separated custom domains
   --type TYPE       Service type (minecraft/mumble/teamspeak/source/tcp/udp)
   --bootstrap CMD   Bootstrap command
   -e KEY=VALUE      Environment variable for vault
@@ -3167,6 +3212,10 @@ Service options:
   --show-freeze-page ID   Set show-freeze-page for service
   --show-freeze-page-enabled BOOL   Enable/disable (default: true)
   --destroy ID      Destroy service
+  --resize ID       Resize service (requires -v/--vcpu N)
+  --add-domain ID   Add custom domains (requires --domains)
+  --remove-domain ID  Remove custom domains (requires --domains)
+  --set-domains ID  Replace all custom domains (requires --domains)
   --redeploy ID     Redeploy service
   --execute ID      Execute command in service
   --command CMD     Command to execute (with --execute)

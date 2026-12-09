@@ -1203,6 +1203,22 @@ function Un.service_unlock(service_id, opts)
     return Un.api_request_with_sudo("POST", "/services/" .. service_id .. "/unlock", {}, opts)
 end
 
+function Un.service_update_domains(service_id, domains, action, opts)
+    action = action or "custom_domains"
+    if action ~= "custom_domains" and action ~= "add" and action ~= "remove" then
+        Un.set_error("Invalid domains action: " .. tostring(action))
+        return nil
+    end
+    if not Un.path_id(service_id, "service id") then return nil end
+    local payload
+    if type(domains) == "table" and #domains > 0 then
+        payload = { [action] = domains }
+    else
+        payload = '{"' .. action .. '":[]}'
+    end
+    return Un.api_request("PUT", "/services/" .. service_id .. "/domains", payload, opts)
+end
+
 function Un.service_set_unfreeze_on_demand(service_id, enabled, opts)
     if not Un.path_id(service_id, "service id") then return nil end
     return Un.api_request("PATCH", "/services/" .. service_id, { unfreeze_on_demand = enabled }, opts)
@@ -2572,6 +2588,8 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         local has_env = false
         local snap = {}
         local uod_enabled = nil
+        local domains_provided = false
+        local domains_list = {}
 
         while i <= #args do
             if args[i] == "--list" or args[i] == "-l" then
@@ -2602,12 +2620,13 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 i = i + 1
             elseif args[i] == "--domains" then
                 local raw_domains = require_arg(args, i + 1, "--domains")
-                create.custom_domains = {}
+                domains_provided = true
+                domains_list = {}
                 for d in raw_domains:gmatch("[^,]+") do
                     d = d:match("^%s*(.-)%s*$")
-                    if d ~= "" then table.insert(create.custom_domains, d) end
+                    if d ~= "" then table.insert(domains_list, d) end
                 end
-                if #create.custom_domains == 0 then create.custom_domains = nil end
+                create.custom_domains = (#domains_list > 0) and domains_list or nil
                 i = i + 1
             elseif args[i] == "--type" then
                 create.service_type = require_arg(args, i + 1, "--type")
@@ -2647,6 +2666,30 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                     os.exit(1)
                 end
                 action = "unlock"
+                target = args[i + 1]
+                i = i + 1
+            elseif args[i] == "--add-domain" then
+                if i + 1 > #args or not args[i + 1] or args[i + 1] == "" or args[i + 1]:sub(1, 1) == "-" then
+                    io.stderr:write(RED .. "Error: --add-domain requires a service ID" .. RESET .. "\n")
+                    os.exit(1)
+                end
+                action = "add-domain"
+                target = args[i + 1]
+                i = i + 1
+            elseif args[i] == "--remove-domain" then
+                if i + 1 > #args or not args[i + 1] or args[i + 1] == "" or args[i + 1]:sub(1, 1) == "-" then
+                    io.stderr:write(RED .. "Error: --remove-domain requires a service ID" .. RESET .. "\n")
+                    os.exit(1)
+                end
+                action = "remove-domain"
+                target = args[i + 1]
+                i = i + 1
+            elseif args[i] == "--set-domains" then
+                if i + 1 > #args or not args[i + 1] or args[i + 1] == "" or args[i + 1]:sub(1, 1) == "-" then
+                    io.stderr:write(RED .. "Error: --set-domains requires a service ID" .. RESET .. "\n")
+                    os.exit(1)
+                end
+                action = "set-domains"
                 target = args[i + 1]
                 i = i + 1
             elseif args[i] == "--redeploy" then
@@ -2842,6 +2885,50 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 os.exit(1)
             end
             print(GREEN .. "Service unlocked: " .. target .. RESET)
+        elseif action == "add-domain" then
+            if not domains_provided then
+                io.stderr:write(RED .. "Error: --domains required with --add-domain" .. RESET .. "\n")
+                os.exit(1)
+            end
+            if #domains_list == 0 then
+                io.stderr:write(RED .. "Error: --domains must specify at least one domain with --add-domain" .. RESET .. "\n")
+                os.exit(1)
+            end
+            local result = Un.service_update_domains(target, domains_list, "add")
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "add-domain failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            print(GREEN .. "Domains added to " .. target .. RESET)
+            print("Domains: " .. table.concat(result.custom_domains or {}, ", "))
+        elseif action == "remove-domain" then
+            if not domains_provided then
+                io.stderr:write(RED .. "Error: --domains required with --remove-domain" .. RESET .. "\n")
+                os.exit(1)
+            end
+            if #domains_list == 0 then
+                io.stderr:write(RED .. "Error: --domains must specify at least one domain with --remove-domain" .. RESET .. "\n")
+                os.exit(1)
+            end
+            local result = Un.service_update_domains(target, domains_list, "remove")
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "remove-domain failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            print(GREEN .. "Domains removed from " .. target .. RESET)
+            print("Domains: " .. table.concat(result.custom_domains or {}, ", "))
+        elseif action == "set-domains" then
+            if not domains_provided then
+                io.stderr:write(RED .. "Error: --domains required with --set-domains" .. RESET .. "\n")
+                os.exit(1)
+            end
+            local result = Un.service_update_domains(target, domains_list, "custom_domains")
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "set-domains failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            print(GREEN .. "Domains set for " .. target .. RESET)
+            print("Domains: " .. table.concat(result.custom_domains or {}, ", "))
         elseif action == "redeploy" then
             if not target or target == "" then
                 io.stderr:write(RED .. "Error: --redeploy requires a service ID" .. RESET .. "\n")
@@ -3001,7 +3088,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             print(GREEN .. "Service created" .. RESET)
             print(json.encode(result))
         else
-            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--lock ID|--unlock ID|--redeploy ID [--bootstrap CMD|--bootstrap-file F] [-f FILE]|--freeze ID|--unfreeze ID|--logs ID|--tail ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--snapshot ID [--snapshot-name N] [--hot]|--name NAME [--ports P] [--domains D] [--type T] [--unfreeze-on-demand] [-e KEY=VAL] [--env-file F] [-f FILE] [--bootstrap CMD|--bootstrap-file F]")
+            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--lock ID|--unlock ID|--add-domain ID --domains D|--remove-domain ID --domains D|--set-domains ID --domains D|--redeploy ID [--bootstrap CMD|--bootstrap-file F] [-f FILE]|--freeze ID|--unfreeze ID|--logs ID|--tail ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--snapshot ID [--snapshot-name N] [--hot]|--name NAME [--ports P] [--domains D] [--type T] [--unfreeze-on-demand] [-e KEY=VAL] [--env-file F] [-f FILE] [--bootstrap CMD|--bootstrap-file F]")
             os.exit(1)
         end
     elseif cmd == "snapshot" then
@@ -3386,6 +3473,10 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         print("  --account N   Use account N from accounts.csv")
         print("")
         print("Service options:")
+        print("  --add-domain ID             Add custom domains (requires --domains)")
+        print("  --remove-domain ID          Remove custom domains (requires --domains)")
+        print("  --set-domains ID            Replace all custom domains (requires --domains)")
+        print("  --domains DOMAINS           Custom domains (comma-separated)")
         print("  --logs ID                   Get all service logs")
         print("  --tail ID                   Get last 9000 lines of service logs")
         print("  --dump-bootstrap ID [FILE]  Dump bootstrap script from service")

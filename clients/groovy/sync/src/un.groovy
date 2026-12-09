@@ -1588,6 +1588,20 @@ def serviceResize(String serviceId, int vcpu, Map options = [:]) {
     return apiRequestPatch("/services/${pathId(serviceId, 'service ID')}", [vcpu: vcpu], publicKey, secretKey)
 }
 
+/**
+ * Update a service's custom domains (PUT /services/{id}/domains).
+ *
+ * @param action "custom_domains" (replace), "add" (merge), or "remove" (subtract)
+ */
+def updateServiceDomains(String serviceId, List<String> domains, String action = 'custom_domains', Map options = [:]) {
+    def key = (action == null || action.isEmpty()) ? 'custom_domains' : action
+    if (!(key in ['custom_domains', 'add', 'remove'])) {
+        throw new IllegalArgumentException("action must be custom_domains, add, or remove")
+    }
+    def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
+    return apiRequest("/services/${pathId(serviceId, 'service ID')}/domains", 'PUT', [(key): (domains ?: [])], publicKey, secretKey)
+}
+
 // ============================================================================
 // Snapshot Functions
 // ============================================================================
@@ -2478,6 +2492,9 @@ class Args {
     String serviceName = null
     String servicePorts = null
     String serviceDomains = null
+    String serviceAddDomain = null
+    String serviceRemoveDomain = null
+    String serviceSetDomains = null
     String serviceType = null
     String serviceBootstrap = null
     String serviceBootstrapFile = null
@@ -3465,6 +3482,28 @@ def cmdService(args) {
         return
     }
 
+    if (args.serviceAddDomain != null || args.serviceRemoveDomain != null || args.serviceSetDomains != null) {
+        def targetId = args.serviceAddDomain != null ? args.serviceAddDomain
+            : (args.serviceRemoveDomain != null ? args.serviceRemoveDomain : args.serviceSetDomains)
+        def flag = args.serviceAddDomain != null ? '--add-domain'
+            : (args.serviceRemoveDomain != null ? '--remove-domain' : '--set-domains')
+        def action = args.serviceAddDomain != null ? 'add'
+            : (args.serviceRemoveDomain != null ? 'remove' : 'custom_domains')
+        if (args.serviceDomains == null) {
+            System.err.println("${RED}Error: --domains required with ${flag}${RESET}")
+            System.exit(1)
+        }
+        def domainList = args.serviceDomains.split(',').collect { it.trim() }.findAll { !it.isEmpty() }
+        if (action != 'custom_domains' && domainList.isEmpty()) {
+            System.err.println("${RED}Error: --domains requires at least one domain with ${flag}${RESET}")
+            System.exit(1)
+        }
+        def output = apiRequest("/services/${pathId(targetId, 'service ID')}/domains", 'PUT', [(action): domainList], publicKey, secretKey)
+        println("${GREEN}Service domains updated: ${targetId}${RESET}")
+        println(JsonOutput.prettyPrint(JsonOutput.toJson(output)))
+        return
+    }
+
     if (args.serviceSetUnfreezeOnDemand != null) {
         if (args.serviceUnfreezeOnDemandValue == null) {
             System.err.println("${RED}Error: --set-unfreeze-on-demand requires ID and true|false${RESET}")
@@ -3912,6 +3951,15 @@ def parseArgs(argv) {
             case '--resize':
                 args.serviceResize = requireArg(curFlag)
                 break
+            case '--add-domain':
+                args.serviceAddDomain = requireArg(curFlag)
+                break
+            case '--remove-domain':
+                args.serviceRemoveDomain = requireArg(curFlag)
+                break
+            case '--set-domains':
+                args.serviceSetDomains = requireArg(curFlag)
+                break
             case '--unfreeze-on-demand':
                 args.serviceUnfreezeOnDemand = true
                 break
@@ -4013,6 +4061,7 @@ Service options:
   --list              List services
   --name NAME         Service name (creates service)
   --ports PORTS       Comma-separated ports
+  --domains DOMAINS   Comma-separated custom domains
   --type TYPE         Service type
   --bootstrap CMD     Bootstrap command
   -e KEY=VALUE        Set env var in vault (when creating)
@@ -4025,6 +4074,9 @@ Service options:
   --destroy ID        Destroy service
   --redeploy ID       Redeploy service
   --resize ID         Resize service (requires --vcpu N)
+  --add-domain ID     Add custom domains (requires --domains)
+  --remove-domain ID  Remove custom domains (requires --domains)
+  --set-domains ID    Replace all custom domains (requires --domains)
   --unfreeze-on-demand
                       Enable auto-unfreeze on HTTP request (with --name)
   --set-unfreeze-on-demand ID true|false

@@ -483,6 +483,8 @@ api_request <- function(endpoint, public_key, secret_key, method = "GET", data =
             response <- POST(url, headers, body = body_content, encode = "raw", timeout(300), NO_REDIRECT)
         } else if (method == "DELETE") {
             response <- DELETE(url, headers, body = body_content, encode = "raw", timeout(300), NO_REDIRECT)
+        } else if (method == "PUT") {
+            response <- PUT(url, headers, body = body_content, encode = "raw", timeout(300), NO_REDIRECT)
         } else if (method == "PATCH") {
             response <- PATCH(url, headers, body = body_content, encode = "raw", timeout(300), NO_REDIRECT)
         } else {
@@ -553,6 +555,8 @@ api_request_with_sudo <- function(endpoint, public_key, secret_key, method = "DE
             response <- POST(url, headers, body = body_content, encode = "raw", timeout(300), NO_REDIRECT)
         } else if (method == "DELETE") {
             response <- DELETE(url, headers, body = body_content, encode = "raw", timeout(300), NO_REDIRECT)
+        } else if (method == "PUT") {
+            response <- PUT(url, headers, body = body_content, encode = "raw", timeout(300), NO_REDIRECT)
         } else if (method == "PATCH") {
             response <- PATCH(url, headers, body = body_content, encode = "raw", timeout(300), NO_REDIRECT)
         } else {
@@ -1146,7 +1150,11 @@ service_create <- function(name, ports = NULL, domains = NULL, bootstrap = NULL,
     creds <- get_credentials(public_key, secret_key)
     if (!is.null(ports)) payload$ports <- parse_ports_list(ports)
     # as.list keeps a single domain a JSON array under auto_unbox
-    if (!is.null(domains)) payload$custom_domains <- as.list(trimws(strsplit(domains, ",")[[1]]))
+    if (!is.null(domains)) {
+        d_vec <- trimws(strsplit(domains, ",", fixed = TRUE)[[1]])
+        d_vec <- d_vec[nzchar(d_vec)]
+        if (length(d_vec) > 0) payload$custom_domains <- as.list(d_vec)
+    }
     if (!is.null(bootstrap)) payload$bootstrap <- bootstrap
     if (network != "semitrusted") payload$network_mode <- network
     return(api_request("/services", creds$public_key, creds$secret_key,
@@ -1221,6 +1229,31 @@ service_unlock <- function(service_id, public_key = NULL, secret_key = NULL) {
     api_request_with_sudo(paste0("/services/", validate_resource_id(service_id), "/unlock"), creds$public_key, creds$secret_key,
                           method = "POST", data = list())
     return(TRUE)
+}
+
+#' Update Custom Domains for a Service
+#'
+#' @param service_id Service ID
+#' @param domains Character vector or list of domain strings
+#' @param action "custom_domains" (replace), "add" (merge), or "remove" (subtract)
+#' @param public_key API public key (optional)
+#' @param secret_key API secret key (optional)
+#' @return API response list with updated domains
+#' @export
+service_update_domains <- function(service_id, domains = character(0), action = "custom_domains",
+                                   public_key = NULL, secret_key = NULL) {
+    if (!(action %in% c("custom_domains", "add", "remove"))) {
+        stop(sprintf("Invalid action '%s': must be 'custom_domains', 'add', or 'remove'", action))
+    }
+    creds <- get_credentials(public_key, secret_key)
+    domain_vec <- trimws(as.character(unlist(domains)))
+    domain_vec <- domain_vec[nzchar(domain_vec)]
+    payload <- list()
+    # as.list keeps a single or empty domain vector a JSON array under auto_unbox
+    payload[[action]] <- as.list(domain_vec)
+    return(api_request(paste0("/services/", validate_resource_id(service_id), "/domains"),
+                       creds$public_key, creds$secret_key,
+                       method = "PUT", data = payload))
 }
 
 #' Set Unfreeze On Demand
@@ -3360,6 +3393,56 @@ cmd_service <- function(args) {
         return()
     }
 
+    if (!is.null(args$add_domain)) {
+        if (is.null(args$domains)) {
+            cat(sprintf("%sError: --domains required with --add-domain%s\n", RED, RESET), file = stderr())
+            quit(status = 1)
+        }
+        domains_vec <- trimws(strsplit(args$domains, ",", fixed = TRUE)[[1]])
+        domains_vec <- domains_vec[nzchar(domains_vec)]
+        if (length(domains_vec) == 0) {
+            cat(sprintf("%sError: --domains must specify at least one domain with --add-domain%s\n", RED, RESET), file = stderr())
+            quit(status = 1)
+        }
+        result <- api_request(paste0("/services/", validate_resource_id(args$add_domain), "/domains"),
+                              public_key, secret_key, method = "PUT", data = list(add = as.list(domains_vec)))
+        cat(sprintf("%sDomains added to %s%s\n", GREEN, args$add_domain, RESET))
+        cat(sprintf("Domains: %s\n", paste(unlist(result$custom_domains), collapse = ", ")))
+        return()
+    }
+
+    if (!is.null(args$remove_domain)) {
+        if (is.null(args$domains)) {
+            cat(sprintf("%sError: --domains required with --remove-domain%s\n", RED, RESET), file = stderr())
+            quit(status = 1)
+        }
+        domains_vec <- trimws(strsplit(args$domains, ",", fixed = TRUE)[[1]])
+        domains_vec <- domains_vec[nzchar(domains_vec)]
+        if (length(domains_vec) == 0) {
+            cat(sprintf("%sError: --domains must specify at least one domain with --remove-domain%s\n", RED, RESET), file = stderr())
+            quit(status = 1)
+        }
+        result <- api_request(paste0("/services/", validate_resource_id(args$remove_domain), "/domains"),
+                              public_key, secret_key, method = "PUT", data = list(remove = as.list(domains_vec)))
+        cat(sprintf("%sDomains removed from %s%s\n", GREEN, args$remove_domain, RESET))
+        cat(sprintf("Domains: %s\n", paste(unlist(result$custom_domains), collapse = ", ")))
+        return()
+    }
+
+    if (!is.null(args$set_domains)) {
+        if (is.null(args$domains)) {
+            cat(sprintf("%sError: --domains required with --set-domains%s\n", RED, RESET), file = stderr())
+            quit(status = 1)
+        }
+        domains_vec <- trimws(strsplit(args$domains, ",", fixed = TRUE)[[1]])
+        domains_vec <- domains_vec[nzchar(domains_vec)]
+        result <- api_request(paste0("/services/", validate_resource_id(args$set_domains), "/domains"),
+                              public_key, secret_key, method = "PUT", data = list(custom_domains = as.list(domains_vec)))
+        cat(sprintf("%sDomains set for %s%s\n", GREEN, args$set_domains, RESET))
+        cat(sprintf("Domains: %s\n", paste(unlist(result$custom_domains), collapse = ", ")))
+        return()
+    }
+
     if (!is.null(args$redeploy)) {
         payload <- list()
         if (!is.null(args$bootstrap)) {
@@ -3532,8 +3615,9 @@ cmd_service <- function(args) {
 
         if (!is.null(args$domains)) {
             # as.list keeps a single domain a JSON array under auto_unbox
-            domains_vec <- as.list(trimws(strsplit(args$domains, ",")[[1]]))
-            payload$custom_domains <- domains_vec
+            d_vec <- trimws(strsplit(args$domains, ",", fixed = TRUE)[[1]])
+            d_vec <- d_vec[nzchar(d_vec)]
+            if (length(d_vec) > 0) payload$custom_domains <- as.list(d_vec)
         }
 
         if (!is.null(args$type)) {
@@ -3701,6 +3785,9 @@ parse_args <- function() {
         snapshot_unlock = NULL,
         service_lock = NULL,
         service_unlock = NULL,
+        add_domain = NULL,
+        remove_domain = NULL,
+        set_domains = NULL,
         image_publish = NULL,
         source_type = NULL,
         image_visibility = NULL,
@@ -3866,6 +3953,30 @@ parse_args <- function() {
             i <- i + 2
         } else if (arg == "--resize") {
             result$resize <- require_arg(args, i + 1, arg)
+            i <- i + 2
+        } else if (arg == "--add-domain") {
+            val <- require_arg(args, i + 1, arg)
+            if (!nzchar(val) || startsWith(val, "-")) {
+                cat(sprintf("%sError: --add-domain requires a service ID%s\n", RED, RESET), file = stderr())
+                quit(status = 1)
+            }
+            result$add_domain <- val
+            i <- i + 2
+        } else if (arg == "--remove-domain") {
+            val <- require_arg(args, i + 1, arg)
+            if (!nzchar(val) || startsWith(val, "-")) {
+                cat(sprintf("%sError: --remove-domain requires a service ID%s\n", RED, RESET), file = stderr())
+                quit(status = 1)
+            }
+            result$remove_domain <- val
+            i <- i + 2
+        } else if (arg == "--set-domains") {
+            val <- require_arg(args, i + 1, arg)
+            if (!nzchar(val) || startsWith(val, "-")) {
+                cat(sprintf("%sError: --set-domains requires a service ID%s\n", RED, RESET), file = stderr())
+                quit(status = 1)
+            }
+            result$set_domains <- val
             i <- i + 2
         } else if (arg == "--dump-bootstrap") {
             result$dump_bootstrap <- require_arg(args, i + 1, arg)
@@ -4103,6 +4214,10 @@ main <- function() {
         cat("  --info ID           Get service details\n", file = stderr())
         cat("  --logs ID           Get all service logs\n", file = stderr())
         cat("  --tail ID           Get last 9000 lines of service logs\n", file = stderr())
+        cat("  --add-domain ID     Add custom domains (requires --domains)\n", file = stderr())
+        cat("  --remove-domain ID  Remove custom domains (requires --domains)\n", file = stderr())
+        cat("  --set-domains ID    Replace all custom domains (requires --domains)\n", file = stderr())
+        cat("  --domains DOMAINS   Custom domains (comma-separated)\n", file = stderr())
         cat("\nService env commands:\n", file = stderr())
         cat("  env status <id>     Show vault status\n", file = stderr())
         cat("  env set <id>        Set vault (-e KEY=VALUE or --env-file FILE)\n", file = stderr())

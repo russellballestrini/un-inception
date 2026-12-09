@@ -1471,6 +1471,22 @@ sub service-unlock(Str $service-id, Str :$public-key, Str :$secret-key) returns 
     return api-request-with-sudo("/services/{path-id($service-id)}/unlock", 'POST', :$public-key, :$secret-key);
 }
 
+#| Update custom domains for a service
+sub service-update-domains(
+    Str $service-id,
+    @domains,
+    Str :$action = 'custom_domains',
+    Str :$public-key,
+    Str :$secret-key
+) returns Hash is export {
+    unless $action eq any(<custom_domains add remove>) {
+        die X::AdHoc.new(message => "Invalid domains action '$action': must be 'custom_domains', 'add', or 'remove'");
+    }
+    my @clean = @domains.map(*.Str.trim).grep(*.chars);
+    my %payload = $action => @clean.Array;
+    return api-request("/services/{path-id($service-id)}/domains", 'PUT', %payload, :$public-key, :$secret-key);
+}
+
 #| Set unfreeze-on-demand for a service
 sub service-set-unfreeze-on-demand(Str $service-id, Bool $enabled, Str :$public-key, Str :$secret-key) returns Bool is export {
     my %payload = unfreeze_on_demand => $enabled;
@@ -2522,6 +2538,9 @@ sub cmd-service(@args, Int :$account-index = -1) {
     my $destroy-id = '';
     my $lock-id = '';
     my $unlock-id = '';
+    my $add-domain-id = '';
+    my $remove-domain-id = '';
+    my $set-domains-id = '';
     my $redeploy-id = '';
     my $resize-id = '';
     my $snapshot-id = '';
@@ -2538,6 +2557,7 @@ sub cmd-service(@args, Int :$account-index = -1) {
     my $vcpu = 0;
     my $unfreeze-on-demand = False;
     my $domains = '';
+    my Bool $domains-provided = False;
     my %env-map;
     my $env-file-content;
     my @input-files;
@@ -2556,6 +2576,7 @@ sub cmd-service(@args, Int :$account-index = -1) {
                 }
                 $i++;
                 $domains = @args[$i] // '';
+                $domains-provided = True;
             }
             when '--info' {
                 if $i + 1 >= @args.elems {
@@ -2650,6 +2671,30 @@ sub cmd-service(@args, Int :$account-index = -1) {
                 }
                 $i++;
                 $unlock-id = @args[$i];
+            }
+            when '--add-domain' {
+                if $i + 1 >= @args.elems || !@args[$i + 1].defined || @args[$i + 1] eq '' || @args[$i + 1].starts-with('-') {
+                    note "{$RED}Error: --add-domain requires a service ID{$RESET}";
+                    exit 1;
+                }
+                $i++;
+                $add-domain-id = @args[$i];
+            }
+            when '--remove-domain' {
+                if $i + 1 >= @args.elems || !@args[$i + 1].defined || @args[$i + 1] eq '' || @args[$i + 1].starts-with('-') {
+                    note "{$RED}Error: --remove-domain requires a service ID{$RESET}";
+                    exit 1;
+                }
+                $i++;
+                $remove-domain-id = @args[$i];
+            }
+            when '--set-domains' {
+                if $i + 1 >= @args.elems || !@args[$i + 1].defined || @args[$i + 1] eq '' || @args[$i + 1].starts-with('-') {
+                    note "{$RED}Error: --set-domains requires a service ID{$RESET}";
+                    exit 1;
+                }
+                $i++;
+                $set-domains-id = @args[$i];
             }
             when '--redeploy' {
                 if $i + 1 >= @args.elems {
@@ -2962,6 +3007,50 @@ sub cmd-service(@args, Int :$account-index = -1) {
     if $unlock-id {
         service-unlock(cli-path-id($unlock-id, 'service ID'), :$public-key, :$secret-key);
         say "{$GREEN}Service unlocked: $unlock-id{$RESET}";
+        return;
+    }
+
+    if $add-domain-id {
+        unless $domains-provided {
+            note "{$RED}Error: --domains required with --add-domain{$RESET}";
+            exit 1;
+        }
+        my @doms = $domains.split(',').map(*.trim).grep(*.chars);
+        unless @doms.elems > 0 {
+            note "{$RED}Error: --domains must specify at least one domain with --add-domain{$RESET}";
+            exit 1;
+        }
+        my %result = service-update-domains(cli-path-id($add-domain-id, 'service ID'), @doms, :action('add'), :$public-key, :$secret-key);
+        say "{$GREEN}Domains added to $add-domain-id{$RESET}";
+        say "Domains: {(%result<custom_domains> // []).join(', ')}";
+        return;
+    }
+
+    if $remove-domain-id {
+        unless $domains-provided {
+            note "{$RED}Error: --domains required with --remove-domain{$RESET}";
+            exit 1;
+        }
+        my @doms = $domains.split(',').map(*.trim).grep(*.chars);
+        unless @doms.elems > 0 {
+            note "{$RED}Error: --domains must specify at least one domain with --remove-domain{$RESET}";
+            exit 1;
+        }
+        my %result = service-update-domains(cli-path-id($remove-domain-id, 'service ID'), @doms, :action('remove'), :$public-key, :$secret-key);
+        say "{$GREEN}Domains removed from $remove-domain-id{$RESET}";
+        say "Domains: {(%result<custom_domains> // []).join(', ')}";
+        return;
+    }
+
+    if $set-domains-id {
+        unless $domains-provided {
+            note "{$RED}Error: --domains required with --set-domains{$RESET}";
+            exit 1;
+        }
+        my @doms = $domains.split(',').map(*.trim).grep(*.chars);
+        my %result = service-update-domains(cli-path-id($set-domains-id, 'service ID'), @doms, :action('custom_domains'), :$public-key, :$secret-key);
+        say "{$GREEN}Domains set for $set-domains-id{$RESET}";
+        say "Domains: {(%result<custom_domains> // []).join(', ')}";
         return;
     }
 
@@ -3955,6 +4044,10 @@ sub MAIN(*@args is copy) is export {
         note "  --json              Output as JSON array";
         note "";
         note "Service options:";
+        note "  --add-domain ID             Add custom domains (requires --domains)";
+        note "  --remove-domain ID          Remove custom domains (requires --domains)";
+        note "  --set-domains ID            Replace all custom domains (requires --domains)";
+        note "  --domains DOMAINS           Custom domains (comma-separated)";
         note "  --logs ID                   Get all service logs";
         note "  --tail ID                   Get last 9000 lines of service logs";
         note "  --dump-bootstrap ID [FILE]  Dump bootstrap script from service";

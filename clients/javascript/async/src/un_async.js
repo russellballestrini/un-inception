@@ -2435,6 +2435,25 @@ async function resizeService(serviceId, vcpu, publicKey, secretKey) {
   return makeRequest('PATCH', `/services/${validatePathSegment(serviceId, 'serviceId')}`, publicKey, secretKey, { vcpu });
 }
 
+/**
+ * Update a service's custom domains (PUT /services/{id}/domains).
+ *
+ * @param {string} serviceId - Service ID
+ * @param {string[]} domains - Domain names
+ * @param {string} [action='custom_domains'] - 'custom_domains' (replace), 'add', or 'remove'
+ * Returns: Promise<Object>
+ */
+async function updateServiceDomains(serviceId, domains, action = 'custom_domains', publicKey, secretKey) {
+  const key = action || 'custom_domains';
+  if (key !== 'custom_domains' && key !== 'add' && key !== 'remove') {
+    throw new Error('action must be custom_domains, add, or remove');
+  }
+  [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  return makeRequest('PUT', `/services/${validatePathSegment(serviceId, 'serviceId')}/domains`, publicKey, secretKey, {
+    [key]: Array.isArray(domains) ? domains : [],
+  });
+}
+
 /** List images owned by this API key (GET /images/owned). */
 async function listOwnedImages(publicKey, secretKey) {
   return listImages('owned', publicKey, secretKey);
@@ -2614,6 +2633,7 @@ export {
   // Sync-parity utilities
   getSnapshot,
   resizeService,
+  updateServiceDomains,
   listOwnedImages,
   listSharedImages,
   listPublicImages,
@@ -2717,6 +2737,7 @@ export default {
   // Sync-parity utilities
   getSnapshot,
   resizeService,
+  updateServiceDomains,
   listOwnedImages,
   listSharedImages,
   listPublicImages,
@@ -2808,6 +2829,13 @@ SERVICE COMMANDS:
   node un_async.js service --dump-bootstrap <id> [file]
                                                Dump bootstrap script (--dump-file)
   node un_async.js service --redeploy <id>     Re-run bootstrap
+  node un_async.js service --resize <id> -v N  Resize service (vCPU 1-8)
+  node un_async.js service --add-domain <id> --domains <d>
+                                               Add custom domains
+  node un_async.js service --remove-domain <id> --domains <d>
+                                               Remove custom domains
+  node un_async.js service --set-domains <id> --domains <d>
+                                               Replace all custom domains
   node un_async.js service --snapshot <id>     Create snapshot
 
 SERVICE ENV COMMANDS:
@@ -2921,6 +2949,9 @@ function parseArgs(args) {
     name: null,
     ports: null,
     domains: null,
+    addDomain: null,
+    removeDomain: null,
+    setDomains: null,
     type: null,
     bootstrap: null,
     bootstrapFile: null,
@@ -3172,6 +3203,15 @@ function parseArgs(args) {
       i++;
     } else if (arg === '--resize') {
       result.resize = requireArg(args, i++, arg);
+      i++;
+    } else if (arg === '--add-domain') {
+      result.addDomain = requireArg(args, i++, arg);
+      i++;
+    } else if (arg === '--remove-domain') {
+      result.removeDomain = requireArg(args, i++, arg);
+      i++;
+    } else if (arg === '--set-domains') {
+      result.setDomains = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--redeploy') {
       result.redeploy = requireArg(args, i++, arg);
@@ -3599,6 +3639,29 @@ async function handleService(opts) {
   if (opts.resize) {
     await updateService(opts.resize, { vcpu: opts.vcpu }, pk, sk);
     console.log(`Service ${opts.resize} resized.`);
+    return;
+  }
+
+  // Update service domains
+  if (opts.addDomain !== null || opts.removeDomain !== null || opts.setDomains !== null) {
+    const targetId = opts.addDomain !== null ? opts.addDomain
+      : (opts.removeDomain !== null ? opts.removeDomain : opts.setDomains);
+    const flag = opts.addDomain !== null ? '--add-domain'
+      : (opts.removeDomain !== null ? '--remove-domain' : '--set-domains');
+    const action = opts.addDomain !== null ? 'add'
+      : (opts.removeDomain !== null ? 'remove' : 'custom_domains');
+    if (opts.domains === null || opts.domains === undefined) {
+      console.error(`Error: --domains required with ${flag}`);
+      process.exit(2);
+    }
+    const domainList = opts.domains.split(',').map((d) => d.trim()).filter((d) => d.length > 0);
+    if (action !== 'custom_domains' && domainList.length === 0) {
+      console.error(`Error: --domains requires at least one domain with ${flag}`);
+      process.exit(2);
+    }
+    const result = await updateServiceDomains(targetId, domainList, action, pk, sk);
+    console.log(`Service domains updated: ${targetId}`);
+    console.log(JSON.stringify(result, null, 2));
     return;
   }
 

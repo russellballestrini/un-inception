@@ -497,6 +497,8 @@ def api_request_with_sudo(endpoint : String, public_key : String, secret_key : S
       http_request("POST", url, headers, body)
     when "PATCH"
       http_request("PATCH", url, headers, body)
+    when "PUT"
+      http_request("PUT", url, headers, body)
     when "DELETE"
       http_request("DELETE", url, headers)
     else
@@ -555,6 +557,8 @@ def api_request(endpoint : String, public_key : String, secret_key : String?, me
       http_request("POST", url, headers, body)
     when "PATCH"
       http_request("PATCH", url, headers, body)
+    when "PUT"
+      http_request("PUT", url, headers, body)
     when "DELETE"
       http_request("DELETE", url, headers)
     else
@@ -654,6 +658,21 @@ end
 
 def cancel_job(job_id : String, public_key : String, secret_key : String?) : JSON::Any
   api_request("/jobs/#{path_id(job_id, "job ID")}", public_key, secret_key, method: "DELETE")
+end
+
+def update_service_domains(service_id : String, action : String, domains : String, public_key : String, secret_key : String?) : JSON::Any
+  unless action == "custom_domains" || action == "add" || action == "remove"
+    STDERR.puts "#{RED}Error: invalid domain action '#{action}' (allowed: custom_domains, add, remove)#{RESET}"
+    exit 1
+  end
+  sid = path_id(service_id, "service ID")
+  domain_list = domains.split(',').map(&.strip).reject(&.empty?)
+  if domain_list.empty? && action != "custom_domains"
+    STDERR.puts "#{RED}Error: --domains must contain at least one domain#{RESET}"
+    exit 1
+  end
+  payload = JSON.parse({action => domain_list}.to_json)
+  api_request("/services/#{sid}/domains", public_key, secret_key, method: "PUT", data: payload)
 end
 
 def api_request_text(endpoint : String, public_key : String, secret_key : String?, body : String) : Bool
@@ -2207,6 +2226,42 @@ def cmd_service(args)
     return
   end
 
+  if add_domain_id = args[:add_domain]?.as?(String)
+    domains_str = args[:domains]?.as?(String)
+    if domains_str.nil?
+      STDERR.puts "#{RED}Error: --domains required with --add-domain#{RESET}"
+      exit 1
+    end
+    result = update_service_domains(add_domain_id, "add", domains_str, public_key, secret_key)
+    puts "#{GREEN}Custom domains updated#{RESET}"
+    puts result.to_pretty_json
+    return
+  end
+
+  if remove_domain_id = args[:remove_domain]?.as?(String)
+    domains_str = args[:domains]?.as?(String)
+    if domains_str.nil?
+      STDERR.puts "#{RED}Error: --domains required with --remove-domain#{RESET}"
+      exit 1
+    end
+    result = update_service_domains(remove_domain_id, "remove", domains_str, public_key, secret_key)
+    puts "#{GREEN}Custom domains updated#{RESET}"
+    puts result.to_pretty_json
+    return
+  end
+
+  if set_domains_id = args[:set_domains]?.as?(String)
+    domains_str = args[:domains]?.as?(String)
+    if domains_str.nil?
+      STDERR.puts "#{RED}Error: --domains required with --set-domains#{RESET}"
+      exit 1
+    end
+    result = update_service_domains(set_domains_id, "custom_domains", domains_str, public_key, secret_key)
+    puts "#{GREEN}Custom domains updated#{RESET}"
+    puts result.to_pretty_json
+    return
+  end
+
   if redeploy_id = args[:redeploy]?.as?(String)
     payload = JSON.parse("{}")
     if bootstrap = args[:bootstrap]?.as?(String)
@@ -2473,6 +2528,9 @@ def main
     # Service options
     :service_lock => nil,
     :service_unlock => nil,
+    :add_domain => nil,
+    :remove_domain => nil,
+    :set_domains => nil,
     :redeploy => nil,
     # Image options
     :image_info => nil,
@@ -2600,6 +2658,9 @@ def main
     opts.on("--screen", "Enable screen persistence for session") { args[:screen] = true }
     opts.on("--lock=ID", "Lock service/snapshot/image") { |id| args[:service_lock] = id }
     opts.on("--unlock=ID", "Unlock service/snapshot/image") { |id| args[:service_unlock] = id }
+    opts.on("--add-domain=ID", "Add custom domains to service (requires --domains)") { |id| args[:add_domain] = id }
+    opts.on("--remove-domain=ID", "Remove custom domains from service (requires --domains)") { |id| args[:remove_domain] = id }
+    opts.on("--set-domains=ID", "Replace all custom domains on service (requires --domains)") { |id| args[:set_domains] = id }
     opts.on("--redeploy=ID", "Redeploy service") { |id| args[:redeploy] = id }
     opts.on("--boost=ID", "Boost session vCPU") { |id| args[:session_boost] = id }
     opts.on("--unboost=ID", "Unboost session") { |id| args[:session_unboost] = id }

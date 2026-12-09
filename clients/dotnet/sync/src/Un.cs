@@ -826,6 +826,31 @@ void CmdService(Args args)
         return;
     }
 
+    if (args.ServiceAddDomain != null || args.ServiceRemoveDomain != null || args.ServiceSetDomains != null)
+    {
+        var targetId = args.ServiceAddDomain ?? args.ServiceRemoveDomain ?? args.ServiceSetDomains!;
+        var flag = args.ServiceAddDomain != null ? "--add-domain"
+            : (args.ServiceRemoveDomain != null ? "--remove-domain" : "--set-domains");
+        var action = args.ServiceAddDomain != null ? "add"
+            : (args.ServiceRemoveDomain != null ? "remove" : "custom_domains");
+        if (args.ServiceDomains == null)
+        {
+            Console.Error.WriteLine($"{RED}Error: --domains required with {flag}{RESET}");
+            Environment.Exit(1);
+        }
+        var domainList = args.ServiceDomains.Split(',').Select(d => d.Trim()).Where(d => d.Length > 0).ToList();
+        if (action != "custom_domains" && domainList.Count == 0)
+        {
+            Console.Error.WriteLine($"{RED}Error: --domains requires at least one domain with {flag}{RESET}");
+            Environment.Exit(1);
+        }
+        var payload = new Dictionary<string, object> { [action] = domainList };
+        var result = ApiRequest($"/services/{Unsandbox.ValidatePathSegment(targetId)}/domains", HttpMethod.Put, payload, publicKey, secretKey);
+        Console.WriteLine($"{GREEN}Service domains updated: {targetId}{RESET}");
+        Console.WriteLine(JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }));
+        return;
+    }
+
     if (args.ServiceRedeploy != null)
     {
         var payload = new Dictionary<string, object>();
@@ -1675,6 +1700,9 @@ Args ParseArgs(string[] args)
             else if (result.Command == "image") result.ImageUnlock = val;
         }
         else if (arg == "--resize") result.ServiceResize = RequireArg(args, ref i, arg);
+        else if (arg == "--add-domain") result.ServiceAddDomain = RequireArg(args, ref i, arg);
+        else if (arg == "--remove-domain") result.ServiceRemoveDomain = RequireArg(args, ref i, arg);
+        else if (arg == "--set-domains") result.ServiceSetDomains = RequireArg(args, ref i, arg);
         else if (arg == "--redeploy") result.ServiceRedeploy = RequireArg(args, ref i, arg);
         else if (arg == "--execute") result.ServiceExecute = RequireArg(args, ref i, arg);
         else if (arg == "--command") result.ServiceCommand = RequireArg(args, ref i, arg);
@@ -2077,6 +2105,9 @@ Service options:
   --lock ID         Prevent deletion
   --unlock ID       Allow deletion
   --resize ID       Resize (use with -v)
+  --add-domain ID   Add custom domains (requires --domains)
+  --remove-domain ID  Remove custom domains (requires --domains)
+  --set-domains ID  Replace all custom domains (requires --domains)
   --redeploy ID     Re-run bootstrap (use -f to include input files)
   --snapshot ID     Create snapshot from service
   --set-unfreeze-on-demand ID true|false  Set unfreeze-on-demand for service
@@ -2781,6 +2812,16 @@ public static class Unsandbox
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
+    public static Dictionary<string, object> UpdateServiceDomains(string serviceId, List<string> domains, string action = "custom_domains", string? publicKey = null, string? secretKey = null)
+    {
+        var key = string.IsNullOrEmpty(action) ? "custom_domains" : action;
+        if (key != "custom_domains" && key != "add" && key != "remove")
+            throw new ArgumentException("action must be custom_domains, add, or remove", nameof(action));
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object> { [key] = domains ?? new List<string>() };
+        return ApiCall($"/services/{Unsandbox.ValidatePathSegment(serviceId)}/domains", HttpMethod.Put, payload, pk, sk);
+    }
+
     // --- Snapshot Functions (9) ---
 
     public static List<SnapshotInfo> SnapshotList(string? publicKey = null, string? secretKey = null)
@@ -3373,6 +3414,7 @@ class Args
     public bool ServiceShowFreezePageEnabled = true;
     public bool ServiceCreateUnfreezeOnDemand;
     public string? ServiceDomains;
+    public string? ServiceAddDomain, ServiceRemoveDomain, ServiceSetDomains;
     public string? EnvFile, EnvAction, EnvTarget;
     public bool KeyBuyCredit, KeyRotate;
     public string? KeyOtp;

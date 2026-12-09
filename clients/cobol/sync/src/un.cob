@@ -117,6 +117,10 @@
        01  WS-ARG5             PIC X(256).
        01  WS-UNFREEZE-ON-DEMAND PIC X(8).
        01  WS-UOD-ENABLED      PIC X(8).
+       01  WS-DOMAINS-MODE     PIC X(20).
+       01  WS-DOMAINS-KEY      PIC X(16).
+       01  WS-DOMAINS-SET      PIC X VALUE "N".
+       01  WS-ARG-EOF          PIC X VALUE "N".
        01  WS-TYPE             PIC X(32).
        01  WS-SHELL            PIC X(32).
        01  WS-MULTIPLEXER      PIC X(16) VALUE SPACES.
@@ -1136,6 +1140,50 @@
                END-IF
                PERFORM PARSE-SERVICE-UOD-ARGS
                PERFORM SERVICE-SET-UNFREEZE-ON-DEMAND
+           ELSE IF WS-ARG2 = "--add-domain"
+               OR WS-ARG2 = "--remove-domain"
+               OR WS-ARG2 = "--set-domains"
+               MOVE WS-ARG2 TO WS-DOMAINS-MODE
+               MOVE SPACES TO WS-ID
+               MOVE "N" TO WS-ARG-EOF
+               ACCEPT WS-ID FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+               END-ACCEPT
+               IF WS-ARG-EOF = "Y" OR WS-ID = SPACES
+                   OR WS-ID(1:1) = "-"
+                   DISPLAY "Error: " FUNCTION TRIM(WS-DOMAINS-MODE)
+                       " requires service ID" UPON SYSERR
+                   MOVE 1 TO RETURN-CODE
+                   STOP RUN
+               END-IF
+               MOVE "N" TO WS-DOMAINS-SET
+               MOVE SPACES TO WS-DOMAINS
+               PERFORM PARSE-SERVICE-DOMAINS-ARGS
+               PERFORM SERVICE-DOMAINS-UPDATE
+           ELSE IF WS-ARG2 = "--domains"
+               MOVE "N" TO WS-ARG-EOF
+               MOVE SPACES TO WS-DOMAINS
+               ACCEPT WS-DOMAINS FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+               END-ACCEPT
+               IF WS-ARG-EOF = "Y"
+                   DISPLAY "Error: --domains requires a value"
+                       UPON SYSERR
+                   MOVE 1 TO RETURN-CODE
+                   STOP RUN
+               END-IF
+               MOVE "Y" TO WS-DOMAINS-SET
+               MOVE SPACES TO WS-DOMAINS-MODE
+               MOVE SPACES TO WS-ID
+               PERFORM PARSE-SERVICE-DOMAINS-ARGS
+               IF WS-DOMAINS-MODE = SPACES
+                   DISPLAY "Error: --domains requires --add-domain, "
+                       "--remove-domain, --set-domains, or --name"
+                       UPON SYSERR
+                   MOVE 1 TO RETURN-CODE
+                   STOP RUN
+               END-IF
+               PERFORM SERVICE-DOMAINS-UPDATE
            ELSE IF WS-ARG2 = "--snapshot"
                ACCEPT WS-ID FROM ARGUMENT-VALUE
                MOVE "services" TO WS-TYPE
@@ -1150,6 +1198,7 @@
                    "--freeze, --unfreeze, --destroy, --lock, --unlock, "
                    "--snapshot, --redeploy, --execute, "
                    "--dump-bootstrap, --resize, "
+                   "--add-domain, --remove-domain, --set-domains, "
                    "--set-unfreeze-on-demand, --name, or env"
                    UPON SYSERR
                MOVE 1 TO RETURN-CODE
@@ -2637,6 +2686,89 @@
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
+           PERFORM RUN-SYSTEM-CMD.
+
+       PARSE-SERVICE-DOMAINS-ARGS.
+           MOVE "N" TO WS-ARG-EOF.
+           MOVE SPACES TO WS-ARG3.
+           ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
+               ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+           END-ACCEPT.
+           PERFORM UNTIL WS-ARG-EOF = "Y"
+               IF WS-ARG3 = "--domains"
+                   MOVE "N" TO WS-ARG-EOF
+                   MOVE SPACES TO WS-ARG4
+                   ACCEPT WS-ARG4 FROM ARGUMENT-VALUE
+                       ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+                   END-ACCEPT
+                   IF WS-ARG-EOF = "Y"
+                       DISPLAY "Error: --domains requires a value"
+                           UPON SYSERR
+                       MOVE 1 TO RETURN-CODE
+                       STOP RUN
+                   END-IF
+                   MOVE WS-ARG4 TO WS-DOMAINS
+                   MOVE "Y" TO WS-DOMAINS-SET
+               ELSE IF WS-ARG3 = "--add-domain"
+                   OR WS-ARG3 = "--remove-domain"
+                   OR WS-ARG3 = "--set-domains"
+                   MOVE WS-ARG3 TO WS-DOMAINS-MODE
+                   MOVE "N" TO WS-ARG-EOF
+                   MOVE SPACES TO WS-ID
+                   ACCEPT WS-ID FROM ARGUMENT-VALUE
+                       ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+                   END-ACCEPT
+                   IF WS-ARG-EOF = "Y" OR WS-ID = SPACES
+                       OR WS-ID(1:1) = "-"
+                       DISPLAY "Error: " FUNCTION TRIM(WS-DOMAINS-MODE)
+                           " requires service ID" UPON SYSERR
+                       MOVE 1 TO RETURN-CODE
+                       STOP RUN
+                   END-IF
+               END-IF END-IF
+               MOVE "N" TO WS-ARG-EOF
+               MOVE SPACES TO WS-ARG3
+               ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+               END-ACCEPT
+           END-PERFORM.
+
+       SERVICE-DOMAINS-UPDATE.
+           IF WS-DOMAINS-SET NOT = "Y"
+               DISPLAY "Error: --domains required with "
+                   FUNCTION TRIM(WS-DOMAINS-MODE) UPON SYSERR
+               MOVE 1 TO RETURN-CODE
+               STOP RUN
+           END-IF.
+           IF WS-DOMAINS-MODE = "--add-domain"
+               MOVE "add" TO WS-DOMAINS-KEY
+           ELSE IF WS-DOMAINS-MODE = "--remove-domain"
+               MOVE "remove" TO WS-DOMAINS-KEY
+           ELSE
+               MOVE "custom_domains" TO WS-DOMAINS-KEY
+           END-IF END-IF.
+           DISPLAY "UN_DOMAINS_KEY" UPON ENVIRONMENT-NAME.
+           DISPLAY FUNCTION TRIM(WS-DOMAINS-KEY) UPON ENVIRONMENT-VALUE.
+           STRING "TS=$(date +%s); "
+               "BODY=$(jq -cn --arg k ""$UN_DOMAINS_KEY"" "
+               "--arg d ""$UN_DOMAINS"" "
+               "'($d | split("","") | "
+               "map(gsub(""^[[:space:]]+|[[:space:]]+$""; """")) | "
+               "map(select(length > 0))) as $arr | "
+               "if ($k == ""add"" or $k == ""remove"") "
+               "and ($arr | length) == 0 then error(""empty"") "
+               "else {($k): $arr} end' 2>/dev/null) || "
+               "{ printf '\033[31mError: --domains must contain at "
+               "least one domain\033[0m\n' >&2; exit 1; }; "
+               "SIG=$(printf %s ""$TS:PUT:/services/$UN_ID/domains:$BODY"" "
+               "| sh -c ""$UNSB_HMAC""); "
+               "printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X PUT "
+               """$UN_API/services/$UN_ID/domains"" "
+               "-H 'Content-Type: application/json' "
+               "--data-binary @-"
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
            PERFORM RUN-SYSTEM-CMD.
 
        HANDLE-LANGUAGES.

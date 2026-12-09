@@ -1032,6 +1032,15 @@ service_set_unfreeze_on_demand(ServiceId, Enabled) :-
         [EnabledStr, Msg]),
     signed_shell(SecretKey, Cmd, 0).
 
+% Service custom domains update (PUT /services/:id/domains)
+service_domains_update(ServiceId, WireKey, DomainsRaw) :-
+    get_secret_key(SecretKey),
+    set_path_id(ServiceId),
+    setenv('UN_DOMAINS_KEY', WireKey),
+    setenv('UN_DOMAINS', DomainsRaw),
+    Cmd = 'BODY=$(jq -cn --arg k "$UN_DOMAINS_KEY" --arg d "$UN_DOMAINS" \'($d | split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) | map(select(length > 0))) as $arr | if ($k == "add" or $k == "remove") and ($arr | length) == 0 then error("empty") else {($k): $arr} end\' 2>/dev/null) || { echo -e "\\x1b[31mError: --domains must contain at least one domain\\x1b[0m" >&2; exit 1; }; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:PUT:/services/$UN_ID/domains:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X PUT "$UN_API/services/$UN_ID/domains" -H "Content-Type: application/json" --un-auth --un-body "$BODY"',
+    signed_shell(SecretKey, Cmd, 0).
+
 % Service env status
 service_env_status(ServiceId) :-
     get_secret_key(SecretKey),
@@ -1699,10 +1708,43 @@ handle_service(Args) :-
     append(_, ['--snapshot', ServiceId|_], Args), !,
     or_halt(snapshot_create(services, ServiceId, Args)).
 handle_service(Args) :-
+    (   memberchk('--add-domain', Args)
+    ;   memberchk('--remove-domain', Args)
+    ;   memberchk('--set-domains', Args)
+    ), !,
+    parse_service_domains_args(Args, '', '', '', false, '', Flag, WireKey, ServiceId, HasDomains, DomainsRaw),
+    (   HasDomains = false
+    ->  format(user_error, '\x1b[31mError: --domains required with ~w\x1b[0m~n', [Flag]),
+        halt(1)
+    ;   service_domains_update(ServiceId, WireKey, DomainsRaw)
+    ).
+handle_service(Args) :-
     setenv('UN_VCPU', ''),
     setenv('UN_UOD', ''),
     parse_service_args(Args, '', '', '', '', '', [], '', '', Action, InputFiles),
     execute_service_action(Action, InputFiles).
+
+parse_service_domains_args([], Flag, WireKey, ServiceId, HasDomains, DomainsRaw, Flag, WireKey, ServiceId, HasDomains, DomainsRaw).
+parse_service_domains_args([Opt|Rest], _, _, _, HasDomains, DomainsRaw, FlagOut, WireKeyOut, ServiceIdOut, HasDomainsOut, DomainsRawOut) :-
+    memberchk(Opt, ['--add-domain', '--remove-domain', '--set-domains']), !,
+    (   Rest = [Id|Tail], Id \= '', \+ sub_atom(Id, 0, 1, _, '-')
+    ->  (   Opt = '--add-domain' -> WK = 'add'
+        ;   Opt = '--remove-domain' -> WK = 'remove'
+        ;   WK = 'custom_domains'
+        ),
+        parse_service_domains_args(Tail, Opt, WK, Id, HasDomains, DomainsRaw, FlagOut, WireKeyOut, ServiceIdOut, HasDomainsOut, DomainsRawOut)
+    ;   format(user_error, '\x1b[31mError: ~w requires a service ID\x1b[0m~n', [Opt]),
+        halt(1)
+    ).
+parse_service_domains_args(['--domains'|Rest], Flag, WireKey, ServiceId, _, _, FlagOut, WireKeyOut, ServiceIdOut, HasDomainsOut, DomainsRawOut) :-
+    !,
+    (   Rest = [Val|Tail]
+    ->  parse_service_domains_args(Tail, Flag, WireKey, ServiceId, true, Val, FlagOut, WireKeyOut, ServiceIdOut, HasDomainsOut, DomainsRawOut)
+    ;   write(user_error, '\x1b[31mError: --domains requires a value\x1b[0m\n'),
+        halt(1)
+    ).
+parse_service_domains_args([_|Rest], Flag, WireKey, ServiceId, HasDomains, DomainsRaw, FlagOut, WireKeyOut, ServiceIdOut, HasDomainsOut, DomainsRawOut) :-
+    parse_service_domains_args(Rest, Flag, WireKey, ServiceId, HasDomains, DomainsRaw, FlagOut, WireKeyOut, ServiceIdOut, HasDomainsOut, DomainsRawOut).
 
 % Handle env action
 handle_env_action('status', ServiceId, _, _) :- service_env_status(ServiceId).
@@ -2093,6 +2135,11 @@ main(Argv) :-
         write(user_error, 'Global options:\n'),
         write(user_error, '  --os OS             Target OS: linux (default) or freebsd (execute, session, service)\n'),
         write(user_error, '  -n, --network MODE  Network mode: zerotrust or semitrusted (execute, session, service)\n'),
+        write(user_error, '\n'),
+        write(user_error, 'Service domain options:\n'),
+        write(user_error, '  --add-domain ID --domains DOMAINS     Add custom domains\n'),
+        write(user_error, '  --remove-domain ID --domains DOMAINS  Remove custom domains\n'),
+        write(user_error, '  --set-domains ID --domains DOMAINS    Replace all custom domains\n'),
         write(user_error, '\n'),
         write(user_error, 'Snapshot options:\n'),
         write(user_error, '  --list, -l          List all snapshots\n'),

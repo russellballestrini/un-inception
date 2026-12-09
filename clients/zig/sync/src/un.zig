@@ -1164,6 +1164,34 @@ pub fn serviceLock(allocator: std.mem.Allocator, service_id: []const u8, public_
     return try makeApiRequest(allocator, "POST", path, "", public_key, secret_key);
 }
 
+fn hasAnyDomain(csv: []const u8) bool {
+    var it = mem.splitScalar(u8, csv, ',');
+    while (it.next()) |raw| {
+        if (mem.trim(u8, raw, " \t\r\n").len > 0) return true;
+    }
+    return false;
+}
+
+pub fn updateServiceDomains(allocator: std.mem.Allocator, service_id: []const u8, action: []const u8, domains_csv: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(service_id)) return error.InvalidPathId;
+    if (!mem.eql(u8, action, "custom_domains") and !mem.eql(u8, action, "add") and !mem.eql(u8, action, "remove")) {
+        return error.InvalidDomainAction;
+    }
+    if ((mem.eql(u8, action, "add") or mem.eql(u8, action, "remove")) and !hasAnyDomain(domains_csv)) {
+        return error.EmptyDomains;
+    }
+    const path = try std.fmt.allocPrint(allocator, "/services/{s}/domains", .{service_id});
+    defer allocator.free(path);
+    var body = std.ArrayList(u8).init(allocator);
+    defer body.deinit();
+    try body.appendSlice("{\"");
+    try body.appendSlice(action);
+    try body.appendSlice("\":");
+    try writeDomainsJson(body.writer(), domains_csv);
+    try body.append('}');
+    return try makeApiRequest(allocator, "PUT", path, body.items, public_key, secret_key);
+}
+
 pub fn serviceUnlock(allocator: std.mem.Allocator, service_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
     if (!validPathId(service_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/services/{s}/unlock", .{service_id});
@@ -2739,6 +2767,10 @@ pub fn main() !u8 {
         std.debug.print("  service env set <id>      Set vault (-e KEY=VAL or --env-file FILE)\n", .{});
         std.debug.print("  service env export <id>   Export vault contents\n", .{});
         std.debug.print("  service env delete <id>   Delete vault\n", .{});
+        std.debug.print("\nService domain commands:\n", .{});
+        std.debug.print("  service --add-domain ID --domains D     Add custom domains\n", .{});
+        std.debug.print("  service --remove-domain ID --domains D  Remove custom domains\n", .{});
+        std.debug.print("  service --set-domains ID --domains D    Replace all custom domains\n", .{});
         std.debug.print("\nSnapshot commands:\n", .{});
         std.debug.print("  snapshot --list           List all snapshots\n", .{});
         std.debug.print("  snapshot --info ID        Get snapshot details\n", .{});
@@ -2991,6 +3023,9 @@ pub fn main() !u8 {
         var unfreeze: ?[]const u8 = null;
         var lock: ?[]const u8 = null;
         var unlock: ?[]const u8 = null;
+        var add_domain: ?[]const u8 = null;
+        var remove_domain: ?[]const u8 = null;
+        var set_domains: ?[]const u8 = null;
         var redeploy: ?[]const u8 = null;
         var logs: ?[]const u8 = null;
         var tail: ?[]const u8 = null;
@@ -3019,7 +3054,11 @@ pub fn main() !u8 {
         while (i < args.len) : (i += 1) {
             if (mem.eql(u8, args[i], "--list")) {
                 list = true;
-            } else if (mem.eql(u8, args[i], "--domains") and i + 1 < args.len) {
+            } else if (mem.eql(u8, args[i], "--domains")) {
+                if (i + 1 >= args.len) {
+                    std.debug.print("{s}Error: --domains requires a value{s}\n", .{ RED, RESET });
+                    return 1;
+                }
                 i += 1;
                 domains = args[i];
             } else if (mem.eql(u8, args[i], "--snapshot") and i + 1 < args.len) {
@@ -3069,6 +3108,27 @@ pub fn main() !u8 {
             } else if (mem.eql(u8, args[i], "--unlock") and i + 1 < args.len) {
                 i += 1;
                 unlock = args[i];
+            } else if (mem.eql(u8, args[i], "--add-domain")) {
+                if (i + 1 >= args.len or args[i + 1].len == 0) {
+                    std.debug.print("{s}Error: --add-domain requires a service ID{s}\n", .{ RED, RESET });
+                    return 1;
+                }
+                i += 1;
+                add_domain = args[i];
+            } else if (mem.eql(u8, args[i], "--remove-domain")) {
+                if (i + 1 >= args.len or args[i + 1].len == 0) {
+                    std.debug.print("{s}Error: --remove-domain requires a service ID{s}\n", .{ RED, RESET });
+                    return 1;
+                }
+                i += 1;
+                remove_domain = args[i];
+            } else if (mem.eql(u8, args[i], "--set-domains")) {
+                if (i + 1 >= args.len or args[i + 1].len == 0) {
+                    std.debug.print("{s}Error: --set-domains requires a service ID{s}\n", .{ RED, RESET });
+                    return 1;
+                }
+                i += 1;
+                set_domains = args[i];
             } else if (mem.eql(u8, args[i], "--redeploy") and i + 1 < args.len) {
                 i += 1;
                 redeploy = args[i];
@@ -3215,6 +3275,29 @@ pub fn main() !u8 {
             const success_msg = try std.fmt.allocPrint(allocator, "Service unlocked: {s}", .{unlock_id});
             defer allocator.free(success_msg);
             if (!try execDestructiveCurl(allocator, "POST", path, "", public_key, secret_key, success_msg)) return 1;
+        } else if (add_domain != null or remove_domain != null or set_domains != null) {
+            const target_id = add_domain orelse remove_domain orelse set_domains.?;
+            const action: []const u8 = if (add_domain != null) "add" else if (remove_domain != null) "remove" else "custom_domains";
+            const flag_name: []const u8 = if (add_domain != null) "--add-domain" else if (remove_domain != null) "--remove-domain" else "--set-domains";
+            if (!cliRequirePathId(target_id)) return 1;
+            const domains_csv = domains orelse {
+                std.debug.print("{s}Error: --domains required with {s}{s}\n", .{ RED, flag_name, RESET });
+                return 1;
+            };
+            if ((mem.eql(u8, action, "add") or mem.eql(u8, action, "remove")) and !hasAnyDomain(domains_csv)) {
+                std.debug.print("{s}Error: --domains must contain at least one domain with {s}{s}\n", .{ RED, flag_name, RESET });
+                return 1;
+            }
+            var body = std.ArrayList(u8).init(allocator);
+            defer body.deinit();
+            try body.appendSlice("{\"");
+            try body.appendSlice(action);
+            try body.appendSlice("\":");
+            try writeDomainsJson(body.writer(), domains_csv);
+            try body.append('}');
+            const path = try std.fmt.allocPrint(allocator, "/services/{s}/domains", .{target_id});
+            defer allocator.free(path);
+            if (!try cliCall(allocator, "PUT", path, body.items, public_key, secret_key)) return 1;
         } else if (redeploy) |redeploy_id| {
             if (!cliRequirePathId(redeploy_id)) return 1;
             const path = try std.fmt.allocPrint(allocator, "/services/{s}/redeploy", .{redeploy_id});

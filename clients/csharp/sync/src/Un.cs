@@ -1457,6 +1457,36 @@ class Un
             return;
         }
 
+        if (args.ServiceAddDomain != null || args.ServiceRemoveDomain != null || args.ServiceSetDomains != null)
+        {
+            string targetId = args.ServiceAddDomain ?? args.ServiceRemoveDomain ?? args.ServiceSetDomains;
+            string flag = args.ServiceAddDomain != null ? "--add-domain"
+                : (args.ServiceRemoveDomain != null ? "--remove-domain" : "--set-domains");
+            string action = args.ServiceAddDomain != null ? "add"
+                : (args.ServiceRemoveDomain != null ? "remove" : "custom_domains");
+            if (args.ServiceDomains == null)
+            {
+                Console.Error.WriteLine($"{RED}Error: --domains required with {flag}{RESET}");
+                Environment.Exit(1);
+            }
+            var domainList = new List<string>();
+            foreach (var d in args.ServiceDomains.Split(','))
+            {
+                var trimmed = d.Trim();
+                if (!string.IsNullOrEmpty(trimmed)) domainList.Add(trimmed);
+            }
+            if (action != "custom_domains" && domainList.Count == 0)
+            {
+                Console.Error.WriteLine($"{RED}Error: --domains requires at least one domain with {flag}{RESET}");
+                Environment.Exit(1);
+            }
+            var payload = new Dictionary<string, object> { [action] = domainList };
+            var result = ApiRequest($"/services/{Un.Seg(targetId)}/domains", "PUT", payload, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Service domains updated: {targetId}{RESET}");
+            Console.WriteLine(ToJson(result));
+            return;
+        }
+
         if (args.ServiceRedeploy != null)
         {
             var payload = new Dictionary<string, object>();
@@ -2453,6 +2483,9 @@ class Un
         public string ServiceName = null;
         public string ServicePorts = null;
         public string ServiceDomains = null;
+        public string ServiceAddDomain = null;
+        public string ServiceRemoveDomain = null;
+        public string ServiceSetDomains = null;
         public string ServiceBootstrap = null;
         public string ServiceBootstrapFile = null;
         public string ServiceInfo = null;
@@ -2740,6 +2773,9 @@ class Un
             else if (arg == "--unfreeze") result.ServiceWake = RequireArg(args, ref i, arg);
             else if (arg == "--destroy") result.ServiceDestroy = RequireArg(args, ref i, arg);
             else if (arg == "--resize") result.ServiceResize = RequireArg(args, ref i, arg);
+            else if (arg == "--add-domain") result.ServiceAddDomain = RequireArg(args, ref i, arg);
+            else if (arg == "--remove-domain") result.ServiceRemoveDomain = RequireArg(args, ref i, arg);
+            else if (arg == "--set-domains") result.ServiceSetDomains = RequireArg(args, ref i, arg);
             else if (arg == "--execute") result.ServiceExecute = RequireArg(args, ref i, arg);
             else if (arg == "--command") result.ServiceCommand = RequireArg(args, ref i, arg);
             else if (arg == "--dump-bootstrap") result.ServiceDumpBootstrap = RequireArg(args, ref i, arg);
@@ -3262,6 +3298,7 @@ Service options:
   --list            List services
   --name NAME       Service name
   --ports PORTS     Comma-separated ports
+  --domains DOMAINS Comma-separated custom domains
   --type TYPE       Service type (minecraft/mumble/teamspeak/source/tcp/udp)
   --bootstrap CMD   Bootstrap command
   --bootstrap-file FILE   Upload local file as bootstrap script
@@ -3275,6 +3312,10 @@ Service options:
   --show-freeze-page-enabled BOOL   Enable/disable (default: true)
   --unfreeze-on-demand      Enable unfreeze-on-demand when creating service (alias: --with-unfreeze-on-demand)
   --destroy ID      Destroy service
+  --resize ID       Resize service (requires --vcpu N)
+  --add-domain ID   Add custom domains (requires --domains)
+  --remove-domain ID  Remove custom domains (requires --domains)
+  --set-domains ID  Replace all custom domains (requires --domains)
   --redeploy ID     Re-run bootstrap (with optional --bootstrap, -f)
   --execute ID      Execute command in service
   --command CMD     Command to execute (with --execute)
@@ -3943,6 +3984,16 @@ public static class Unsandbox
         // PATCH /services/:id with {"vcpu": N} (there is no /resize route)
         try { ApiCall($"/services/{Un.Seg(serviceId)}", "PATCH", payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static Dictionary<string, object> UpdateServiceDomains(string serviceId, List<string> domains, string action = "custom_domains", string publicKey = null, string secretKey = null)
+    {
+        string key = string.IsNullOrEmpty(action) ? "custom_domains" : action;
+        if (key != "custom_domains" && key != "add" && key != "remove")
+            throw new ArgumentException("action must be custom_domains, add, or remove", nameof(action));
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object> { [key] = domains ?? new List<string>() };
+        return ApiCall($"/services/{Un.Seg(serviceId)}/domains", "PUT", payload, pk, sk);
     }
 
     // --- Snapshot Functions (9) ---

@@ -1834,6 +1834,44 @@ func UnlockService(creds *Credentials, serviceID string) <-chan ServiceResult {
 	return resultChan
 }
 
+// UpdateServiceDomains updates custom domains for a service.
+// action must be "custom_domains", "add", or "remove".
+// Returns a channel that receives exactly one ServiceResult then closes.
+func UpdateServiceDomains(creds *Credentials, serviceID, action string, domains []string) <-chan ServiceResult {
+	resultChan := make(chan ServiceResult, 1)
+
+	go func() {
+		defer close(resultChan)
+
+		if action != "custom_domains" && action != "add" && action != "remove" {
+			resultChan <- ServiceResult{Err: fmt.Errorf("invalid domain action %q (allowed: custom_domains, add, remove)", action)}
+			return
+		}
+		id, err := validatePathSegment(serviceID, "serviceID")
+		if err != nil {
+			resultChan <- ServiceResult{Err: err}
+			return
+		}
+		cleaned := make([]string, 0, len(domains))
+		for _, d := range domains {
+			trimmed := strings.TrimSpace(d)
+			if trimmed != "" {
+				cleaned = append(cleaned, trimmed)
+			}
+		}
+		if (action == "add" || action == "remove") && len(cleaned) == 0 {
+			resultChan <- ServiceResult{Err: fmt.Errorf("domains must contain at least one domain for %s", action)}
+			return
+		}
+		response, err := makeRequest("PUT", fmt.Sprintf("/services/%s/domains", id), creds, map[string]interface{}{
+			action: cleaned,
+		})
+		resultChan <- ServiceResult{Data: response, Err: err}
+	}()
+
+	return resultChan
+}
+
 // SetUnfreezeOnDemand enables or disables automatic unfreezing on HTTP request.
 // Returns a channel that receives exactly one ServiceResult then closes.
 func SetUnfreezeOnDemand(creds *Credentials, serviceID string, enabled bool) <-chan ServiceResult {
@@ -3340,6 +3378,9 @@ Options:
   --destroy ID           Delete service
   --lock ID              Prevent deletion
   --unlock ID            Allow deletion
+  --add-domain ID        Add custom domains (requires --domains)
+  --remove-domain ID     Remove custom domains (requires --domains)
+  --set-domains ID       Replace all custom domains (requires --domains)
   --resize ID            Resize (with --vcpu)
   --redeploy ID          Re-run bootstrap
   --execute ID CMD       Run command
@@ -4206,6 +4247,60 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		return ExitSuccess
 	}
 
+	// Add custom domains
+	if fs.addDomain != "" {
+		if !fs.domainsSet {
+			return cliError("--domains required with --add-domain", ExitInvalidArgs)
+		}
+		domains := splitCSV(fs.domains)
+		if len(domains) == 0 {
+			return cliError("--domains must contain at least one domain with --add-domain", ExitInvalidArgs)
+		}
+		resultChan := UpdateServiceDomains(creds, fs.addDomain, "add", domains)
+		result := <-resultChan
+		if result.Err != nil {
+			return cliErrorFrom(result.Err, ExitAPIError)
+		}
+		jsonOut, _ := json.MarshalIndent(result.Data, "", "  ")
+		fmt.Println(string(jsonOut))
+		return ExitSuccess
+	}
+
+	// Remove custom domains
+	if fs.removeDomain != "" {
+		if !fs.domainsSet {
+			return cliError("--domains required with --remove-domain", ExitInvalidArgs)
+		}
+		domains := splitCSV(fs.domains)
+		if len(domains) == 0 {
+			return cliError("--domains must contain at least one domain with --remove-domain", ExitInvalidArgs)
+		}
+		resultChan := UpdateServiceDomains(creds, fs.removeDomain, "remove", domains)
+		result := <-resultChan
+		if result.Err != nil {
+			return cliErrorFrom(result.Err, ExitAPIError)
+		}
+		jsonOut, _ := json.MarshalIndent(result.Data, "", "  ")
+		fmt.Println(string(jsonOut))
+		return ExitSuccess
+	}
+
+	// Set custom domains (replaces all; empty string clears all)
+	if fs.setDomains != "" {
+		if !fs.domainsSet {
+			return cliError("--domains required with --set-domains", ExitInvalidArgs)
+		}
+		domains := splitCSV(fs.domains)
+		resultChan := UpdateServiceDomains(creds, fs.setDomains, "custom_domains", domains)
+		result := <-resultChan
+		if result.Err != nil {
+			return cliErrorFrom(result.Err, ExitAPIError)
+		}
+		jsonOut, _ := json.MarshalIndent(result.Data, "", "  ")
+		fmt.Println(string(jsonOut))
+		return ExitSuccess
+	}
+
 	// Resize service
 	if fs.resize != "" {
 		if opts.VCPU == 0 {
@@ -4398,6 +4493,7 @@ type serviceFlags struct {
 	name                  string
 	ports                 string
 	domains               string
+	domainsSet            bool
 	serviceType           string
 	bootstrap             string
 	bootstrapFile         string
@@ -4414,6 +4510,9 @@ type serviceFlags struct {
 	destroy               string
 	lock                  string
 	unlock                string
+	addDomain             string
+	removeDomain          string
+	setDomains            string
 	resize                string
 	redeploy              string
 	execute               string
@@ -4444,10 +4543,13 @@ func parseServiceFlags(args []string, fs *serviceFlags) {
 				i++
 			}
 		case "--domains":
-			if i+1 < len(args) {
-				fs.domains = args[i+1]
-				i++
+			if i+1 >= len(args) {
+				fs.parseErr = "--domains requires a value"
+				return
 			}
+			fs.domains = args[i+1]
+			fs.domainsSet = true
+			i++
 		case "--type":
 			if i+1 < len(args) {
 				fs.serviceType = args[i+1]
@@ -4528,6 +4630,27 @@ func parseServiceFlags(args []string, fs *serviceFlags) {
 				fs.unlock = args[i+1]
 				i++
 			}
+		case "--add-domain":
+			if i+1 >= len(args) || args[i+1] == "" {
+				fs.parseErr = "--add-domain requires a service ID"
+				return
+			}
+			fs.addDomain = args[i+1]
+			i++
+		case "--remove-domain":
+			if i+1 >= len(args) || args[i+1] == "" {
+				fs.parseErr = "--remove-domain requires a service ID"
+				return
+			}
+			fs.removeDomain = args[i+1]
+			i++
+		case "--set-domains":
+			if i+1 >= len(args) || args[i+1] == "" {
+				fs.parseErr = "--set-domains requires a service ID"
+				return
+			}
+			fs.setDomains = args[i+1]
+			i++
 		case "--resize":
 			if i+1 < len(args) {
 				fs.resize = args[i+1]

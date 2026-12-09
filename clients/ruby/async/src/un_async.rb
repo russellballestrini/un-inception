@@ -1364,6 +1364,28 @@ module UnAsync
       end
     end
 
+    # Update custom domains for a service
+    #
+    # @param service_id [String] Service ID
+    # @param domains [Array<String>] List of domain strings
+    # @param action [String] 'custom_domains' (replace), 'add' (merge), or 'remove' (subtract)
+    # @param public_key [String, nil] Optional API key
+    # @param secret_key [String, nil] Optional API secret
+    # @return [Future<Hash>] Future resolving to response hash with updated domains
+    # @raise [ArgumentError] If action is invalid
+    def update_service_domains(service_id, domains, action: 'custom_domains', public_key: nil, secret_key: nil)
+      action_str = action.to_s
+      unless %w[custom_domains add remove].include?(action_str)
+        raise ArgumentError, "Invalid action '#{action}': must be 'custom_domains', 'add', or 'remove'"
+      end
+      Future.new do
+        sid = validate_path_segment(service_id, 'service_id')
+        pk, sk = resolve_credentials(public_key, secret_key)
+        clean_domains = Array(domains).map { |d| d.to_s.strip }.reject(&:empty?)
+        make_request_sync('PUT', "/services/#{sid}/domains", pk, sk, { action_str => clean_domains })
+      end
+    end
+
     # Set unfreeze-on-demand for a service
     #
     # When enabled, a frozen service will automatically wake when it receives an HTTP request.
@@ -3556,6 +3578,9 @@ module UnAsync
         destroy: nil,
         lock: nil,
         unlock: nil,
+        add_domain: nil,
+        remove_domain: nil,
+        set_domains: nil,
         resize: nil,
         redeploy: nil,
         execute: nil,
@@ -3579,7 +3604,7 @@ module UnAsync
         service_opts[:ports] = parse_cli_ports(v)
       end
       parser.on('--domains DOMAINS', 'Custom domains') do |v|
-        service_opts[:domains] = v.split(',')
+        service_opts[:domains] = v.split(',').map(&:strip).reject(&:empty?)
       end
       parser.on('--type TYPE', 'Service type (minecraft, tcp, udp)') do |v|
         service_opts[:type] = v
@@ -3622,6 +3647,15 @@ module UnAsync
       end
       parser.on('--unlock ID', 'Allow deletion') do |v|
         service_opts[:unlock] = v
+      end
+      parser.on('--add-domain ID', 'Add custom domains (with --domains)') do |v|
+        service_opts[:add_domain] = v
+      end
+      parser.on('--remove-domain ID', 'Remove custom domains (with --domains)') do |v|
+        service_opts[:remove_domain] = v
+      end
+      parser.on('--set-domains ID', 'Replace all custom domains (with --domains)') do |v|
+        service_opts[:set_domains] = v
       end
       parser.on('--resize ID', 'Resize (with --vcpu)') do |v|
         service_opts[:resize] = v
@@ -3710,6 +3744,53 @@ module UnAsync
       elsif service_opts[:unlock]
         unlock_service(service_opts[:unlock], **creds).value
         puts "Service #{service_opts[:unlock]} unlocked"
+      elsif service_opts[:add_domain]
+        service_id = service_opts[:add_domain]
+        if service_id.empty? || service_id.start_with?('-')
+          $stderr.puts 'Error: --add-domain requires a service ID'
+          exit(EXIT_INVALID_ARGS)
+        end
+        if service_opts[:domains].nil?
+          $stderr.puts 'Error: --domains required with --add-domain'
+          exit(EXIT_INVALID_ARGS)
+        end
+        if service_opts[:domains].empty?
+          $stderr.puts 'Error: --domains must specify at least one domain with --add-domain'
+          exit(EXIT_INVALID_ARGS)
+        end
+        result = update_service_domains(service_id, service_opts[:domains], action: 'add', **creds).value
+        puts "Domains added to #{service_id}"
+        puts "Domains: #{(result['custom_domains'] || []).join(', ')}"
+      elsif service_opts[:remove_domain]
+        service_id = service_opts[:remove_domain]
+        if service_id.empty? || service_id.start_with?('-')
+          $stderr.puts 'Error: --remove-domain requires a service ID'
+          exit(EXIT_INVALID_ARGS)
+        end
+        if service_opts[:domains].nil?
+          $stderr.puts 'Error: --domains required with --remove-domain'
+          exit(EXIT_INVALID_ARGS)
+        end
+        if service_opts[:domains].empty?
+          $stderr.puts 'Error: --domains must specify at least one domain with --remove-domain'
+          exit(EXIT_INVALID_ARGS)
+        end
+        result = update_service_domains(service_id, service_opts[:domains], action: 'remove', **creds).value
+        puts "Domains removed from #{service_id}"
+        puts "Domains: #{(result['custom_domains'] || []).join(', ')}"
+      elsif service_opts[:set_domains]
+        service_id = service_opts[:set_domains]
+        if service_id.empty? || service_id.start_with?('-')
+          $stderr.puts 'Error: --set-domains requires a service ID'
+          exit(EXIT_INVALID_ARGS)
+        end
+        if service_opts[:domains].nil?
+          $stderr.puts 'Error: --domains required with --set-domains'
+          exit(EXIT_INVALID_ARGS)
+        end
+        result = update_service_domains(service_id, service_opts[:domains], action: 'custom_domains', **creds).value
+        puts "Domains set for #{service_id}"
+        puts "Domains: #{(result['custom_domains'] || []).join(', ')}"
       elsif service_opts[:resize]
         update_service(service_opts[:resize], vcpu: options[:vcpu], **creds).value
         puts "Service #{service_opts[:resize]} resized to #{options[:vcpu]} vCPUs"
@@ -3846,7 +3927,7 @@ module UnAsync
           bootstrap,
           network_mode: options[:network],
           vcpu: options[:vcpu],
-          custom_domains: service_opts[:domains],
+          custom_domains: (service_opts[:domains] && !service_opts[:domains].empty?) ? service_opts[:domains] : nil,
           service_type: service_opts[:type],
           unfreeze_on_demand: service_opts[:unfreeze_on_demand],
           os: options[:os],
@@ -3923,6 +4004,9 @@ module UnAsync
           --destroy ID           Delete service
           --lock ID              Prevent deletion
           --unlock ID            Allow deletion
+          --add-domain ID        Add custom domains (with --domains)
+          --remove-domain ID     Remove custom domains (with --domains)
+          --set-domains ID       Replace all custom domains (with --domains)
           --resize ID            Resize (with --vcpu)
           --redeploy ID          Re-run bootstrap
           --execute ID 'cmd'     Run command in service

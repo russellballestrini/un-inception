@@ -1453,6 +1453,16 @@ NSString* UNDetectLanguage(NSString* filename) {
 - (NSDictionary*)serviceUnlock:(NSString*)serviceId;
 
 /**
+ * Update custom domains for a service (PUT /services/:id/domains).
+ *
+ * @param serviceId Service ID
+ * @param action One of @"custom_domains", @"add", or @"remove"
+ * @param domains Array of domain strings
+ * @return Response dictionary
+ */
+- (NSDictionary*)updateServiceDomains:(NSString*)serviceId action:(NSString*)action domains:(NSArray*)domains;
+
+/**
  * Execute a shell command inside a running service (POST /services/:id/execute).
  * Polls GET /jobs/:id if the server returns HTTP 202 / job_id.
  *
@@ -1871,6 +1881,35 @@ NSString* UNDetectLanguage(NSString* filename) {
     if (idError) return idError;
     NSString* endpoint = [NSString stringWithFormat:@"/services/%@/unlock", serviceId];
     return [self apiRequest:endpoint method:@"POST" data:[NSDictionary dictionary]];
+}
+
+- (NSDictionary*)updateServiceDomains:(NSString*)serviceId action:(NSString*)action domains:(NSArray*)domains {
+    NSDictionary* idError = UNPathIdError(serviceId);
+    if (idError) return idError;
+    if (!action || (![action isEqualToString:@"custom_domains"] &&
+                    ![action isEqualToString:@"add"] &&
+                    ![action isEqualToString:@"remove"])) {
+        return [NSDictionary dictionaryWithObjectsAndKeys:
+                @"invalid domain action (allowed: custom_domains, add, remove)", @"error", nil];
+    }
+    NSMutableArray* cleaned = [NSMutableArray array];
+    if (domains) {
+        NSEnumerator* dEnum = [domains objectEnumerator];
+        id item;
+        while ((item = [dEnum nextObject]) != nil) {
+            if ([item isKindOfClass:[NSString class]]) {
+                NSString* trimmed = [(NSString*)item stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if ([trimmed length] > 0) [cleaned addObject:trimmed];
+            }
+        }
+    }
+    if (([action isEqualToString:@"add"] || [action isEqualToString:@"remove"]) && [cleaned count] == 0) {
+        return [NSDictionary dictionaryWithObjectsAndKeys:
+                @"domains must contain at least one domain", @"error", nil];
+    }
+    NSString* endpoint = [NSString stringWithFormat:@"/services/%@/domains", serviceId];
+    NSDictionary* payload = [NSDictionary dictionaryWithObjectsAndKeys:cleaned, action, nil];
+    return [self apiRequest:endpoint method:@"PUT" data:payload];
 }
 
 - (NSDictionary*)serviceExecute:(NSString*)serviceId command:(NSString*)command {
@@ -3005,6 +3044,9 @@ void cmdService(NSArray* args) {
     NSString* destroyId = nil;
     NSString* lockId = nil;
     NSString* unlockId = nil;
+    NSString* addDomainId = nil;
+    NSString* removeDomainId = nil;
+    NSString* setDomainsId = nil;
     NSString* resizeId = nil;
     NSString* redeployId = nil;
     NSString* snapshotId = nil;
@@ -3098,6 +3140,24 @@ void cmdService(NSArray* args) {
                 lockId = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--unlock"] && i + 1 < [args count]) {
                 unlockId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--add-domain"]) {
+                if (i + 1 >= [args count] || [[args objectAtIndex:i + 1] length] == 0) {
+                    fprintf(stderr, "%sError: --add-domain requires a service ID%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                addDomainId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--remove-domain"]) {
+                if (i + 1 >= [args count] || [[args objectAtIndex:i + 1] length] == 0) {
+                    fprintf(stderr, "%sError: --remove-domain requires a service ID%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                removeDomainId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--set-domains"]) {
+                if (i + 1 >= [args count] || [[args objectAtIndex:i + 1] length] == 0) {
+                    fprintf(stderr, "%sError: --set-domains requires a service ID%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                setDomainsId = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--resize"] && i + 1 < [args count]) {
                 resizeId = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--redeploy"] && i + 1 < [args count]) {
@@ -3144,7 +3204,11 @@ void cmdService(NSArray* args) {
                 name = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--ports"] && i + 1 < [args count]) {
                 ports = [args objectAtIndex:++i];
-            } else if ([arg isEqualToString:@"--domains"] && i + 1 < [args count]) {
+            } else if ([arg isEqualToString:@"--domains"]) {
+                if (i + 1 >= [args count]) {
+                    fprintf(stderr, "%sError: --domains requires a value%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
                 domains = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--type"] && i + 1 < [args count]) {
                 type = [args objectAtIndex:++i];
@@ -3340,6 +3404,41 @@ void cmdService(NSArray* args) {
                 fprintf(stderr, "%sError: HTTP %ld%s\n", [RED UTF8String], (long)statusCode, [RESET UTF8String]);
             }
             exit(1);
+        }
+        return;
+    }
+
+    if (addDomainId || removeDomainId || setDomainsId) {
+        NSString* targetId = addDomainId ? addDomainId : (removeDomainId ? removeDomainId : setDomainsId);
+        NSString* action = addDomainId ? @"add" : (removeDomainId ? @"remove" : @"custom_domains");
+        NSString* flagName = addDomainId ? @"--add-domain" : (removeDomainId ? @"--remove-domain" : @"--set-domains");
+        UNRequirePathId(targetId);
+        if (!domains) {
+            fprintf(stderr, "%sError: --domains required with %s%s\n",
+                    [RED UTF8String], [flagName UTF8String], [RESET UTF8String]);
+            exit(1);
+        }
+        NSMutableArray* domainList = [NSMutableArray array];
+        {
+            NSEnumerator* dEnum = [[domains componentsSeparatedByString:@","] objectEnumerator];
+            NSString* d;
+            while ((d = [dEnum nextObject]) != nil) {
+                NSString* t = [d stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if ([t length] > 0) [domainList addObject:t];
+            }
+        }
+        if (([action isEqualToString:@"add"] || [action isEqualToString:@"remove"]) && [domainList count] == 0) {
+            fprintf(stderr, "%sError: --domains must contain at least one domain with %s%s\n",
+                    [RED UTF8String], [flagName UTF8String], [RESET UTF8String]);
+            exit(1);
+        }
+        {
+            NSString* endpoint = [NSString stringWithFormat:@"/services/%@/domains", targetId];
+            NSDictionary* payload = [NSDictionary dictionaryWithObjectsAndKeys:domainList, action, nil];
+            NSDictionary* result = apiRequestCLI(endpoint, @"PUT", payload, publicKey, secretKey);
+            NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
+            NSString* jsonString = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
+            printf("%s\n", [jsonString UTF8String]);
         }
         return;
     }
@@ -5009,6 +5108,10 @@ void showHelp(void) {
     printf("  --destroy ID    Destroy service\n");
     printf("  --lock ID       Lock service to prevent deletion\n");
     printf("  --unlock ID     Unlock service\n");
+    printf("  --add-domain ID     Add custom domains (requires --domains)\n");
+    printf("  --remove-domain ID  Remove custom domains (requires --domains)\n");
+    printf("  --set-domains ID    Replace all custom domains (requires --domains)\n");
+    printf("  --domains DOMAINS   Comma-separated custom domains\n");
     printf("  --name NAME     Create service with name\n");
     printf("  --ports PORTS   Comma-separated ports\n");
     printf("  --bootstrap CMD Bootstrap command\n");

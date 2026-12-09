@@ -304,6 +304,9 @@ data ServiceAction = ServiceList | ServiceInfo String | ServiceLogs String | Ser
                    | ServiceCreate | ServiceSnapshot String | ServiceRestore String
                    | ServiceEnv String (Maybe String)  -- action, target
                    | ServiceSetUnfreezeOnDemand String Bool  -- service_id, enabled
+                   | ServiceAddDomain String
+                   | ServiceRemoveDomain String
+                   | ServiceSetDomains String
 
 data SnapshotOpts = SnapshotOpts
   { snapAction :: SnapshotAction
@@ -485,7 +488,11 @@ parseService args = case parseServiceArgs args defaultServiceOpts of
   where
     defaultServiceOpts = ServiceOpts ServiceCreate Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] Nothing Nothing False [] Nothing Nothing Nothing False
     parseServiceArgs :: [String] -> ServiceOpts -> Either String ServiceOpts
-    parseServiceArgs [] opts = Right opts
+    parseServiceArgs [] opts = case svcAction opts of
+      ServiceAddDomain _ | svcDomains opts == Nothing -> Left "Error: --domains required with --add-domain"
+      ServiceRemoveDomain _ | svcDomains opts == Nothing -> Left "Error: --domains required with --remove-domain"
+      ServiceSetDomains _ | svcDomains opts == Nothing -> Left "Error: --domains required with --set-domains"
+      _ -> Right opts
     parseServiceArgs ("--list":rest) opts = parseServiceArgs rest opts { svcAction = ServiceList }
     parseServiceArgs ("--info":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceInfo id }
     parseServiceArgs ("--logs":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceLogs id }
@@ -513,6 +520,15 @@ parseService args = case parseServiceArgs args defaultServiceOpts of
         "0" -> parseServiceArgs rest opts { svcAction = ServiceSetUnfreezeOnDemand id False }
         _ -> Left $ "Error: --set-unfreeze-on-demand requires true or false, got: " ++ val
     parseServiceArgs ("--set-unfreeze-on-demand":_) _ = Left "Error: --set-unfreeze-on-demand requires <service_id> <true|false>"
+    parseServiceArgs ("--add-domain":id:rest) opts
+      | not (null id) && not ("-" `isPrefixOf` id) = parseServiceArgs rest opts { svcAction = ServiceAddDomain id }
+    parseServiceArgs ("--add-domain":_) _ = Left "Error: --add-domain requires a service ID"
+    parseServiceArgs ("--remove-domain":id:rest) opts
+      | not (null id) && not ("-" `isPrefixOf` id) = parseServiceArgs rest opts { svcAction = ServiceRemoveDomain id }
+    parseServiceArgs ("--remove-domain":_) _ = Left "Error: --remove-domain requires a service ID"
+    parseServiceArgs ("--set-domains":id:rest) opts
+      | not (null id) && not ("-" `isPrefixOf` id) = parseServiceArgs rest opts { svcAction = ServiceSetDomains id }
+    parseServiceArgs ("--set-domains":_) _ = Left "Error: --set-domains requires a service ID"
     parseServiceArgs ("--execute":id:"--command":cmd:rest) opts = parseServiceArgs rest opts { svcAction = ServiceExecute id cmd }
     parseServiceArgs ("--dump-bootstrap":id:file:rest) opts
       | not (null file) && not ("-" `isPrefixOf` file) = parseServiceArgs rest opts { svcAction = ServiceDumpBootstrap id (Just file) }
@@ -526,6 +542,7 @@ parseService args = case parseServiceArgs args defaultServiceOpts of
     parseServiceArgs ("--ports":p:rest) opts = parseServiceArgs rest opts { svcPorts = Just p }
     parseServiceArgs ("--type":t:rest) opts = parseServiceArgs rest opts { svcType = Just t }
     parseServiceArgs ("--domains":d:rest) opts = parseServiceArgs rest opts { svcDomains = Just d }
+    parseServiceArgs ("--domains":[]) _ = Left "Error: --domains requires a value"
     parseServiceArgs ("--bootstrap":b:rest) opts = parseServiceArgs rest opts { svcBootstrap = Just b }
     parseServiceArgs ("--bootstrap-file":f:rest) opts = parseServiceArgs rest opts { svcBootstrapFile = Just f }
     parseServiceArgs ("--snapshot-name":n:rest) opts = parseServiceArgs rest opts { svcSnapshotName = Just n }
@@ -1448,6 +1465,9 @@ printHelp = do
   putStrLn "  --unfreeze ID        Unfreeze service"
   putStrLn "  --destroy ID         Destroy service"
   putStrLn "  --resize ID          Resize service (requires -v/--vcpu N)"
+  putStrLn "  --add-domain ID      Add custom domains (requires --domains)"
+  putStrLn "  --remove-domain ID   Remove custom domains (requires --domains)"
+  putStrLn "  --set-domains ID     Replace all custom domains (requires --domains)"
   putStrLn "  --unfreeze-on-demand Enable auto-unfreeze on HTTP request (with --name)"
   putStrLn "  --set-unfreeze-on-demand ID true|false  Enable/disable auto-unfreeze on HTTP request"
   putStrLn "  --dump-bootstrap ID [FILE]  Dump bootstrap script"
@@ -1928,6 +1948,9 @@ serviceCommand opts = do
       let json = "{\"unfreeze_on_demand\":" ++ (if enabled then "true" else "false") ++ "}"
       (_, stdout, _) <- curlPatch apiKey ((apiBase ++ "/services/") ++ validateResourceId sid) json
       putStrLn $ green ++ "Service unfreeze_on_demand set to " ++ (if enabled then "true" else "false") ++ ": " ++ sid ++ reset
+    ServiceAddDomain sid -> handleServiceDomains apiKey sid "--add-domain" "add" (svcDomains opts)
+    ServiceRemoveDomain sid -> handleServiceDomains apiKey sid "--remove-domain" "remove" (svcDomains opts)
+    ServiceSetDomains sid -> handleServiceDomains apiKey sid "--set-domains" "custom_domains" (svcDomains opts)
     ServiceEnv action maybeTarget -> do
       case action of
         "status" -> case maybeTarget of
@@ -2339,6 +2362,38 @@ curlPut _apiKey url body = do
   checkClockDriftError out
   checkHttpStatus "PUT" path exitCode status out err
   return (exitCode, out, err)
+
+curlPutJson :: String -> String -> String -> IO (ExitCode, String, String)
+curlPutJson _apiKey url body = do
+  (publicKey, secretKey) <- getApiKeys
+  let path = drop (length apiBase) url
+  authHeaders <- buildAuthHeaders publicKey secretKey "PUT" path body
+  (exitCode, status, out, err) <- curlRunWithInput body
+    ([ "-X", "PUT"
+     , url
+     , "-H", "Content-Type: application/json"
+     ] ++ authHeaders ++ ["--data-binary", "@-"])
+  checkClockDriftError out
+  checkHttpStatus "PUT" path exitCode status out err
+  return (exitCode, out, err)
+
+handleServiceDomains :: String -> String -> String -> String -> Maybe String -> IO ()
+handleServiceDomains apiKey sid flag wireKey maybeDomains = do
+  raw <- case maybeDomains of
+    Just d -> return d
+    Nothing -> do
+      hPutStrLn stderr $ red ++ "Error: --domains required with " ++ flag ++ reset
+      exitFailure
+  let isWs c = c == ' ' || c == '\t' || c == '\r' || c == '\n'
+  let trimWs = reverse . dropWhile isWs . reverse . dropWhile isWs
+  let domains = filter (not . null) (map trimWs (splitOnChar ',' raw))
+  when ((wireKey == "add" || wireKey == "remove") && null domains) $ do
+    hPutStrLn stderr $ red ++ "Error: --domains must contain at least one domain" ++ reset
+    exitFailure
+  let items = intercalate "," (map (\d -> "\"" ++ escapeJSON d ++ "\"") domains)
+  let json = "{\"" ++ wireKey ++ "\":[" ++ items ++ "]}"
+  (_, out, _) <- curlPutJson apiKey ((apiBase ++ "/services/") ++ validateResourceId sid ++ "/domains") json
+  putStrLn out
 
 -- Result type for sudo challenge operations
 data SudoResult = SudoSuccess String | SudoError String | SudoCancelled
