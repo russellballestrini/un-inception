@@ -661,6 +661,8 @@ pub struct SessionCreateOptions {
     pub screen: Option<bool>,
     /// Whether to enable audit logging
     pub audit: Option<bool>,
+    /// Input files to upload (filename + base64-encoded content)
+    pub input_files: Option<Vec<InputFile>>,
     /// Target OS: "linux" (API default) or "freebsd"
     pub os: Option<String>,
 }
@@ -2679,6 +2681,11 @@ pub async fn create_session(
         }
         if let Some(audit) = opts.audit {
             body["audit"] = serde_json::json!(audit);
+        }
+        if let Some(input_files) = opts.input_files {
+            if !input_files.is_empty() {
+                body["input_files"] = serde_json::json!(input_files);
+            }
         }
         with_os(&mut body, opts.os.as_deref())?;
     }
@@ -5211,6 +5218,7 @@ async fn cmd_session(opts: &CliOptions) -> i32 {
         tmux: if opts.session_tmux { Some(true) } else { None },
         screen: if opts.session_screen { Some(true) } else { None },
         audit: if opts.audit { Some(true) } else { None },
+        input_files: build_input_files(&opts.files),
         os: opts.os.clone(),
     };
 
@@ -5534,6 +5542,34 @@ async fn cmd_service(opts: &CliOptions) -> i32 {
         // Build input_files from -f args
         let service_input_files = build_input_files(&opts.files);
 
+        // Build env map from --env-file and -e/--env (applied after creation)
+        let mut service_env: HashMap<String, String> = HashMap::new();
+        if let Some(ref file) = opts.service_env_file {
+            let content = match fs::read_to_string(file).await {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("Error: Cannot read env file '{}': {}", file, e);
+                    return EXIT_ERROR;
+                }
+            };
+            for line in content.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if let Some(pos) = line.find('=') {
+                    let key = line[..pos].trim().to_string();
+                    let val = line[pos + 1..].trim().to_string();
+                    if !key.is_empty() {
+                        service_env.insert(key, val);
+                    }
+                }
+            }
+        }
+        for (k, v) in &opts.env_vars {
+            service_env.insert(k.clone(), v.clone());
+        }
+
         let service_opts = ServiceCreateOptions {
             network_mode: opts.network.clone(),
             vcpu: opts.vcpu,
@@ -5548,6 +5584,12 @@ async fn cmd_service(opts: &CliOptions) -> i32 {
 
         match create_service(name, &ports, &bootstrap, &creds, Some(service_opts)).await {
             Ok(service) => {
+                if !service_env.is_empty() && !service.service_id.is_empty() {
+                    if let Err(e) = set_service_env(&service.service_id, &service_env, &creds).await {
+                        eprintln!("Error: Service {} created, but failed to set env: {}", service.service_id, e);
+                        return EXIT_API_ERROR;
+                    }
+                }
                 println!("Service created: {}", service.service_id);
                 println!("Name: {}", service.name);
                 println!("URL: {}", service.url);

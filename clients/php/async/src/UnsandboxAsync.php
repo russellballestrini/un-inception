@@ -3560,6 +3560,10 @@ HELP;
         if (!empty($sessionOpts['audit'])) {
             $createOpts['audit'] = true;
         }
+        $inputFiles = $this->cliServiceInputFiles($opts);
+        if (!empty($inputFiles)) {
+            $createOpts['input_files'] = $inputFiles;
+        }
 
         $session = $this->createSession($sessionOpts['shell'] ?? 'bash', null, null, $createOpts)->wait();
         $this->cliPrintSessionInfo($session);
@@ -3811,10 +3815,26 @@ HELP;
                 }
             }
 
-            // Handle env file
+            // Handle env file and -e/--env flags (applied after creation)
+            $envParts = [];
             if (!empty($serviceOpts['env_file'])) {
-                if (file_exists($serviceOpts['env_file'])) {
-                    // Will be applied after creation
+                if (!file_exists($serviceOpts['env_file'])) {
+                    $this->cliError("Env file not found: " . $serviceOpts['env_file']);
+                    exit(2);
+                }
+                $fileEnv = @file_get_contents($serviceOpts['env_file']);
+                if ($fileEnv === false) {
+                    $this->cliError("Failed to read env file: " . $serviceOpts['env_file']);
+                    exit(1);
+                }
+                $fileEnv = rtrim($fileEnv, "\r\n");
+                if ($fileEnv !== '') {
+                    $envParts[] = $fileEnv;
+                }
+            }
+            if (!empty($opts['env'])) {
+                foreach ($opts['env'] as $envPair) {
+                    $envParts[] = $envPair;
                 }
             }
 
@@ -3826,6 +3846,10 @@ HELP;
                 null,
                 $createOpts
             )->wait();
+            $serviceId = $service['service_id'] ?? $service['id'] ?? '';
+            if (!empty($envParts) && $serviceId !== '') {
+                $this->setServiceEnv($serviceId, implode("\n", $envParts))->wait();
+            }
             $this->cliPrintServiceInfo($service);
             return;
         }

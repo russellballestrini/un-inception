@@ -3373,9 +3373,9 @@ sub cmd-snapshot(@args, Int :$account-index = -1) {
             when '--service' { $i++; $service-id = @args[$i]; }
             when '--name' { $i++; $name = @args[$i]; }
             when '--hot' { $hot = True; }
-            when '--clone-type' { $i++; $clone-type = @args[$i]; }
+            when '--type' | '--clone-type' { $i++; $clone-type = @args[$i]; }
             when '--ports' { $i++; $ports = @args[$i]; }
-            when '--shell' { $i++; $shell = @args[$i]; }
+            when '--shell' | '-s' { $i++; $shell = @args[$i]; }
         }
         $i++;
     }
@@ -3450,10 +3450,7 @@ sub cmd-snapshot(@args, Int :$account-index = -1) {
     }
 
     if $clone-id {
-        unless $clone-type {
-            note "{$RED}Error: --clone-type required (session or service){$RESET}";
-            exit 1;
-        }
+        $clone-type ||= 'session';
         my $new-id = snapshot-clone(cli-path-id($clone-id), :$clone-type, :$name, :$ports, :$shell, :$public-key, :$secret-key);
         say "{$GREEN}Cloned to $clone-type: $new-id{$RESET}";
         return;

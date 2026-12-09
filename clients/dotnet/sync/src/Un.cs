@@ -243,6 +243,20 @@ void CmdSession(Args args)
     if (args.Network != null) createPayload["network_mode"] = args.Network;
     if (args.Os != null) createPayload["os"] = args.Os;
     if (args.Vcpu > 0) createPayload["vcpu"] = args.Vcpu;
+    if (args.Files.Count > 0)
+    {
+        var inputFiles = new List<Dictionary<string, string>>();
+        foreach (var filepath in args.Files)
+        {
+            var content = File.ReadAllBytes(filepath);
+            inputFiles.Add(new Dictionary<string, string>
+            {
+                ["filename"] = Path.GetFileName(filepath),
+                ["content"] = Convert.ToBase64String(content)
+            });
+        }
+        createPayload["input_files"] = inputFiles;
+    }
 
     Console.WriteLine($"{YELLOW}Creating session...{RESET}");
     var createResult = ApiRequest("/sessions", HttpMethod.Post, createPayload, publicKey, secretKey);
@@ -1070,7 +1084,21 @@ void CmdSnapshot(Args args)
         var payload = new Dictionary<string, object> { ["type"] = args.SnapshotCloneType ?? "session" };
         if (args.ServiceName != null) payload["name"] = args.ServiceName;
         if (args.SessionShell != null) payload["shell"] = args.SessionShell;
-        if (args.ServicePorts != null) payload["ports"] = args.ServicePorts.Split(',').Select(p => int.Parse(p.Trim())).ToList();
+        if (args.ServicePorts != null)
+        {
+            var ports = new List<int>();
+            foreach (var rawPort in args.ServicePorts.Split(','))
+            {
+                var trimmed = rawPort.Trim();
+                if (!int.TryParse(trimmed, out var portNum) || portNum < 1 || portNum > 65535)
+                {
+                    Console.Error.WriteLine($"{RED}Error: invalid port '{trimmed}' (must be 1-65535){RESET}");
+                    Environment.Exit(1);
+                }
+                ports.Add(portNum);
+            }
+            payload["ports"] = ports;
+        }
         if (args.Network != null) payload["network_mode"] = args.Network;
 
         var result = ApiRequest($"/snapshots/{Unsandbox.ValidatePathSegment(args.SnapshotClone)}/clone", HttpMethod.Post, payload, publicKey, secretKey);
@@ -1573,7 +1601,12 @@ Args ParseArgs(string[] args)
         else if (arg == "--hot") result.SnapshotHot = true;
         else if (arg == "--ports") result.ServicePorts = args[++i];
         else if (arg == "--domains") result.ServiceDomains = args[++i];
-        else if (arg == "--type") result.ServiceType = args[++i];
+        else if (arg == "--type")
+        {
+            var val = args[++i];
+            if (result.Command == "snapshot") result.SnapshotCloneType = val;
+            else result.ServiceType = val;
+        }
         else if (arg == "--bootstrap") result.ServiceBootstrap = args[++i];
         else if (arg == "--bootstrap-file") result.ServiceBootstrapFile = args[++i];
         else if (arg == "--info")

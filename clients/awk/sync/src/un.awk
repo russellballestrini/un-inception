@@ -2165,13 +2165,32 @@ function snapshot_unlock(id    , timestamp, signature, sig_input, sig_cmd, endpo
     print GREEN "Snapshot unlocked: " id RESET
 }
 
-function snapshot_clone(id, clone_type, name    , timestamp, signature, sig_input, sig_cmd, endpoint, json, line, response) {
+function snapshot_restore(id    , timestamp, signature, sig_input, sig_cmd, endpoint, cmd) {
+    get_api_keys()
+    endpoint = "/snapshots/" path_id(id) "/restore"
+    timestamp = systime()
+    if (GLOBAL_SECRET_KEY != "") {
+        sig_input = timestamp ":POST:" endpoint ":{}"
+        signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
+    }
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " -H 'Content-Type: application/json' " auth_k(timestamp, signature) " -d '{}'"
+    api_system(cmd " > /dev/null")
+    print GREEN "Snapshot restored: " id RESET
+}
+
+function snapshot_clone(id, clone_type, name, ports, shell    , timestamp, signature, sig_input, sig_cmd, endpoint, json, line, response, body_tmp) {
     get_api_keys()
     endpoint = "/snapshots/" path_id(id) "/clone"
     if (clone_type == "") clone_type = "session"
     json = "{\"type\":\"" escape_json(clone_type) "\""
     if (name != "") {
         json = json ",\"name\":\"" escape_json(name) "\""
+    }
+    if (ports != "") {
+        json = json ",\"ports\":[" ports_csv(ports) "]"
+    }
+    if (shell != "") {
+        json = json ",\"shell\":\"" escape_json(shell) "\""
     }
     json = json "}"
     timestamp = systime()
@@ -2588,7 +2607,7 @@ function image_transfer(image_id, to_key    , timestamp, signature, sig_input, s
 function execute_async(language, code, network_mode    , json, tmp, timestamp, signature, sig_input, sig_cmd, line, response) {
     get_api_keys()
     if (network_mode == "") network_mode = "zerotrust"
-    json = "{\"language\":\"" language "\",\"code\":\"" escape_json(code) "\",\"network_mode\":\"" network_mode "\",\"ttl\":300}"
+    json = "{\"language\":\"" escape_json(language) "\",\"code\":\"" escape_json(code) "\",\"network_mode\":\"" escape_json(network_mode) "\",\"ttl\":300}"
     tmp = body_file(json)
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
@@ -3645,14 +3664,54 @@ END {
     }
 
     if (ARGV[1] == "snapshot") {
-        if (ARGC >= 3 && (ARGV[2] == "--list" || ARGV[2] == "-l")) {
+        snap_action = ""
+        snap_id = ""
+        snap_type = ""
+        snap_name = ""
+        snap_ports = ""
+        snap_shell = ""
+        for (i = 2; i < ARGC; i++) {
+            if (ARGV[i] == "--list" || ARGV[i] == "-l") {
+                snap_action = "list"
+            } else if (ARGV[i] == "--info" && i + 1 < ARGC) {
+                snap_action = "info"; snap_id = ARGV[++i]
+            } else if (ARGV[i] == "--delete" && i + 1 < ARGC) {
+                snap_action = "delete"; snap_id = ARGV[++i]
+            } else if (ARGV[i] == "--lock" && i + 1 < ARGC) {
+                snap_action = "lock"; snap_id = ARGV[++i]
+            } else if (ARGV[i] == "--unlock" && i + 1 < ARGC) {
+                snap_action = "unlock"; snap_id = ARGV[++i]
+            } else if (ARGV[i] == "--restore" && i + 1 < ARGC) {
+                snap_action = "restore"; snap_id = ARGV[++i]
+            } else if (ARGV[i] == "--clone" && i + 1 < ARGC) {
+                snap_action = "clone"; snap_id = ARGV[++i]
+            } else if ((ARGV[i] == "--type" || ARGV[i] == "--clone-type") && i + 1 < ARGC) {
+                snap_type = ARGV[++i]
+            } else if (ARGV[i] == "--name" && i + 1 < ARGC) {
+                snap_name = ARGV[++i]
+            } else if (ARGV[i] == "--ports" && i + 1 < ARGC) {
+                snap_ports = ARGV[++i]
+            } else if (ARGV[i] == "--shell" && i + 1 < ARGC) {
+                snap_shell = ARGV[++i]
+            }
+        }
+        if (snap_action == "list") {
             snapshot_list()
-        } else if (ARGC >= 4 && ARGV[2] == "--info") {
-            snapshot_info(ARGV[3])
-        } else if (ARGC >= 4 && ARGV[2] == "--delete") {
-            snapshot_delete(ARGV[3])
+        } else if (snap_action == "info") {
+            snapshot_info(snap_id)
+        } else if (snap_action == "delete") {
+            snapshot_delete(snap_id)
+        } else if (snap_action == "lock") {
+            snapshot_lock(snap_id)
+        } else if (snap_action == "unlock") {
+            snapshot_unlock(snap_id)
+        } else if (snap_action == "restore") {
+            snapshot_restore(snap_id)
+        } else if (snap_action == "clone") {
+            snapshot_clone(snap_id, snap_type, snap_name, snap_ports, snap_shell)
         } else {
-            print "Usage: awk -f un.awk snapshot --list|--info ID|--delete ID"
+            print "Usage: awk -f un.awk snapshot --list|--info ID|--delete ID|--lock ID|--unlock ID|--restore ID|--clone ID [--type session|service] [--name NAME] [--ports PORTS] [--shell SHELL]" > "/dev/stderr"
+            exit 1
         }
         exit 0
     }

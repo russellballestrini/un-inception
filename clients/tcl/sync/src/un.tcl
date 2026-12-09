@@ -130,6 +130,37 @@ namespace eval Un {
         return $id
     }
 
+    # Validate comma-separated port numbers (1..65535) and return a normalized
+    # comma-separated list of integers safe to splice into a JSON array.
+    proc validate_ports_csv {ports} {
+        variable RED; variable RESET
+        set out {}
+        foreach raw [split $ports ","] {
+            set p [string trim $raw]
+            if {$p eq "" || ![regexp {^[0-9]+$} $p] || [string length $p] > 5} {
+                set msg "Invalid port '$p' in '$ports' (expected comma-separated integers 1-65535)"
+                set_error $msg
+                puts stderr "${RED}Error: $msg${RESET}"
+                exit 1
+            }
+            scan $p %d n
+            if {$n < 1 || $n > 65535} {
+                set msg "Invalid port '$p' in '$ports' (expected comma-separated integers 1-65535)"
+                set_error $msg
+                puts stderr "${RED}Error: $msg${RESET}"
+                exit 1
+            }
+            lappend out $n
+        }
+        if {[llength $out] == 0} {
+            set msg "Invalid ports '$ports' (expected comma-separated integers 1-65535)"
+            set_error $msg
+            puts stderr "${RED}Error: $msg${RESET}"
+            exit 1
+        }
+        return [join $out ","]
+    }
+
     proc detect_language {filename} {
         variable EXT_MAP
         if {$filename eq ""} { return "" }
@@ -890,7 +921,7 @@ namespace eval Un {
         return [api_request_json "/sessions/[path_id $session_id]" "GET" "" $public_key $secret_key]
     }
 
-    proc session_create {{shell "bash"} {network ""} {vcpu ""} {public_key ""} {secret_key ""} {target_os ""}} {
+    proc session_create {{shell "bash"} {network ""} {vcpu ""} {public_key ""} {secret_key ""} {target_os ""} {input_files ""}} {
         set body [::json::write object shell [::json::write string $shell]]
         set body [with_os $body $target_os]
         if {$network ne ""} {
@@ -903,6 +934,18 @@ namespace eval Un {
             }
             set body [string trimright $body "\}"]
             append body ",\"vcpu\":$vcpu\}"
+        }
+        if {[llength $input_files] > 0} {
+            set file_items {}
+            foreach item $input_files {
+                if {[string index [string trimleft $item] 0] eq "\{"} {
+                    lappend file_items $item
+                } else {
+                    lappend file_items [encode_input_file $item]
+                }
+            }
+            set body [string range [string trimright $body] 0 end-1]
+            append body ",\"input_files\":[::json::write array {*}$file_items]\}"
         }
         return [api_request_json "/sessions" "POST" $body $public_key $secret_key]
     }
@@ -964,8 +1007,9 @@ namespace eval Un {
         set body [::json::write object name [::json::write string $name]]
         set body [with_os $body $target_os]
         if {$ports ne ""} {
+            set ports_csv [validate_ports_csv $ports]
             set body [string range [string trimright $body] 0 end-1]
-            append body ",\"ports\":\[$ports\]\}"
+            append body ",\"ports\":\[$ports_csv\]\}"
         }
         if {$bootstrap ne ""} {
             set body [string range [string trimright $body] 0 end-1]
@@ -1181,9 +1225,14 @@ namespace eval Un {
         return [api_request_with_sudo "/snapshots/[path_id $snapshot_id]/unlock" "POST" "\{\}" $public_key $secret_key]
     }
 
-    proc snapshot_clone {snapshot_id {clone_type "session"} {name ""} {public_key ""} {secret_key ""}} {
+    proc snapshot_clone {snapshot_id {clone_type "session"} {name ""} {public_key ""} {secret_key ""} {ports ""} {shell ""}} {
         set parts [list "\"type\":[::json::write string $clone_type]"]
         if {$name ne ""} { lappend parts "\"name\":[::json::write string $name]" }
+        if {$ports ne ""} {
+            set ports_csv [validate_ports_csv $ports]
+            lappend parts "\"ports\":\[$ports_csv\]"
+        }
+        if {$shell ne ""} { lappend parts "\"shell\":[::json::write string $shell]" }
         set body "\{[join $parts ","]\}"
         return [api_request_json "/snapshots/[path_id $snapshot_id]/clone" "POST" $body $public_key $secret_key]
     }
@@ -1256,7 +1305,10 @@ namespace eval Un {
     proc image_spawn {image_id {name ""} {ports ""} {public_key ""} {secret_key ""}} {
         set parts [list]
         if {$name ne ""} { lappend parts "\"name\":[::json::write string $name]" }
-        if {$ports ne ""} { lappend parts "\"ports\":\[$ports\]" }
+        if {$ports ne ""} {
+            set ports_csv [validate_ports_csv $ports]
+            lappend parts "\"ports\":\[$ports_csv\]"
+        }
         set body "\{[join $parts ","]\}"
         return [api_request_json "/images/[path_id $image_id]/spawn" "POST" $body $public_key $secret_key]
     }
@@ -1805,6 +1857,7 @@ Requires a partner API key with log access enabled."
         set vcpu ""
         set shell ""
         set network ""
+        set input_files {}
 
         for {set i 0} {$i < [llength $args]} {incr i} {
             set arg [lindex $args $i]
@@ -1860,6 +1913,19 @@ Requires a partner API key with log access enabled."
                     }
                     set vcpu $val
                 }
+                -f - --file {
+                    if {$i + 1 >= [llength $args]} {
+                        puts stderr "${RED}Error: $arg requires a file path${RESET}"
+                        exit 1
+                    }
+                    incr i
+                    set fpath [lindex $args $i]
+                    if {[catch {encode_input_file $fpath} encoded]} {
+                        puts stderr "${RED}Error: Failed to read input file '$fpath': $encoded${RESET}"
+                        exit 1
+                    }
+                    lappend input_files $encoded
+                }
             }
         }
 
@@ -1901,11 +1967,11 @@ Requires a partner API key with log access enabled."
             }
             default {
                 if {$shell ne ""} {
-                    set result [session_create $shell $network $vcpu "" "" $TARGET_OS]
+                    set result [session_create $shell $network $vcpu "" "" $TARGET_OS $input_files]
                     puts "${GREEN}Session created${RESET}"
                     puts $result
                 } else {
-                    puts stderr "Usage: un.tcl session --list|--shell SHELL \[--vcpu N\] \[--network M\]|--info ID|--kill ID|--freeze ID|--unfreeze ID|--boost ID \[--vcpu N\]|--unboost ID|--snapshot ID \[--snapshot-name NAME\] \[--hot\]"
+                    puts stderr "Usage: un.tcl session --list|--shell SHELL \[--vcpu N\] \[--network M\] \[-f FILE\]|--info ID|--kill ID|--freeze ID|--unfreeze ID|--boost ID \[--vcpu N\]|--unboost ID|--snapshot ID \[--snapshot-name NAME\] \[--hot\]"
                     exit 1
                 }
             }
@@ -2154,9 +2220,13 @@ Requires a partner API key with log access enabled."
     }
 
     proc cmd_snapshot {args} {
-        variable GREEN; variable RESET
+        variable GREEN; variable RED; variable RESET
         set action ""
         set target ""
+        set clone_type "session"
+        set name ""
+        set ports ""
+        set shell ""
 
         for {set i 0} {$i < [llength $args]} {incr i} {
             set arg [lindex $args $i]
@@ -2167,6 +2237,11 @@ Requires a partner API key with log access enabled."
                 --restore { set action "restore"; incr i; set target [lindex $args $i] }
                 --lock { set action "lock"; incr i; set target [lindex $args $i] }
                 --unlock { set action "unlock"; incr i; set target [lindex $args $i] }
+                --clone { set action "clone"; incr i; set target [lindex $args $i] }
+                --type - --clone-type { incr i; set clone_type [lindex $args $i] }
+                --name { incr i; set name [lindex $args $i] }
+                --ports { incr i; set ports [lindex $args $i] }
+                --shell { incr i; set shell [lindex $args $i] }
             }
         }
 
@@ -2196,8 +2271,13 @@ Requires a partner API key with log access enabled."
                 snapshot_unlock $target
                 puts "${GREEN}Snapshot unlocked: $target${RESET}"
             }
+            clone {
+                set result [snapshot_clone $target $clone_type $name "" "" $ports $shell]
+                puts "${GREEN}Snapshot cloned${RESET}"
+                puts $result
+            }
             default {
-                puts stderr "Usage: un.tcl snapshot --list|--info ID|--delete ID|--restore ID"
+                puts stderr "Usage: un.tcl snapshot --list|--info ID|--delete ID|--restore ID|--lock ID|--unlock ID|--clone ID \[--type session|service\] \[--name NAME\] \[--ports PORTS\] \[--shell SHELL\]"
                 exit 1
             }
         }

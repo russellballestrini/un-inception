@@ -73,6 +73,42 @@ _valid_vcpu() {
     return 0
 }
 
+# Validate comma-separated port numbers (1..65535) and print a JSON integer
+# array (e.g. "[80,443]"). Blocks non-digits, out-of-range ports, empty items,
+# and JSON injection.
+_ports_json_array() {
+    local raw="$1"
+    local IFS=","
+    local -a parts=()
+    local -a valid=()
+    local p
+    read -r -a parts <<< "$raw"
+    if [ "${#parts[@]}" -eq 0 ]; then
+        set_error "Invalid ports: $raw"
+        echo "Error: invalid ports '$(printf %q "$raw")' (expected comma-separated integers 1-65535)" >&2
+        return 1
+    fi
+    case "$raw" in
+        *,)
+            set_error "Invalid ports: $raw"
+            echo "Error: invalid ports '$(printf %q "$raw")' (expected comma-separated integers 1-65535)" >&2
+            return 1 ;;
+    esac
+    for p in "${parts[@]}"; do
+        p="${p#"${p%%[![:space:]]*}"}"
+        p="${p%"${p##*[![:space:]]}"}"
+        if [[ ! "$p" =~ ^[0-9]+$ ]] || [ "${#p}" -gt 5 ] || [ "$((10#$p))" -lt 1 ] || [ "$((10#$p))" -gt 65535 ]; then
+            set_error "Invalid port: $p"
+            echo "Error: invalid port '$(printf %q "$p")' (expected integer 1-65535)" >&2
+            return 1
+        fi
+        valid+=("$((10#$p))")
+    done
+    local out
+    out=$(IFS=","; echo "${valid[*]}")
+    printf '[%s]\n' "$out"
+}
+
 # Kept in sync with detect_language_from_extension() in clients/c/src/un.c
 detect_language() {
     local file="$1"
@@ -704,6 +740,7 @@ session_create() {
     local network="${2:-}"
     local vcpu="${3:-}"
     local target_os="${4:-$TARGET_OS}"
+    local input_files_json="${5:-}"
 
     local body
     body=$(jq -n --arg shell "$shell" '{shell: $shell}')
@@ -713,7 +750,11 @@ session_create() {
         body=$(echo "$body" | jq --arg net "$network" '. + {network_mode: $net}')
     fi
     if [ -n "$vcpu" ]; then
+        _valid_vcpu "$vcpu" || return 1
         body=$(echo "$body" | jq --argjson vcpu "$vcpu" '. + {vcpu: $vcpu}')
+    fi
+    if [ -n "$input_files_json" ]; then
+        body=$(echo "$body" | jq --argjson files "$input_files_json" '. + {input_files: $files}') || return 1
     fi
 
     api_request "POST" "/sessions" "$body"
@@ -797,7 +838,9 @@ service_create() {
     body=$(_with_os "$body" "$target_os") || return 1
 
     if [ -n "$ports" ]; then
-        body=$(echo "$body" | jq --argjson ports "[$ports]" '. + {ports: $ports}')
+        local ports_json
+        ports_json=$(_ports_json_array "$ports") || return 1
+        body=$(printf '%s' "$body" | jq --argjson ports "$ports_json" '. + {ports: $ports}') || return 1
     fi
     if [ -n "$bootstrap" ]; then
         body=$(echo "$body" | jq --arg boot "$bootstrap" '. + {bootstrap: $boot}')
@@ -1059,7 +1102,9 @@ snapshot_clone() {
         body=$(printf '%s' "$body" | jq --arg name "$name" '. + {name: $name}') || return 1
     fi
     if [ -n "$ports" ]; then
-        body=$(printf '%s' "$body" | jq --argjson ports "[$ports]" '. + {ports: $ports}') || return 1
+        local ports_json
+        ports_json=$(_ports_json_array "$ports") || return 1
+        body=$(printf '%s' "$body" | jq --argjson ports "$ports_json" '. + {ports: $ports}') || return 1
     fi
     if [ -n "$shell" ]; then
         body=$(printf '%s' "$body" | jq --arg shell "$shell" '. + {shell: $shell}') || return 1
@@ -1175,15 +1220,13 @@ image_spawn() {
     local name="${2:-}"
     local ports="${3:-}"
 
-    # Ports must be a comma-separated list of integers; jq fails otherwise.
     local body
-    body=$(jq -n --arg name "$name" --arg ports "$ports" '
-        {}
-        + (if $name != "" then {name: $name} else {} end)
-        + (if $ports != "" then
-              {ports: ($ports | split(",") | map(gsub("\\s"; "") | select(. != "")
-                       | if test("^[0-9]+$") then tonumber else error("invalid port: " + .) end))}
-           else {} end)') || { set_error "Invalid --ports: $ports"; return 1; }
+    body=$(jq -n --arg name "$name" 'if $name != "" then {name: $name} else {} end') || return 1
+    if [ -n "$ports" ]; then
+        local ports_json
+        ports_json=$(_ports_json_array "$ports") || return 1
+        body=$(printf '%s' "$body" | jq --argjson ports "$ports_json" '. + {ports: $ports}') || return 1
+    fi
 
     api_request "POST" "/images/$image_id/spawn" "$body"
 }
@@ -2052,6 +2095,7 @@ cmd_session() {
     local vcpu=""
     local shell=""
     local network=""
+    local -a files=()
 
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -2080,10 +2124,32 @@ cmd_session() {
                 fi
                 network="$2"; shift
                 ;;
+            -f|--file) files+=("$2"); shift ;;
             *) ;;
         esac
         shift
     done
+
+    local input_files_json=""
+    if [ ${#files[@]} -gt 0 ]; then
+        input_files_json="["
+        local first=1
+        local fpath
+        for fpath in "${files[@]}"; do
+            if [ ! -f "$fpath" ]; then
+                echo -e "${RED}Error: File not found: $fpath${RESET}" >&2
+                exit 1
+            fi
+            local encoded
+            encoded=$(base64 -- "$fpath" 2>/dev/null | tr -d '\r\n')
+            local fname
+            fname=$(basename "$fpath")
+            [ "$first" -eq 0 ] && input_files_json="$input_files_json,"
+            input_files_json="$input_files_json$(jq -cn --arg f "$fname" --arg c "$encoded" '{filename: $f, content: $c}')"
+            first=0
+        done
+        input_files_json="$input_files_json]"
+    fi
 
     case "$action" in
         list)
@@ -2126,7 +2192,7 @@ cmd_session() {
                     _valid_vcpu "$vcpu" || exit 1
                 fi
                 local result
-                result=$(session_create "$shell" "$network" "$vcpu" "$TARGET_OS") || exit 1
+                result=$(session_create "$shell" "$network" "$vcpu" "$TARGET_OS" "$input_files_json") || exit 1
                 echo -e "${GREEN}Session created${RESET}"
                 echo "$result" | jq -r '"ID: \(.session_id // .id)\nShell: \(.shell // empty)"'
             else
@@ -2319,7 +2385,7 @@ cmd_service() {
             ;;
         redeploy)
             local result
-            result=$(service_redeploy "$target" "$bootstrap" "$input_files_json")
+            result=$(service_redeploy "$target" "$bootstrap" "$input_files_json") || exit 1
             echo -e "${GREEN}Service redeployed: $target${RESET}"
             ;;
         resize)

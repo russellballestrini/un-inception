@@ -1472,6 +1472,28 @@ def get_session(
     return _make_request("GET", f"/sessions/{_validate_path_segment(session_id, 'session_id')}", public_key, secret_key)
 
 
+def _build_cli_input_files(args) -> Optional[List[Dict[str, str]]]:
+    """Build base64-encoded input_files list from CLI -f/-F flags."""
+    import base64 as _b64
+
+    input_files: List[Dict[str, str]] = []
+    basename_paths = list(getattr(args, "file", None) or []) + list(getattr(args, "files", None) or [])
+    preserved_paths = list(getattr(args, "file_path", None) or []) + list(getattr(args, "files_path", None) or [])
+    for paths, keep_path in ((basename_paths, False), (preserved_paths, True)):
+        for fpath in paths:
+            try:
+                with open(fpath, "rb") as ff:
+                    encoded = _b64.b64encode(ff.read()).decode("ascii")
+            except OSError as e:
+                print(f"Error: Failed to read input file '{fpath}': {e}", file=sys.stderr)
+                sys.exit(1)
+            input_files.append({
+                "filename": fpath if keep_path else os.path.basename(fpath),
+                "content": encoded,
+            })
+    return input_files or None
+
+
 def create_session(
     language: Optional[str] = None,
     network_mode: str = "zerotrust",
@@ -1483,6 +1505,7 @@ def create_session(
     vcpu: int = 1,
     target_os: Optional[str] = None,
     audit: bool = False,
+    input_files: Optional[List[Dict[str, str]]] = None,
 ) -> Dict[str, Any]:
     """
     Create a new interactive session.
@@ -1497,6 +1520,8 @@ def create_session(
         multiplexer: Optional terminal multiplexer ("tmux" or "screen")
         vcpu: Number of vCPUs (1-8, default 1)
         target_os: Optional target OS, "linux" or "freebsd" (omitted = API default, linux)
+        audit: Whether to record the session
+        input_files: Optional list of dicts with "filename" and "content" (base64)
 
     Returns:
         Response dict containing session_id, container_name, etc.
@@ -1521,6 +1546,8 @@ def create_session(
         data["vcpu"] = vcpu
     if audit:
         data["audit"] = True
+    if input_files:
+        data["input_files"] = list(input_files)
     _with_os(data, target_os)
 
     return _make_request("POST", "/sessions", public_key, secret_key, data)
@@ -3831,6 +3858,15 @@ Examples:
     session_parser.add_argument("-v", "--vcpu", type=int, choices=range(1, 9),
                                 default=argparse.SUPPRESS, metavar="N",
                                 help="vCPU count (1-8)")
+    session_parser.add_argument("-n", "--network", choices=["zerotrust", "semitrusted"],
+                                default=argparse.SUPPRESS,
+                                help="Network mode (default: zerotrust)")
+    session_parser.add_argument("-f", "--file", action="append", dest="files",
+                                default=argparse.SUPPRESS, metavar="FILE",
+                                help="Input file to upload (written to /tmp/ in container)")
+    session_parser.add_argument("-F", "--file-path", action="append", dest="files_path",
+                                default=argparse.SUPPRESS, metavar="FILE",
+                                help="Input file to upload with relative path preserved")
 
     # Service subcommand
     service_parser = subparsers.add_parser("service", help="Manage persistent services")
@@ -3893,6 +3929,18 @@ Examples:
     service_parser.add_argument("-f", "--file", action="append", dest="files",
                                 metavar="FILE",
                                 help="Input file to upload (written to /tmp/ in container)")
+    service_parser.add_argument("-F", "--file-path", action="append", dest="files_path",
+                                default=argparse.SUPPRESS, metavar="FILE",
+                                help="Input file to upload with relative path preserved")
+    service_parser.add_argument("-e", "--env", action="append", dest="service_env",
+                                default=argparse.SUPPRESS, metavar="KEY=VAL",
+                                help="Set environment variable (can be used multiple times)")
+    service_parser.add_argument("-n", "--network", choices=["zerotrust", "semitrusted"],
+                                default=argparse.SUPPRESS,
+                                help="Network mode (default: zerotrust)")
+    service_parser.add_argument("-v", "--vcpu", type=int, choices=range(1, 9),
+                                default=argparse.SUPPRESS, metavar="N",
+                                help="vCPU count (1-8)")
 
     # Service env subcommand
     service_env_parser = subparsers.add_parser("service-env",
@@ -4354,14 +4402,18 @@ def _handle_session_command(args, public_key: str, secret_key: str):
         elif args.screen:
             multiplexer = "screen"
 
+        session_input_files = _build_cli_input_files(args)
+
         result = create_session(
             shell=args.shell,
             network_mode="semitrusted" if hasattr(args, 'network') and args.network == "semitrusted" else "zerotrust",
             public_key=public_key,
             secret_key=secret_key,
             multiplexer=multiplexer,
+            vcpu=getattr(args, "vcpu", 1) or 1,
             target_os=getattr(args, "os", None),
             audit=args.audit,
+            input_files=session_input_files,
         )
 
         session_id = result.get("session_id", result.get("id", ""))
@@ -4497,18 +4549,20 @@ def _handle_service_command(args, public_key: str, secret_key: str):
         if args.domains:
             custom_domains = [d.strip() for d in args.domains.split(",")]
 
-        # Build input_files from -f args
-        service_input_files = None
-        if getattr(args, 'files', None):
-            import base64 as _b64
-            service_input_files = []
-            for fpath in args.files:
-                with open(fpath, "rb") as ff:
-                    encoded = _b64.b64encode(ff.read()).decode("ascii")
-                service_input_files.append({
-                    "filename": os.path.basename(fpath),
-                    "content": encoded,
-                })
+        # Build input_files from -f/-F args
+        service_input_files = _build_cli_input_files(args)
+
+        # Build env dict from --env-file and -e/--env before creating service
+        env_dict: Dict[str, str] = {}
+        if getattr(args, "env_file", None):
+            env_dict.update(_parse_env_file(args.env_file))
+        env_items = list(getattr(args, "env", None) or []) + list(getattr(args, "service_env", None) or [])
+        for item in env_items:
+            if "=" not in item:
+                print(f"Error: Invalid env format '{item}' (expected KEY=VAL)", file=sys.stderr)
+                sys.exit(2)
+            key, value = item.split("=", 1)
+            env_dict[key] = value
 
         result = create_service(
             name=args.name,
@@ -4516,6 +4570,7 @@ def _handle_service_command(args, public_key: str, secret_key: str):
             bootstrap=bootstrap,
             public_key=public_key,
             secret_key=secret_key,
+            network_mode=getattr(args, "network", None) or "zerotrust",
             custom_domains=custom_domains,
             vcpu=getattr(args, 'vcpu', 1) or 1,
             service_type=args.service_type,
@@ -4525,6 +4580,8 @@ def _handle_service_command(args, public_key: str, secret_key: str):
         )
 
         service_id = result.get("service_id", result.get("id", ""))
+        if env_dict and service_id:
+            set_service_env(service_id, env_dict, public_key, secret_key)
         print(f"Service created: {service_id}")
         print(f"URL: https://{args.name}.on.unsandbox.com")
     else:

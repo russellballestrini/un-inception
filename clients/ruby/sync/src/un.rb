@@ -1016,7 +1016,7 @@ module Un
     # @example
     #     result = Un.create_session("bash", network_mode: "semitrusted")
     #     puts result["session_id"]
-    def create_session(language, public_key: nil, secret_key: nil, network_mode: 'zerotrust', ttl: 3600, multiplexer: nil, vcpu: 1, os: nil, audit: false)
+    def create_session(language, public_key: nil, secret_key: nil, network_mode: 'zerotrust', ttl: 3600, multiplexer: nil, vcpu: 1, os: nil, audit: false, input_files: nil)
       os = normalize_os(os) unless os.nil?
       pk, sk = resolve_credentials(public_key, secret_key)
       data = {
@@ -1027,6 +1027,7 @@ module Un
       data[:multiplexer] = multiplexer if multiplexer
       data[:vcpu] = vcpu if vcpu > 1
       data[:audit] = true if audit
+      data[:input_files] = input_files if input_files && !input_files.empty?
       with_os(data, os)
       make_request('POST', '/sessions', pk, sk, data)
     end
@@ -3336,6 +3337,21 @@ module Un
         multiplexer = 'tmux' if session_opts[:tmux]
         multiplexer = 'screen' if session_opts[:screen]
 
+        session_input_files = []
+        (options[:files] || []).each do |fpath|
+          session_input_files << {
+            filename: File.basename(fpath),
+            content: Base64.strict_encode64(File.binread(fpath))
+          }
+        end
+        (options[:file_paths] || []).each do |fpath|
+          session_input_files << {
+            filename: fpath,
+            content: Base64.strict_encode64(File.binread(fpath))
+          }
+        end
+        session_input_files = nil if session_input_files.empty?
+
         result = create_session(
           session_opts[:shell],
           network_mode: options[:network],
@@ -3343,6 +3359,7 @@ module Un
           multiplexer: multiplexer,
           os: options[:os],
           audit: session_opts[:audit],
+          input_files: session_input_files,
           **creds
         )
         puts "Session created: #{result['session_id']}"
@@ -3602,15 +3619,34 @@ module Un
           exit(EXIT_INVALID_ARGS)
         end
 
-        # Build input_files from -f args
-        service_input_files = nil
-        unless options[:files].empty?
-          service_input_files = options[:files].map do |fpath|
-            {
-              filename: File.basename(fpath),
-              content: Base64.strict_encode64(File.binread(fpath))
-            }
+        # Build input_files from -f/-F args
+        service_input_files = []
+        (options[:files] || []).each do |fpath|
+          service_input_files << {
+            filename: File.basename(fpath),
+            content: Base64.strict_encode64(File.binread(fpath))
+          }
+        end
+        (options[:file_paths] || []).each do |fpath|
+          service_input_files << {
+            filename: fpath,
+            content: Base64.strict_encode64(File.binread(fpath))
+          }
+        end
+        service_input_files = nil if service_input_files.empty?
+
+        # Build .env content from --env-file and -e/--env (applied after creation)
+        env_parts = []
+        if service_opts[:env_file]
+          unless File.exist?(service_opts[:env_file])
+            $stderr.puts "Error: Env file not found: #{service_opts[:env_file]}"
+            exit(EXIT_INVALID_ARGS)
           end
+          file_env = File.read(service_opts[:env_file]).sub(/[\r\n]+\z/, '')
+          env_parts << file_env unless file_env.empty?
+        end
+        (options[:env] || []).each do |pair|
+          env_parts << pair
         end
 
         result = create_service(
@@ -3625,6 +3661,10 @@ module Un
           input_files: service_input_files,
           **creds
         )
+        service_id = result['service_id'] || result['id']
+        if !env_parts.empty? && service_id && !service_id.empty?
+          set_service_env(service_id, env_parts.join("\n"), **creds)
+        end
         puts "Service created: #{result['service_id']}"
         puts "URL: #{result['url']}" if result['url']
       else

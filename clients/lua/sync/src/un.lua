@@ -2776,6 +2776,10 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         i = 2
         local action = nil
         local target = nil
+        local clone_type = nil
+        local name = nil
+        local ports = nil
+        local shell = nil
 
         while i <= #args do
             if args[i] == "--list" or args[i] == "-l" then
@@ -2792,6 +2796,48 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 action = "restore"
                 i = i + 1
                 target = args[i]
+            elseif args[i] == "--lock" then
+                action = "lock"
+                i = i + 1
+                target = args[i]
+            elseif args[i] == "--unlock" then
+                action = "unlock"
+                i = i + 1
+                target = args[i]
+            elseif args[i] == "--clone" then
+                action = "clone"
+                i = i + 1
+                target = args[i]
+            elseif args[i] == "--type" or args[i] == "--clone-type" then
+                i = i + 1
+                clone_type = args[i]
+            elseif args[i] == "--name" then
+                i = i + 1
+                name = args[i]
+            elseif args[i] == "--ports" then
+                i = i + 1
+                local raw_ports = args[i] or ""
+                if raw_ports:match(",%s*$") then
+                    io.stderr:write(RED .. "Error: invalid ports '" .. raw_ports .. "' (expected comma-separated integers 1-65535)" .. RESET .. "\n")
+                    os.exit(1)
+                end
+                ports = {}
+                for p in raw_ports:gmatch("[^,]+") do
+                    p = p:match("^%s*(.-)%s*$")
+                    local n = tonumber(p)
+                    if not p:match("^%d+$") or #p > 5 or not n or n < 1 or n > 65535 then
+                        io.stderr:write(RED .. "Error: invalid port '" .. p .. "' (expected integer 1-65535)" .. RESET .. "\n")
+                        os.exit(1)
+                    end
+                    table.insert(ports, math.floor(n))
+                end
+                if #ports == 0 then
+                    io.stderr:write(RED .. "Error: --ports requires comma-separated integers 1-65535" .. RESET .. "\n")
+                    os.exit(1)
+                end
+            elseif args[i] == "--shell" then
+                i = i + 1
+                shell = args[i]
             end
             i = i + 1
         end
@@ -2835,8 +2881,36 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 os.exit(1)
             end
             print(GREEN .. "Snapshot restored" .. RESET)
+        elseif action == "lock" then
+            local result = Un.snapshot_lock(target)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            print(GREEN .. "Snapshot locked: " .. target .. RESET)
+        elseif action == "unlock" then
+            local result = Un.snapshot_unlock(target)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            print(GREEN .. "Snapshot unlocked: " .. target .. RESET)
+        elseif action == "clone" then
+            local result = Un.snapshot_clone(target, {
+                clone_type = clone_type,
+                name = name,
+                ports = ports,
+                shell = shell,
+            })
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            print(GREEN .. "Snapshot cloned" .. RESET)
+            print(json.encode(result))
         else
-            print("Usage: lua un.lua snapshot --list|--info ID|--delete ID|--restore ID")
+            io.stderr:write("Usage: lua un.lua snapshot --list|--info ID|--delete ID|--restore ID|--lock ID|--unlock ID|--clone ID [--type session|service] [--name NAME] [--ports PORTS] [--shell SHELL]\n")
+            os.exit(1)
         end
     elseif cmd == "image" then
         i = 2

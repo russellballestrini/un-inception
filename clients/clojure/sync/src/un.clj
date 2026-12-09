@@ -1826,25 +1826,30 @@
 
 (defn snapshot-clone [id clone-type name ports shell]
   (let [api-key (get-api-key)
-        json (str "{\"type\":\"" (escape-json clone-type) "\""
+        ct (or clone-type "session")
+        json (str "{\"type\":\"" (escape-json ct) "\""
                   (if name (str ",\"name\":\"" (escape-json name) "\"") "")
                   (if ports (str ",\"ports\":[" (validate-ports! ports) "]") "")
                   (if shell (str ",\"shell\":\"" (escape-json shell) "\"") "")
-                  "}")]
+                  "}")
+        response (curl-post api-key (str "/snapshots/" (validate-resource-id! id) "/clone") json)]
     (println (str green "Snapshot cloned" reset))
-    (println (curl-post api-key (str "/snapshots/" (validate-resource-id! id) "/clone") json))))
+    (println response)))
 
-(defn snapshot-command [action id name ports shell hot]
-  (case action
-    :list (snapshot-list)
-    :info (snapshot-info id)
-    :session (snapshot-session id name hot)
-    :service (snapshot-service id name hot)
-    :restore (snapshot-restore id)
-    :delete (snapshot-delete id)
-    :lock (snapshot-lock id)
-    :unlock (snapshot-unlock id)
-    :clone (snapshot-clone id "session" name ports shell)))
+(defn snapshot-command
+  ([action id name ports shell hot]
+   (snapshot-command action id name ports shell hot "session"))
+  ([action id name ports shell hot clone-type]
+   (case action
+     :list (snapshot-list)
+     :info (snapshot-info id)
+     :session (snapshot-session id name hot)
+     :service (snapshot-service id name hot)
+     :restore (snapshot-restore id)
+     :delete (snapshot-delete id)
+     :lock (snapshot-lock id)
+     :unlock (snapshot-unlock id)
+     :clone (snapshot-clone id (or clone-type "session") name ports shell))))
 
 ;; Session additional functions
 (defn session-info [id]
@@ -2348,7 +2353,13 @@
       (let [rest-args (rest args)
             ;; --hot -> "hot": true (live snapshot, no freeze); --name NAME
             snap-hot (boolean (some #{"--hot"} rest-args))
-            snap-name (second (drop-while #(not= % "--name") rest-args))]
+            snap-name (second (drop-while #(not= % "--name") rest-args))
+            snap-type (or (second (drop-while #(not= % "--type") rest-args))
+                          (second (drop-while #(not= % "--clone-type") rest-args))
+                          "session")
+            snap-ports (second (drop-while #(not= % "--ports") rest-args))
+            snap-shell (or (second (drop-while #(not= % "--shell") rest-args))
+                           (second (drop-while #(not= % "-s") rest-args)))]
         (cond
           (empty? rest-args) (do (snapshot-list) (System/exit 0))
           (= (first rest-args) "--list") (do (snapshot-list) (System/exit 0))
@@ -2360,7 +2371,7 @@
           (= (first rest-args) "--delete") (do (snapshot-delete (second rest-args)) (System/exit 0))
           (= (first rest-args) "--lock") (do (snapshot-lock (second rest-args)) (System/exit 0))
           (= (first rest-args) "--unlock") (do (snapshot-unlock (second rest-args)) (System/exit 0))
-          (= (first rest-args) "--clone") (do (snapshot-clone (second rest-args) "session" nil nil nil) (System/exit 0))
+          (= (first rest-args) "--clone") (do (snapshot-clone (second rest-args) snap-type snap-name snap-ports snap-shell) (System/exit 0))
           :else (do (println "Error: Unknown snapshot action") (System/exit 1))))
 
       ;; Image options

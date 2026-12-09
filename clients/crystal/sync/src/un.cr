@@ -1650,14 +1650,17 @@ def cmd_snapshot(args)
   end
 
   if clone_id = args[:snapshot_clone]?.as?(String)
-    clone_type = args[:snapshot_clone_type]?.as?(String) || "session"
+    clone_type = args[:snapshot_clone_type]?.as?(String) || args[:service_type]?.as?(String) || "session"
     payload = JSON.parse({type: clone_type}.to_json)
-    if name = args[:snapshot_name]?.as?(String)
+    if name = (args[:snapshot_name]?.as?(String) || args[:name]?.as?(String))
       payload.as_h["name"] = JSON::Any.new(name)
     end
-    if ports_str = args[:snapshot_ports]?.as?(String)
+    if ports_str = (args[:snapshot_ports]?.as?(String) || args[:ports]?.as?(String))
       ports = ports_str.split(',').map(&.to_i)
       payload.as_h["ports"] = JSON.parse(ports.to_json)
+    end
+    if shell = (args[:snapshot_shell]?.as?(String) || args[:shell]?.as?(String))
+      payload.as_h["shell"] = JSON::Any.new(shell)
     end
     result = api_request("/snapshots/#{path_id(clone_id)}/clone", public_key, secret_key, method: "POST", data: payload)
     puts "#{GREEN}Snapshot cloned#{RESET}"
@@ -2399,6 +2402,7 @@ def main
     :snapshot_name => nil,
     :snapshot_hot => false,
     :snapshot_ports => nil,
+    :snapshot_shell => nil,
     # Logs options
     :logs_source => nil,
     :logs_lines => nil,
@@ -2452,7 +2456,7 @@ def main
     opts.on("--env-file=FILE", "Load env vars from file (for vault)") { |f| args[:svc_env_file] = f }
     opts.on("--buy-credit", "Open browser to buy credit") { args[:buy_credit] = true }
     opts.on("--json", "Output as JSON array (for languages command)") { args[:json] = true }
-    opts.on("--shell=SHELL", "Shell for session (bash, python3, etc.)") { |s| args[:shell] = s }
+    opts.on("-s SHELL", "--shell=SHELL", "Shell for session (bash, python3, etc.)") { |s| args[:shell] = s }
     opts.on("--lock=ID", "Lock service/snapshot/image") { |id| args[:service_lock] = id }
     opts.on("--unlock=ID", "Unlock service/snapshot/image") { |id| args[:service_unlock] = id }
     opts.on("--redeploy=ID", "Redeploy service") { |id| args[:redeploy] = id }
@@ -2706,7 +2710,7 @@ def main
               else
                 i += 1
               end
-            when "--clone-type"
+            when "--type", "--clone-type"
               if i + 1 < before.size
                 args[:snapshot_clone_type] = before[i + 1]
                 i += 2
@@ -2726,6 +2730,13 @@ def main
             when "--ports"
               if i + 1 < before.size
                 args[:snapshot_ports] = before[i + 1]
+                i += 2
+              else
+                i += 1
+              end
+            when "--shell", "-s"
+              if i + 1 < before.size
+                args[:snapshot_shell] = before[i + 1]
                 i += 2
               else
                 i += 1

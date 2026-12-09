@@ -2672,7 +2672,11 @@ Args parseArgs(List<String> argv) {
         args.serviceDomains = argv[++i];
         break;
       case '--type':
-        args.serviceType = argv[++i];
+        if (args.command == 'snapshot') {
+          args.snapshotCloneType = argv[++i];
+        } else {
+          args.serviceType = argv[++i];
+        }
         break;
       case '--bootstrap':
         args.serviceBootstrap = argv[++i];

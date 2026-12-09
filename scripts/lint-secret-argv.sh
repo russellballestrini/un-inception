@@ -3377,5 +3377,327 @@ if [ -n "$w50_redeploy_hits" ]; then
     fail=1
 fi
 
+# Wave 51-1: AWK execute_async escapes language & network_mode and snapshot_clone
+# declares body_tmp local + emits ports/shell; Tcl forbids raw \"ports\":\[$ports\];
+# Bash forbids raw --argjson ports "[$ports]" and calls _valid_vcpu in session_create;
+# R forbids unboxed as.integer(strsplit(...) assigned to $ports.
+w51_wire_hits=""
+if [ -f "$awk_src" ]; then
+    w51_awk_ea=$(w39_brace_body "$awk_src" '^function[[:space:]]+execute_async\(' | grep -vE '^[[:space:]]*#')
+    if [ -z "$w51_awk_ea" ]; then
+        w51_wire_hits="${w51_wire_hits}${awk_src}: execute_async not found
+"
+    else
+        if printf '%s\n' "$w51_awk_ea" | grep -qE '\\"language\\":\\""[[:space:]]*language[[:space:]]*"\\"|\\"network_mode\\":\\""[[:space:]]*network_mode[[:space:]]*"\\"'; then
+            w51_wire_hits="${w51_wire_hits}${awk_src}: execute_async interpolates raw language or network_mode into JSON
+"
+        fi
+        printf '%s\n' "$w51_awk_ea" | grep -qE 'escape_json\([[:space:]]*language' \
+            || w51_wire_hits="${w51_wire_hits}${awk_src}: execute_async does not escape_json(language)
+"
+        printf '%s\n' "$w51_awk_ea" | grep -qE 'escape_json\([[:space:]]*network_mode' \
+            || w51_wire_hits="${w51_wire_hits}${awk_src}: execute_async does not escape_json(network_mode)
+"
+    fi
+    w51_awk_sc=$(w39_brace_body "$awk_src" '^function[[:space:]]+snapshot_clone\(' | grep -vE '^[[:space:]]*#')
+    if [ -z "$w51_awk_sc" ]; then
+        w51_wire_hits="${w51_wire_hits}${awk_src}: snapshot_clone not found
+"
+    else
+        printf '%s\n' "$w51_awk_sc" | head -n 1 | grep -qE '[(,[:space:]]body_tmp[,[:space:])]' \
+            || w51_wire_hits="${w51_wire_hits}${awk_src}: snapshot_clone does not declare body_tmp local
+"
+        for tok in ports shell; do
+            printf '%s\n' "$w51_awk_sc" | grep -qE "\\\\?\"${tok}\\\\?\"" \
+                || w51_wire_hits="${w51_wire_hits}${awk_src}: snapshot_clone never emits \"$tok\"
+"
+        done
+    fi
+fi
+if [ -f clients/tcl/sync/src/un.tcl ]; then
+    w51_tcl_ports=$(grep -nHF '\"ports\":\[$ports\]' clients/tcl/sync/src/un.tcl 2>/dev/null \
+        | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w51_tcl_ports" ] && w51_wire_hits="${w51_wire_hits}${w51_tcl_ports}
+"
+fi
+if [ -f clients/bash/sync/src/un.sh ]; then
+    w51_bash_ports=$(grep -nHF -- '--argjson ports "[$ports]"' clients/bash/sync/src/un.sh 2>/dev/null \
+        | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w51_bash_ports" ] && w51_wire_hits="${w51_wire_hits}${w51_bash_ports}
+"
+    w51_bash_sc=$(w39_brace_body clients/bash/sync/src/un.sh '^session_create\(\)' | grep -vE '^[[:space:]]*#')
+    if [ -z "$w51_bash_sc" ]; then
+        w51_wire_hits="${w51_wire_hits}clients/bash/sync/src/un.sh: session_create not found
+"
+    elif ! printf '%s\n' "$w51_bash_sc" | grep -qF '_valid_vcpu'; then
+        w51_wire_hits="${w51_wire_hits}clients/bash/sync/src/un.sh: session_create missing _valid_vcpu validation
+"
+    fi
+fi
+if [ -f clients/r/sync/src/un.r ]; then
+    w51_r_ports=$(grep -nHE '\$ports[[:space:]]*(<-|=)[[:space:]]*as\.integer\([[:space:]]*strsplit\(' clients/r/sync/src/un.r 2>/dev/null \
+        | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w51_r_ports" ] && w51_wire_hits="${w51_wire_hits}${w51_r_ports}
+"
+fi
+if [ -n "$w51_wire_hits" ]; then
+    echo "FAIL: AWK/Tcl/Bash/R JSON escaping, port serialization, or vcpu validation regression"
+    printf '%s' "$w51_wire_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 51-2: Forth un.forth must accept any 2xx HTTP status, never strict [ "$HTTP_CODE" = "200" ].
+w51_forth_hits=""
+if [ -f "$forth_src" ]; then
+    w51_forth_hits=$(grep -nHE '\[[[:space:]]*\\?"\$HTTP_CODE\\?"[[:space:]]*=[[:space:]]*\\?"200\\?"[[:space:]]*\]' "$forth_src" 2>/dev/null \
+        | grep -vE -- "$COMMENT_LINE_PAT" || true)
+fi
+if [ -n "$w51_forth_hits" ]; then
+    echo "FAIL: Forth un.forth uses strict [ \"\$HTTP_CODE\" = \"200\" ] instead of 2xx range check"
+    echo "$w51_forth_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 51-3: snapshot CLI --clone/--lock/--unlock parity in AWK/Tcl/Lua/R,
+# no hardcoded "session" CLI --clone dispatch in Lisp/Scheme/Clojure, and
+# --type routing for snapshot clone in Crystal/ObjC/Nim/V/Dart/Raku/C#/.NET.
+w51_snap_hits=""
+if [ -f "$awk_src" ]; then
+    w51_awk_snap=$(w39_brace_body "$awk_src" '^[[:space:]]*if[[:space:]]*\([[:space:]]*ARGV\[1\][[:space:]]*==[[:space:]]*"snapshot"[[:space:]]*\)' | grep -vE '^[[:space:]]*#')
+    if [ -z "$w51_awk_snap" ]; then
+        w51_snap_hits="${w51_snap_hits}${awk_src}: snapshot CLI block not found
+"
+    else
+        for tok in --clone --lock --unlock; do
+            printf '%s\n' "$w51_awk_snap" | grep -qF -- "\"$tok\"" \
+                || w51_snap_hits="${w51_snap_hits}${awk_src}: snapshot CLI missing $tok dispatch
+"
+        done
+    fi
+fi
+if [ -f clients/tcl/sync/src/un.tcl ]; then
+    w51_tcl_snap=$(awk '
+        /^[[:space:]]*proc[[:space:]]+cmd_snapshot[[:space:]]/ { on = 1; print; next }
+        on && /^[[:space:]]*proc[[:space:]]/ { exit }
+        on { print }
+    ' clients/tcl/sync/src/un.tcl 2>/dev/null | grep -vE '^[[:space:]]*#')
+    printf '%s\n' "$w51_tcl_snap" | grep -qE -- '(^|[^A-Za-z0-9_-])--clone([^A-Za-z0-9_-]|$)' \
+        || w51_snap_hits="${w51_snap_hits}clients/tcl/sync/src/un.tcl: cmd_snapshot missing --clone dispatch
+"
+fi
+if [ -f clients/lua/sync/src/un.lua ]; then
+    w51_lua_snap=$(awk '
+        !on && /^[[:space:]]*elseif[[:space:]]+cmd[[:space:]]*==[[:space:]]*"snapshot"[[:space:]]+then/ {
+            on = 1; ind = match($0, /[^[:space:]]/) - 1; print; next
+        }
+        on {
+            if ($0 !~ /^[[:space:]]*(--|$)/) {
+                cur = match($0, /[^[:space:]]/) - 1
+                if (cur <= ind && $0 ~ /^[[:space:]]*(elseif|else|end)([^A-Za-z0-9_]|$)/) exit
+            }
+            print
+        }
+    ' clients/lua/sync/src/un.lua 2>/dev/null | grep -vE '^[[:space:]]*--')
+    if [ -z "$w51_lua_snap" ]; then
+        w51_snap_hits="${w51_snap_hits}clients/lua/sync/src/un.lua: snapshot CLI block not found
+"
+    else
+        for tok in --clone --lock --unlock; do
+            printf '%s\n' "$w51_lua_snap" | grep -qF -- "\"$tok\"" \
+                || w51_snap_hits="${w51_snap_hits}clients/lua/sync/src/un.lua: snapshot CLI missing $tok dispatch
+"
+        done
+    fi
+fi
+if [ -f clients/r/sync/src/un.r ]; then
+    w51_r_snap=$(w39_brace_body clients/r/sync/src/un.r '^cmd_snapshot[[:space:]]*<-[[:space:]]*function' | grep -vE '^[[:space:]]*#')
+    printf '%s\n' "$w51_r_snap" | grep -qE 'args\$lock([^A-Za-z0-9_]|$)|args\[\["lock"\]\]|snapshot_lock' \
+        || w51_snap_hits="${w51_snap_hits}clients/r/sync/src/un.r: cmd_snapshot missing --lock dispatch
+"
+    printf '%s\n' "$w51_r_snap" | grep -qE 'args\$unlock([^A-Za-z0-9_]|$)|args\[\["unlock"\]\]|snapshot_unlock' \
+        || w51_snap_hits="${w51_snap_hits}clients/r/sync/src/un.r: cmd_snapshot missing --unlock dispatch
+"
+fi
+for lsf in "$lisp_src" "$scm_src" "$clj_src"; do
+    [ -f "$lsf" ] || continue
+    w51_ls_hc=$(grep -nHE '\(snapshot-clone[[:space:]]+(\([^)]+\)|[^()[:space:]]+)[[:space:]]+"session"' "$lsf" 2>/dev/null \
+        | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w51_ls_hc" ] && w51_snap_hits="${w51_snap_hits}${w51_ls_hc}
+"
+done
+if [ -f "$lisp_src" ]; then
+    w51_lisp_nil=$(grep -nHE '\(snapshot-cmd[[:space:]]+"clone"[[:space:]]+\([^)]+\)[[:space:]]+nil[[:space:]]+nil[[:space:]]+nil[[:space:]]+nil\)' "$lisp_src" 2>/dev/null \
+        | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w51_lisp_nil" ] && w51_snap_hits="${w51_snap_hits}${w51_lisp_nil}
+"
+fi
+if [ -f "$scm_src" ]; then
+    w51_scm_nil=$(grep -nHE '\(snapshot-cmd[[:space:]]+"clone"[[:space:]]+\([^)]+\)[[:space:]]+#f[[:space:]]+#f[[:space:]]+#f[[:space:]]+#f\)' "$scm_src" 2>/dev/null \
+        | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w51_scm_nil" ] && w51_snap_hits="${w51_snap_hits}${w51_scm_nil}
+"
+fi
+if [ -f clients/crystal/sync/src/un.cr ]; then
+    awk '
+        /^[[:space:]]*#/ { next }
+        { L[NR] = $0 }
+        END {
+            ok = 0
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /when[[:space:]].*"--type"/) {
+                    for (j = i; j <= i + 4 && j <= NR; j++) {
+                        if (L[j] ~ /:snapshot_clone_type/) { ok = 1; break }
+                    }
+                }
+            }
+            if (!ok) exit 1
+        }
+    ' clients/crystal/sync/src/un.cr 2>/dev/null \
+        || w51_snap_hits="${w51_snap_hits}clients/crystal/sync/src/un.cr: snapshot --type does not set :snapshot_clone_type
+"
+fi
+if [ -f clients/objective-c/sync/src/un.m ]; then
+    w39_brace_body clients/objective-c/sync/src/un.m '^void[[:space:]]+cmdSnapshot\(' \
+        | grep -vE '^[[:space:]]*(//|\*)' | grep -qF '@"--type"' \
+        || w51_snap_hits="${w51_snap_hits}clients/objective-c/sync/src/un.m: cmdSnapshot does not accept @\"--type\"
+"
+fi
+if [ -f clients/nim/sync/src/un.nim ]; then
+    awk '
+        !on && /^[[:space:]]*if[[:space:]]+args\[0\][[:space:]]*==[[:space:]]*"snapshot"[[:space:]]*:/ {
+            on = 1; ind = match($0, /[^[:space:]]/) - 1; print; next
+        }
+        on {
+            if ($0 !~ /^[[:space:]]*(#|$)/) {
+                cur = match($0, /[^[:space:]]/) - 1
+                if (cur <= ind) exit
+            }
+            print
+        }
+    ' clients/nim/sync/src/un.nim 2>/dev/null \
+        | grep -vE '^[[:space:]]*#' | grep -qF '"--type"' \
+        || w51_snap_hits="${w51_snap_hits}clients/nim/sync/src/un.nim: snapshot parser does not accept \"--type\"
+"
+fi
+if [ -f clients/v/sync/src/un.v ]; then
+    w39_brace_body clients/v/sync/src/un.v "^[[:space:]]*if args\\[1\\] == 'snapshot'" \
+        | grep -vE '^[[:space:]]*//' | grep -qF "'--type'" \
+        || w51_snap_hits="${w51_snap_hits}clients/v/sync/src/un.v: snapshot parser does not accept '--type'
+"
+fi
+if [ -f clients/dart/sync/src/un.dart ]; then
+    awk '
+        /^[[:space:]]*\/\// { next }
+        !on && /case[[:space:]]+'"'"'--type'"'"'[[:space:]]*:/ { on = 1 }
+        on {
+            print
+            if (/break[[:space:]]*;/) exit
+        }
+    ' clients/dart/sync/src/un.dart 2>/dev/null | grep -qF 'snapshotCloneType' \
+        || w51_snap_hits="${w51_snap_hits}clients/dart/sync/src/un.dart: --type does not route to snapshotCloneType
+"
+fi
+if [ -f clients/raku/sync/src/un.raku ]; then
+    w39_brace_body clients/raku/sync/src/un.raku '^sub[[:space:]]+cmd-snapshot\(' \
+        | grep -vE '^[[:space:]]*#' | grep -qE "['\"]--type['\"]" \
+        || w51_snap_hits="${w51_snap_hits}clients/raku/sync/src/un.raku: cmd-snapshot does not accept --type
+"
+fi
+for csf in clients/csharp/sync/src/Un.cs clients/dotnet/sync/src/Un.cs clients/dotnet/async/src/Un.cs; do
+    [ -f "$csf" ] || continue
+    awk '
+        /^[[:space:]]*\/\// { next }
+        !on && /arg[[:space:]]*==[[:space:]]*"--type"/ {
+            on = 1; d = 0; seen = 0
+            print
+            t = $0; o = gsub(/\{/, "", t); t = $0; c = gsub(/\}/, "", t)
+            d += o - c; if (o > 0) seen = 1
+            if ($0 ~ /;[[:space:]]*$/ && !seen) exit
+            next
+        }
+        on {
+            print
+            t = $0; o = gsub(/\{/, "", t); t = $0; c = gsub(/\}/, "", t)
+            d += o - c; if (o > 0) seen = 1
+            if ((seen && d <= 0) || (!seen && $0 ~ /;[[:space:]]*$/) || ++n > 20) exit
+        }
+    ' "$csf" 2>/dev/null | grep -qF 'SnapshotCloneType' \
+        || w51_snap_hits="${w51_snap_hits}${csf}: --type does not route to SnapshotCloneType
+"
+done
+if [ -n "$w51_snap_hits" ]; then
+    echo "FAIL: snapshot CLI --clone/--lock/--unlock/--type parity regression"
+    printf '%s' "$w51_snap_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 51-4: Python sync+async forward vcpu= in _handle_session_command and
+# network_mode= in _handle_service_command; PHP sync+async remove the
+# "Will be applied after creation" stub; Java sync+async handleSession handles
+# -s and --audit.
+w51_core_hits=""
+for pyf in clients/python/sync/src/un.py clients/python/async/src/un_async.py; do
+    [ -f "$pyf" ] || continue
+    w39_indent_body "$pyf" '^(async[[:space:]]+)?def[[:space:]]+_handle_session_command\(' \
+        | awk '
+            /^[[:space:]]*#/ { next }
+            { line = $0; sub(/#.*$/, "", line) }
+            !in_call && line ~ /create_session\(/ {
+                in_call = 1; pd = 0
+                sub(/^.*create_session/, "create_session", line)
+            }
+            in_call {
+                print line
+                t = line; o = gsub(/\(/, "", t); t = line; c = gsub(/\)/, "", t)
+                pd += o - c
+                if (pd <= 0) in_call = 0
+            }
+        ' | grep -qE 'vcpu[[:space:]]*=' \
+        || w51_core_hits="${w51_core_hits}${pyf}: _handle_session_command never forwards vcpu= to create_session
+"
+    w39_indent_body "$pyf" '^(async[[:space:]]+)?def[[:space:]]+_handle_service_command\(' \
+        | awk '
+            /^[[:space:]]*#/ { next }
+            { line = $0; sub(/#.*$/, "", line) }
+            !in_call && line ~ /create_service\(/ {
+                in_call = 1; pd = 0
+                sub(/^.*create_service/, "create_service", line)
+            }
+            in_call {
+                print line
+                t = line; o = gsub(/\(/, "", t); t = line; c = gsub(/\)/, "", t)
+                pd += o - c
+                if (pd <= 0) in_call = 0
+            }
+        ' | grep -qE 'network_mode[[:space:]]*=' \
+        || w51_core_hits="${w51_core_hits}${pyf}: _handle_service_command never forwards network_mode= to create_service
+"
+done
+for phpf in clients/php/sync/src/un.php clients/php/async/src/UnsandboxAsync.php; do
+    [ -f "$phpf" ] || continue
+    w51_php_stub=$(grep -nHF 'Will be applied after creation' "$phpf" 2>/dev/null || true)
+    [ -n "$w51_php_stub" ] && w51_core_hits="${w51_core_hits}${w51_php_stub}
+"
+done
+for jf in clients/java/sync/src/Un.java clients/java/async/src/UnsandboxAsync.java; do
+    [ -f "$jf" ] || continue
+    w51_java_sess=$(w39_brace_body "$jf" '^[[:space:]]*private[[:space:]]+static[[:space:]]+void[[:space:]]+handleSession\(' | grep -vE '^[[:space:]]*(//|\*)')
+    if [ -z "$w51_java_sess" ]; then
+        w51_core_hits="${w51_core_hits}${jf}: handleSession not found
+"
+    else
+        for tok in '"-s"' '"--audit"'; do
+            printf '%s\n' "$w51_java_sess" | grep -qF -- "$tok" \
+                || w51_core_hits="${w51_core_hits}${jf}: handleSession missing $tok handling
+"
+        done
+    fi
+done
+if [ -n "$w51_core_hits" ]; then
+    echo "FAIL: Python vcpu/network_mode forwarding, PHP stub, or Java handleSession -s/--audit regression"
+    printf '%s' "$w51_core_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

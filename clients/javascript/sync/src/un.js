@@ -1421,6 +1421,7 @@ async function createSession(language, opts = {}, publicKey, secretKey) {
   if (opts.multiplexer) data.multiplexer = opts.multiplexer;
   if (opts.vcpu && opts.vcpu > 1) data.vcpu = opts.vcpu;
   if (opts.audit) data.audit = true;
+  if (opts.inputFiles && opts.inputFiles.length > 0) data.input_files = opts.inputFiles;
   withOS(data, opts.os);
 
   return makeRequest('POST', '/sessions', publicKey, secretKey, data);
@@ -3383,6 +3384,27 @@ function formatTable(items, columns) {
 }
 
 /**
+ * Parse and strictly validate comma-separated port numbers (1..65535).
+ */
+function parsePorts(csv) {
+  const parts = String(csv).split(',').map((p) => p.trim());
+  const ports = [];
+  for (const part of parts) {
+    if (!/^\d+$/.test(part)) {
+      console.error(`Error: invalid --ports '${csv}' (expected comma-separated integers 1-65535)`);
+      process.exit(2);
+    }
+    const port = Number(part);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      console.error(`Error: invalid --ports '${csv}' (expected comma-separated integers 1-65535)`);
+      process.exit(2);
+    }
+    ports.push(port);
+  }
+  return ports;
+}
+
+/**
  * Handle session commands.
  */
 async function handleSession(opts) {
@@ -3460,6 +3482,20 @@ async function handleSession(opts) {
   if (opts.tmux) sessionOpts.multiplexer = 'tmux';
   if (opts.screen) sessionOpts.multiplexer = 'screen';
   if (opts.audit) sessionOpts.audit = true;
+  const sessionInputFiles = [];
+  for (const fpath of opts.files || []) {
+    sessionInputFiles.push({
+      filename: path.basename(fpath),
+      content: fs.readFileSync(fpath).toString('base64'),
+    });
+  }
+  for (const fpath of opts.filesWithPath || []) {
+    sessionInputFiles.push({
+      filename: fpath,
+      content: fs.readFileSync(fpath).toString('base64'),
+    });
+  }
+  if (sessionInputFiles.length > 0) sessionOpts.inputFiles = sessionInputFiles;
 
   const session = await createSession(opts.shell || 'bash', sessionOpts, pk, sk);
   console.log(`Session created: ${session.session_id}`);
@@ -3678,7 +3714,7 @@ async function handleService(opts) {
   if (opts.name) {
     let ports = [];
     if (opts.ports) {
-      ports = opts.ports.split(',').map((p) => parseInt(p.trim(), 10));
+      ports = parsePorts(opts.ports);
     }
 
     let bootstrap = opts.bootstrap;
@@ -3697,19 +3733,39 @@ async function handleService(opts) {
       serviceOpts.serviceType = opts.type;
     }
     if (opts.os) serviceOpts.os = opts.os;
-    // Build input_files from -f args
-    if (opts.files && opts.files.length > 0) {
-      serviceOpts.inputFiles = [];
-      for (const fpath of opts.files) {
-        const content = fs.readFileSync(fpath);
-        serviceOpts.inputFiles.push({
-          filename: path.basename(fpath),
-          content: content.toString('base64'),
-        });
+    // Build input_files from -f/-F args
+    const serviceInputFiles = [];
+    for (const fpath of opts.files || []) {
+      serviceInputFiles.push({
+        filename: path.basename(fpath),
+        content: fs.readFileSync(fpath).toString('base64'),
+      });
+    }
+    for (const fpath of opts.filesWithPath || []) {
+      serviceInputFiles.push({
+        filename: fpath,
+        content: fs.readFileSync(fpath).toString('base64'),
+      });
+    }
+    if (serviceInputFiles.length > 0) serviceOpts.inputFiles = serviceInputFiles;
+
+    // Build .env content from --env-file and -e/--env (applied after creation)
+    const envParts = [];
+    if (opts.envFile) {
+      const fileEnv = fs.readFileSync(opts.envFile, 'utf-8').replace(/[\r\n]+$/, '');
+      if (fileEnv) envParts.push(fileEnv);
+    }
+    if (opts.env && opts.env.length > 0) {
+      for (const e of opts.env) {
+        envParts.push(e);
       }
     }
 
     const service = await createService(opts.name, ports, bootstrap, serviceOpts, pk, sk);
+    const serviceId = service.service_id || service.id;
+    if (envParts.length > 0 && serviceId) {
+      await setServiceEnv(serviceId, envParts.join('\n'), pk, sk);
+    }
     console.log(`Service created: ${service.service_id}`);
     console.log(JSON.stringify(service, null, 2));
     return;
@@ -3774,7 +3830,7 @@ async function handleSnapshot(opts) {
     if (opts.type) cloneOpts.type = opts.type;
     if (opts.shell) cloneOpts.shell = opts.shell;
     if (opts.ports) {
-      cloneOpts.ports = opts.ports.split(',').map((p) => parseInt(p.trim(), 10));
+      cloneOpts.ports = parsePorts(opts.ports);
     }
 
     const result = await cloneSnapshot(opts.clone, opts.name, cloneOpts, pk, sk);
@@ -3872,7 +3928,7 @@ async function handleImage(opts) {
     }
     const spawnOpts = { publicKey: pk, secretKey: sk, name: opts.name };
     if (opts.ports) {
-      spawnOpts.ports = opts.ports.split(',').map((p) => parseInt(p.trim(), 10));
+      spawnOpts.ports = parsePorts(opts.ports);
     }
     const result = await spawnFromImage(opts.spawn, spawnOpts);
     const serviceId = result.service_id || result.id;

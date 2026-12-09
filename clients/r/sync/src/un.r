@@ -622,6 +622,36 @@ validate_resource_id <- function(id) {
     id
 }
 
+# Parse and validate ports (comma-separated string or integer vector/list) into
+# a list of integers 1..65535. Returning a list ensures jsonlite::toJSON(...,
+# auto_unbox = TRUE) always serializes even a single port as [80], never 80.
+parse_ports_list <- function(ports) {
+    if (is.null(ports)) return(NULL)
+    if (is.character(ports)) {
+        if (length(ports) != 1L || is.na(ports) || !nzchar(trimws(ports)) || grepl(",\\s*$", ports)) {
+            stop(sprintf("invalid ports '%s' (expected comma-separated integers 1-65535)",
+                         paste(as.character(ports), collapse = ",")), call. = FALSE)
+        }
+        raw_tokens <- trimws(strsplit(ports, ",", fixed = TRUE)[[1]])
+        if (length(raw_tokens) == 0L || any(!grepl("^[0-9]+$", raw_tokens)) || any(nchar(raw_tokens) > 5L)) {
+            stop(sprintf("invalid ports '%s' (expected comma-separated integers 1-65535)", ports), call. = FALSE)
+        }
+        nums <- suppressWarnings(as.integer(raw_tokens))
+    } else if (is.numeric(ports) || is.list(ports)) {
+        flat <- unlist(ports, use.names = FALSE)
+        if (length(flat) == 0L || !is.numeric(flat) || any(is.na(flat)) || any(!is.finite(flat)) || any(flat != floor(flat))) {
+            stop("invalid ports: expected integers 1-65535", call. = FALSE)
+        }
+        nums <- as.integer(flat)
+    } else {
+        stop("invalid ports: expected comma-separated integers 1-65535", call. = FALSE)
+    }
+    if (length(nums) == 0L || any(is.na(nums)) || any(nums < 1L | nums > 65535L)) {
+        stop("invalid ports: each port must be an integer between 1 and 65535", call. = FALSE)
+    }
+    as.list(nums)
+}
+
 #' Normalize Target OS
 #'
 #' @param value Target OS name, case-insensitive
@@ -1091,7 +1121,7 @@ service_create <- function(name, ports = NULL, domains = NULL, bootstrap = NULL,
                            os = NULL) {
     payload <- with_os(list(name = name), os)
     creds <- get_credentials(public_key, secret_key)
-    if (!is.null(ports)) payload$ports <- as.integer(strsplit(ports, ",")[[1]])
+    if (!is.null(ports)) payload$ports <- parse_ports_list(ports)
     # as.list keeps a single domain a JSON array under auto_unbox
     if (!is.null(domains)) payload$custom_domains <- as.list(trimws(strsplit(domains, ",")[[1]]))
     if (!is.null(bootstrap)) payload$bootstrap <- bootstrap
@@ -1483,7 +1513,7 @@ snapshot_clone <- function(snapshot_id, clone_type, name = NULL, ports = NULL, s
     creds <- get_credentials(public_key, secret_key)
     payload <- list(type = clone_type)
     if (!is.null(name)) payload$name <- name
-    if (!is.null(ports)) payload$ports <- as.integer(strsplit(ports, ",")[[1]])
+    if (!is.null(ports)) payload$ports <- parse_ports_list(ports)
     if (!is.null(shell)) payload$shell <- shell
     result <- api_request(paste0("/snapshots/", validate_resource_id(snapshot_id), "/clone"), creds$public_key, creds$secret_key,
                           method = "POST", data = payload)
@@ -1679,7 +1709,7 @@ image_spawn <- function(image_id, name = NULL, ports = NULL, bootstrap = NULL, n
     creds <- get_credentials(public_key, secret_key)
     payload <- list()
     if (!is.null(name)) payload$name <- name
-    if (!is.null(ports)) payload$ports <- as.integer(strsplit(ports, ",")[[1]])
+    if (!is.null(ports)) payload$ports <- parse_ports_list(ports)
     if (!is.null(bootstrap)) payload$bootstrap <- bootstrap
     if (!is.null(network)) payload$network_mode <- network
     result <- api_request(paste0("/images/", validate_resource_id(image_id), "/spawn"), creds$public_key, creds$secret_key,
@@ -3010,6 +3040,18 @@ cmd_snapshot <- function(args) {
         return()
     }
 
+    if (!is.null(args$snapshot_lock)) {
+        result <- api_request(paste0("/snapshots/", validate_resource_id(args$snapshot_lock), "/lock"), public_key, secret_key, method = "POST", data = list())
+        cat(sprintf("%sSnapshot locked: %s%s\n", GREEN, args$snapshot_lock, RESET))
+        return()
+    }
+
+    if (!is.null(args$snapshot_unlock)) {
+        result <- api_request_with_sudo(paste0("/snapshots/", validate_resource_id(args$snapshot_unlock), "/unlock"), public_key, secret_key, method = "POST", data = list())
+        cat(sprintf("%sSnapshot unlocked: %s%s\n", GREEN, args$snapshot_unlock, RESET))
+        return()
+    }
+
     if (!is.null(args$clone)) {
         if (is.null(args$type)) {
             cat(sprintf("%sError: --type required for --clone (session or service)%s\n", RED, RESET), file = stderr())
@@ -3021,15 +3063,15 @@ cmd_snapshot <- function(args) {
         }
 
         payload <- list(type = args$type)
-        if (!is.null(args$clone_name)) {
-            payload$name <- args$clone_name
+        clone_name <- args$clone_name %||% args$name
+        if (!is.null(clone_name)) {
+            payload$name <- clone_name
         }
         if (!is.null(args$shell)) {
             payload$shell <- args$shell
         }
         if (!is.null(args$ports)) {
-            ports_vec <- as.integer(strsplit(args$ports, ",")[[1]])
-            payload$ports <- ports_vec
+            payload$ports <- parse_ports_list(args$ports)
         }
 
         result <- api_request(paste0("/snapshots/", validate_resource_id(args$clone), "/clone"), public_key, secret_key, method = "POST", data = payload)
@@ -3044,7 +3086,7 @@ cmd_snapshot <- function(args) {
         return()
     }
 
-    cat(sprintf("%sError: Specify --list, --info ID, --delete ID, or --clone ID --type TYPE%s\n", RED, RESET), file = stderr())
+    cat(sprintf("%sError: Specify --list, --info ID, --delete ID, --lock ID, --unlock ID, or --clone ID --type TYPE%s\n", RED, RESET), file = stderr())
     quit(status = 1)
 }
 
@@ -3142,8 +3184,7 @@ cmd_image <- function(args) {
             payload$name <- args$name
         }
         if (!is.null(args$ports)) {
-            ports_vec <- as.integer(strsplit(args$ports, ",")[[1]])
-            payload$ports <- ports_vec
+            payload$ports <- parse_ports_list(args$ports)
         }
         result <- api_request(paste0("/images/", validate_resource_id(args$image_spawn), "/spawn"), public_key, secret_key, method = "POST", data = payload)
         cat(sprintf("%sService spawned from image%s\n", GREEN, RESET))
@@ -3282,6 +3323,18 @@ cmd_service <- function(args) {
     if (!is.null(args$destroy)) {
         result <- api_request_with_sudo(paste0("/services/", validate_resource_id(args$destroy)), public_key, secret_key, method = "DELETE")
         cat(sprintf("%sService destroyed: %s%s\n", GREEN, args$destroy, RESET))
+        return()
+    }
+
+    if (!is.null(args$service_lock)) {
+        result <- api_request(paste0("/services/", validate_resource_id(args$service_lock), "/lock"), public_key, secret_key, method = "POST", data = list())
+        cat(sprintf("%sService locked: %s%s\n", GREEN, args$service_lock, RESET))
+        return()
+    }
+
+    if (!is.null(args$service_unlock)) {
+        result <- api_request_with_sudo(paste0("/services/", validate_resource_id(args$service_unlock), "/unlock"), public_key, secret_key, method = "POST", data = list())
+        cat(sprintf("%sService unlocked: %s%s\n", GREEN, args$service_unlock, RESET))
         return()
     }
 
@@ -3457,8 +3510,7 @@ cmd_service <- function(args) {
         payload <- with_os(list(name = args$name), args$os)
 
         if (!is.null(args$ports)) {
-            ports_vec <- as.integer(strsplit(args$ports, ",")[[1]])
-            payload$ports <- ports_vec
+            payload$ports <- parse_ports_list(args$ports)
         }
 
         if (!is.null(args$domains)) {
@@ -3537,7 +3589,7 @@ cmd_service <- function(args) {
         return()
     }
 
-    cat(sprintf("%sError: Use --name to create, or --list, --info, --logs, --execute ID CMD, --freeze, --unfreeze, --destroy%s\n", RED, RESET), file = stderr())
+    cat(sprintf("%sError: Use --name to create, or --list, --info, --logs, --execute ID CMD, --freeze, --unfreeze, --lock, --unlock, --destroy%s\n", RED, RESET), file = stderr())
     quit(status = 1)
 }
 
@@ -3601,6 +3653,10 @@ parse_args <- function() {
         image_delete = NULL,
         image_lock = NULL,
         image_unlock = NULL,
+        snapshot_lock = NULL,
+        snapshot_unlock = NULL,
+        service_lock = NULL,
+        service_unlock = NULL,
         image_publish = NULL,
         source_type = NULL,
         image_visibility = NULL,
@@ -3883,11 +3939,23 @@ parse_args <- function() {
             i <- i + 1
         } else if (arg == "--lock") {
             i <- i + 1
-            result$image_lock <- args[i]
+            if (!is.null(result$command) && result$command == "snapshot") {
+                result$snapshot_lock <- args[i]
+            } else if (!is.null(result$command) && result$command == "service") {
+                result$service_lock <- args[i]
+            } else {
+                result$image_lock <- args[i]
+            }
             i <- i + 1
         } else if (arg == "--unlock") {
             i <- i + 1
-            result$image_unlock <- args[i]
+            if (!is.null(result$command) && result$command == "snapshot") {
+                result$snapshot_unlock <- args[i]
+            } else if (!is.null(result$command) && result$command == "service") {
+                result$service_unlock <- args[i]
+            } else {
+                result$image_unlock <- args[i]
+            }
             i <- i + 1
         } else if (arg == "--clone") {
             i <- i + 1

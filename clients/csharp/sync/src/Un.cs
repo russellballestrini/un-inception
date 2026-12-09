@@ -372,6 +372,20 @@ class Un
         {
             payload["vcpu"] = args.Vcpu;
         }
+        if (args.Files.Count > 0)
+        {
+            var inputFiles = new List<Dictionary<string, string>>();
+            foreach (var filepath in args.Files)
+            {
+                var content = File.ReadAllBytes(filepath);
+                inputFiles.Add(new Dictionary<string, string>
+                {
+                    ["filename"] = Path.GetFileName(filepath),
+                    ["content"] = Convert.ToBase64String(content)
+                });
+            }
+            payload["input_files"] = inputFiles;
+        }
 
         Console.WriteLine($"{YELLOW}Creating session...{RESET}");
         var createResult = ApiRequest("/sessions", "POST", payload, publicKey, secretKey);
@@ -2524,7 +2538,7 @@ class Un
             }
             else if (arg == "-e" || arg == "--env") result.Env.Add(args[++i]);
             else if (arg == "--env-file") result.EnvFile = args[++i];
-            else if (arg == "-f" || arg == "--files") result.Files.Add(args[++i]);
+            else if (arg == "-f" || arg == "--file" || arg == "--files") result.Files.Add(args[++i]);
             else if (arg == "-a" || arg == "--artifacts") result.Artifacts = true;
             else if (arg == "-o" || arg == "--output" || arg == "--output-dir")
             {
@@ -2567,7 +2581,12 @@ class Un
             else if (arg == "--name") result.ServiceName = args[++i];
             else if (arg == "--ports") result.ServicePorts = args[++i];
             else if (arg == "--domains") result.ServiceDomains = args[++i];
-            else if (arg == "--type") result.ServiceType = args[++i];
+            else if (arg == "--type")
+            {
+                var val = args[++i];
+                if (result.Command == "snapshot") result.SnapshotCloneType = val;
+                else result.ServiceType = val;
+            }
             else if (arg == "--bootstrap") result.ServiceBootstrap = args[++i];
             else if (arg == "--bootstrap-file") result.ServiceBootstrapFile = args[++i];
             else if (arg == "--info")

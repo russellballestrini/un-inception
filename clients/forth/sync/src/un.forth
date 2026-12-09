@@ -846,14 +846,16 @@ variable pa-i
     s\"   RESP=$(curl -s -w '\\n%{http_code}' -X DELETE \"$UN_API/services/$SERVICE_ID\" --un-auth --un-sudo \"$OTP\" \"$CHALLENGE_ID\")" r@ write-line throw
     s\"   HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
     s\" fi" r@ write-line throw
-    s\" if [ \"$HTTP_CODE\" = \"200\" ]; then" r@ write-line throw
+    s\" case \"$HTTP_CODE\" in 2[0-9][0-9])" r@ write-line throw
     s\"   printf '\\033[32mService destroyed: %s\\033[0m\\n' \"$SERVICE_ID\"" r@ write-line throw
+    s\"   ;;" r@ write-line throw
     2drop
-    s\" else" r@ write-line throw
+    s\" *)" r@ write-line throw
     s\"   echo -e \"\\x1b[31mError: HTTP $HTTP_CODE\\x1b[0m\" >&2" r@ write-line throw
     s\"   echo \"$BODY\" >&2" r@ write-line throw
     s\"   exit 1" r@ write-line throw
-    s\" fi" r@ write-line throw
+    s\"   ;;" r@ write-line throw
+    s\" esac" r@ write-line throw
     r> close-file throw
     script-run
 ;
@@ -912,14 +914,16 @@ variable pa-i
     s\"   RESP=$(curl -s -w '\\n%{http_code}' -X POST \"$UN_API/services/$SERVICE_ID/unlock\" --un-auth -H 'Content-Type: application/json' --un-sudo \"$OTP\" \"$CHALLENGE_ID\" -d '{}')" r@ write-line throw
     s\"   HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
     s\" fi" r@ write-line throw
-    s\" if [ \"$HTTP_CODE\" = \"200\" ]; then" r@ write-line throw
+    s\" case \"$HTTP_CODE\" in 2[0-9][0-9])" r@ write-line throw
     s\"   printf '\\033[32mService unlocked: %s\\033[0m\\n' \"$SERVICE_ID\"" r@ write-line throw
+    s\"   ;;" r@ write-line throw
     2drop
-    s\" else" r@ write-line throw
+    s\" *)" r@ write-line throw
     s\"   echo -e \"\\x1b[31mError: HTTP $HTTP_CODE\\x1b[0m\" >&2" r@ write-line throw
     s\"   echo \"$BODY\" >&2" r@ write-line throw
     s\"   exit 1" r@ write-line throw
-    s\" fi" r@ write-line throw
+    s\"   ;;" r@ write-line throw
+    s\" esac" r@ write-line throw
     r> close-file throw
     script-run
 ;
@@ -2122,14 +2126,16 @@ variable rot-len
     s\"   RESP=$(curl -s -w '\\n%{http_code}' -X DELETE \"$UN_API/images/$IMAGE_ID\" --un-auth --un-sudo \"$OTP\" \"$CHALLENGE_ID\")" r@ write-line throw
     s\"   HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
     s\" fi" r@ write-line throw
-    s\" if [ \"$HTTP_CODE\" = \"200\" ]; then" r@ write-line throw
+    s\" case \"$HTTP_CODE\" in 2[0-9][0-9])" r@ write-line throw
     s\"   printf '\\033[32mImage deleted: %s\\033[0m\\n' \"$IMAGE_ID\"" r@ write-line throw
+    s\"   ;;" r@ write-line throw
     2drop
-    s\" else" r@ write-line throw
+    s\" *)" r@ write-line throw
     s\"   echo -e \"\\x1b[31mError: HTTP $HTTP_CODE\\x1b[0m\" >&2" r@ write-line throw
     s\"   echo \"$BODY\" >&2" r@ write-line throw
     s\"   exit 1" r@ write-line throw
-    s\" fi" r@ write-line throw
+    s\"   ;;" r@ write-line throw
+    s\" esac" r@ write-line throw
     r> close-file throw
     script-run
 ;
@@ -2188,14 +2194,16 @@ variable rot-len
     s\"   RESP=$(curl -s -w '\\n%{http_code}' -X POST \"$UN_API/images/$IMAGE_ID/unlock\" --un-auth -H 'Content-Type: application/json' --un-sudo \"$OTP\" \"$CHALLENGE_ID\" -d '{}')" r@ write-line throw
     s\"   HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
     s\" fi" r@ write-line throw
-    s\" if [ \"$HTTP_CODE\" = \"200\" ]; then" r@ write-line throw
+    s\" case \"$HTTP_CODE\" in 2[0-9][0-9])" r@ write-line throw
     s\"   printf '\\033[32mImage unlocked: %s\\033[0m\\n' \"$IMAGE_ID\"" r@ write-line throw
+    s\"   ;;" r@ write-line throw
     2drop
-    s\" else" r@ write-line throw
+    s\" *)" r@ write-line throw
     s\"   echo -e \"\\x1b[31mError: HTTP $HTTP_CODE\\x1b[0m\" >&2" r@ write-line throw
     s\"   echo \"$BODY\" >&2" r@ write-line throw
     s\"   exit 1" r@ write-line throw
-    s\" fi" r@ write-line throw
+    s\"   ;;" r@ write-line throw
+    s\" esac" r@ write-line throw
     r> close-file throw
     script-run
 ;
@@ -2518,14 +2526,16 @@ variable rot-len
     s\"   RESP=$(curl -s -w '\\n%{http_code}' -X DELETE \"$UN_API/snapshots/$SNAPSHOT_ID\" --un-auth --un-sudo \"$OTP\" \"$CHALLENGE_ID\")" r@ write-line throw
     s\"   HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
     s\" fi" r@ write-line throw
-    s\" if [ \"$HTTP_CODE\" = \"200\" ]; then" r@ write-line throw
+    s\" case \"$HTTP_CODE\" in 2[0-9][0-9])" r@ write-line throw
     s\"   printf '\\033[32mSnapshot deleted: %s\\033[0m\\n' \"$SNAPSHOT_ID\"" r@ write-line throw
+    s\"   ;;" r@ write-line throw
     2drop
-    s\" else" r@ write-line throw
+    s\" *)" r@ write-line throw
     s\"   echo -e \"\\x1b[31mError: HTTP $HTTP_CODE\\x1b[0m\" >&2" r@ write-line throw
     s\"   echo \"$BODY\" >&2" r@ write-line throw
     s\"   exit 1" r@ write-line throw
-    s\" fi" r@ write-line throw
+    s\"   ;;" r@ write-line throw
+    s\" esac" r@ write-line throw
     r> close-file throw
     script-run
 ;
@@ -2584,14 +2594,16 @@ variable rot-len
     s\"   RESP=$(curl -s -w '\\n%{http_code}' -X POST \"$UN_API/snapshots/$SNAPSHOT_ID/unlock\" --un-auth -H 'Content-Type: application/json' --un-sudo \"$OTP\" \"$CHALLENGE_ID\" -d '{}')" r@ write-line throw
     s\"   HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
     s\" fi" r@ write-line throw
-    s\" if [ \"$HTTP_CODE\" = \"200\" ]; then" r@ write-line throw
+    s\" case \"$HTTP_CODE\" in 2[0-9][0-9])" r@ write-line throw
     s\"   printf '\\033[32mSnapshot unlocked: %s\\033[0m\\n' \"$SNAPSHOT_ID\"" r@ write-line throw
+    s\"   ;;" r@ write-line throw
     2drop
-    s\" else" r@ write-line throw
+    s\" *)" r@ write-line throw
     s\"   echo -e \"\\x1b[31mError: HTTP $HTTP_CODE\\x1b[0m\" >&2" r@ write-line throw
     s\"   echo \"$BODY\" >&2" r@ write-line throw
     s\"   exit 1" r@ write-line throw
-    s\" fi" r@ write-line throw
+    s\"   ;;" r@ write-line throw
+    s\" esac" r@ write-line throw
     r> close-file throw
     script-run
 ;

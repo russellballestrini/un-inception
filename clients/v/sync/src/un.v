@@ -1848,7 +1848,7 @@ fn get_secret_key() string {
 	return ''
 }
 
-fn cmd_snapshot(list bool, info string, session string, service string, restore string, delete string, lock_id string, unlock_id string, clone string, clone_type string, name string, ports string, hot bool, api_key string) {
+fn cmd_snapshot(list bool, info string, session string, service string, restore string, delete string, lock_id string, unlock_id string, clone string, clone_type string, name string, ports string, shell string, hot bool, api_key string) {
 	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
 	require_path_ids([info, session, service, restore, delete, lock_id, unlock_id, clone])
@@ -1953,6 +1953,7 @@ fn cmd_snapshot(list bool, info string, session string, service string, restore 
 		mut json := '{"type":"${escape_json(ct)}"'
 		if name != '' { json += ',"name":"${escape_json(name)}"' }
 		if ports != '' { json += ',"ports":[${json_ports(ports)}]' }
+		if shell != '' { json += ',"shell":"${escape_json(shell)}"' }
 		json += '}'
 		sig_prefix := signed_shell_prefix('POST', '/snapshots/${clone}/clone', json, secret_key)
 		cmd := sig_prefix + curl_base('POST', '/snapshots/' + clone + '/clone', pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
@@ -3291,7 +3292,7 @@ fn main() {
 		}
 
 		if snapshot_id != '' {
-			cmd_snapshot(false, '', snapshot_id, '', '', '', '', '', '', '', snapshot_name, '', hot, api_key)
+			cmd_snapshot(false, '', snapshot_id, '', '', '', '', '', '', '', snapshot_name, '', '', hot, api_key)
 			return
 		}
 
@@ -3515,7 +3516,7 @@ fn main() {
 		}
 
 		if snapshot_id != '' {
-			cmd_snapshot(false, '', '', snapshot_id, '', '', '', '', '', '', snapshot_name, '', hot, api_key)
+			cmd_snapshot(false, '', '', snapshot_id, '', '', '', '', '', '', snapshot_name, '', '', hot, api_key)
 			return
 		}
 
@@ -3753,6 +3754,7 @@ fn main() {
 		mut clone_type := ''
 		mut name := ''
 		mut ports := ''
+		mut shell := ''
 		mut hot := false
 
 		mut i := 2
@@ -3767,9 +3769,10 @@ fn main() {
 				'--lock' { i++; lock_id = args[i] }
 				'--unlock' { i++; unlock_id = args[i] }
 				'--clone' { i++; clone = args[i] }
-				'--clone-type' { i++; clone_type = args[i] }
+				'--type', '--clone-type' { i++; clone_type = args[i] }
 				'--name' { i++; name = args[i] }
 				'--ports' { i++; ports = args[i] }
+				'--shell', '-s' { i++; shell = args[i] }
 				'--hot' { hot = true }
 				'-k' {
 					i++
@@ -3787,7 +3790,7 @@ fn main() {
 			i++
 		}
 
-		cmd_snapshot(list, info, session, service, restore, delete, lock_id, unlock_id, clone, clone_type, name, ports, hot, api_key)
+		cmd_snapshot(list, info, session, service, restore, delete, lock_id, unlock_id, clone, clone_type, name, ports, shell, hot, api_key)
 		return
 	}
 

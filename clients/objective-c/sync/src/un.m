@@ -3965,6 +3965,7 @@ void cmdSnapshot(NSArray* args) {
     NSString* cloneType = nil;
     NSString* name = nil;
     NSString* ports = nil;
+    NSString* shell = nil;
     BOOL hot = NO;
 
     {
@@ -3989,12 +3990,14 @@ void cmdSnapshot(NSArray* args) {
                 unlockId = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--clone"] && i + 1 < [args count]) {
                 cloneId = [args objectAtIndex:++i];
-            } else if ([arg isEqualToString:@"--clone-type"] && i + 1 < [args count]) {
+            } else if (([arg isEqualToString:@"--type"] || [arg isEqualToString:@"--clone-type"]) && i + 1 < [args count]) {
                 cloneType = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--name"] && i + 1 < [args count]) {
                 name = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--ports"] && i + 1 < [args count]) {
                 ports = [args objectAtIndex:++i];
+            } else if (([arg isEqualToString:@"--shell"] || [arg isEqualToString:@"-s"]) && i + 1 < [args count]) {
+                shell = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--hot"]) {
                 hot = YES;
             }
@@ -4127,11 +4130,31 @@ void cmdSnapshot(NSArray* args) {
                 NSEnumerator* pEnum = [portStrings objectEnumerator];
                 NSString* p;
                 while ((p = [pEnum nextObject]) != nil) {
-                    [portNumbers addObject:[NSNumber numberWithInt:[p intValue]]];
+                    NSString* trimmed = [p stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                    const char* s = [trimmed UTF8String];
+                    long val = 0;
+                    BOOL valid = (s != NULL && s[0] != '\0');
+                    const char* cp = s;
+                    while (valid && *cp != '\0') {
+                        if (*cp < '0' || *cp > '9') {
+                            valid = NO;
+                        } else {
+                            val = val * 10 + (*cp - '0');
+                            if (val > 65535) valid = NO;
+                        }
+                        cp++;
+                    }
+                    if (!valid || val < 1 || val > 65535) {
+                        fprintf(stderr, "%sError: Invalid port '%s' (must be integer 1-65535)%s\n",
+                                [RED UTF8String], [trimmed UTF8String], [RESET UTF8String]);
+                        exit(1);
+                    }
+                    [portNumbers addObject:[NSNumber numberWithInt:(int)val]];
                 }
             }
             [payload setObject:portNumbers forKey:@"ports"];
         }
+        if (shell) [payload setObject:shell forKey:@"shell"];
 
         NSDictionary* result = apiRequestCLI(endpoint, @"POST", payload, publicKey, secretKey);
         NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];

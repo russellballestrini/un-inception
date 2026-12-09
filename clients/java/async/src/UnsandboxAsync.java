@@ -4093,7 +4093,7 @@ public class UnsandboxAsync {
             // Route to subcommand handlers
             switch (command) {
                 case "session":
-                    handleSession(positionalArgs, publicKey, secretKey, networkMode, vcpu, language, targetOs);
+                    handleSession(positionalArgs, publicKey, secretKey, networkMode, vcpu, language, files, targetOs);
                     break;
                 case "service":
                     handleService(positionalArgs, publicKey, secretKey, networkMode, vcpu, envVars, files, targetOs);
@@ -4489,6 +4489,7 @@ public class UnsandboxAsync {
         String networkMode,
         int vcpu,
         String shell,
+        List<String> files,
         String targetOs
     ) throws Exception {
         // Parse session-specific options
@@ -4505,6 +4506,11 @@ public class UnsandboxAsync {
         boolean hot = false;
         boolean useTmux = false;
         boolean useScreen = false;
+        boolean audit = false;
+        List<String> sessionFiles = new ArrayList<>();
+        if (files != null) {
+            sessionFiles.addAll(files);
+        }
 
         int i = 1; // Skip "session" command
         while (i < args.size()) {
@@ -4584,12 +4590,29 @@ public class UnsandboxAsync {
             } else if (arg.equals("--screen")) {
                 useScreen = true;
                 i++;
-            } else if (arg.equals("--shell")) {
+            } else if (arg.equals("-s") || arg.equals("--shell")) {
                 if (i + 1 >= args.size()) {
-                    System.err.println("Error: --shell requires a value");
+                    System.err.println("Error: -s/--shell requires a value");
                     System.exit(2);
                 }
                 shell = args.get(++i);
+                i++;
+            } else if (arg.equals("-n") || arg.equals("--network")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: -n/--network requires an argument");
+                    System.exit(2);
+                }
+                networkMode = args.get(++i);
+                i++;
+            } else if (arg.equals("--audit")) {
+                audit = true;
+                i++;
+            } else if (arg.equals("-f") || arg.equals("--file")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: -f/--file requires an argument");
+                    System.exit(2);
+                }
+                sessionFiles.add(args.get(++i));
                 i++;
             } else {
                 i++;
@@ -4657,6 +4680,22 @@ public class UnsandboxAsync {
                 opts.put("multiplexer", "tmux");
             } else if (useScreen) {
                 opts.put("multiplexer", "screen");
+            }
+            if (audit) {
+                opts.put("audit", true);
+            }
+            if (!sessionFiles.isEmpty()) {
+                List<Map<String, String>> inputFiles;
+                try {
+                    inputFiles = buildInputFiles(sessionFiles);
+                } catch (IOException e) {
+                    System.err.println("Error: cannot read input file: " + e.getMessage());
+                    System.exit(1);
+                    return;
+                }
+                if (inputFiles != null && !inputFiles.isEmpty()) {
+                    opts.put("input_files", inputFiles);
+                }
             }
             if (targetOs != null) {
                 opts.put("os", targetOs);

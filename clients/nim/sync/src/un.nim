@@ -1540,7 +1540,7 @@ proc cmdLanguages(jsonOutput: bool, publicKey: string, secretKey: string) =
           else:
             inc pos
 
-proc cmdSnapshot(list: bool, infoId, sessionId, serviceId, restoreId, deleteId, lockId, unlockId, cloneId, cloneType, name, ports: string, hot: bool, publicKey, secretKey: string) =
+proc cmdSnapshot(list: bool, infoId, sessionId, serviceId, restoreId, deleteId, lockId, unlockId, cloneId, cloneType, name, ports, shell: string, hot: bool, publicKey, secretKey: string) =
   if list:
     let authHeaders = buildAuthHeaders("GET", "/snapshots", "", publicKey, secretKey)
     let cmd = fmt"""curl -s -X GET {apiUrl("/snapshots")} {authHeaders}"""
@@ -1632,6 +1632,7 @@ proc cmdSnapshot(list: bool, infoId, sessionId, serviceId, restoreId, deleteId, 
     var json = fmt"""{{"type":"{escapeJson(cloneTypeName)}""""
     if name != "": json.add(fmt""","name":"{escapeJson(name)}"""")
     if ports != "": json.add(fmt""","ports":[{portsCsv(ports)}]""")
+    if shell != "": json.add(fmt""","shell":"{escapeJson(shell)}"""")
     json.add("}")
     let path = fmt"/snapshots/{pathId(cloneId)}/clone"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
@@ -2493,7 +2494,7 @@ proc main() =
   if args[0] == "snapshot":
     var list = false
     var infoId, sessionId, serviceId, restoreId, deleteId, lockId, unlockId = ""
-    var cloneId, cloneType, name, ports = ""
+    var cloneId, cloneType, name, ports, shell = ""
     var hot = false
     var i = 1
     while i < args.len:
@@ -2507,9 +2508,10 @@ proc main() =
       of "--lock": lockId = args[i+1]; inc i
       of "--unlock": unlockId = args[i+1]; inc i
       of "--clone": cloneId = args[i+1]; inc i
-      of "--clone-type": cloneType = args[i+1]; inc i
+      of "--type", "--clone-type": cloneType = args[i+1]; inc i
       of "--name": name = args[i+1]; inc i
       of "--ports": ports = args[i+1]; inc i
+      of "--shell", "-s": shell = args[i+1]; inc i
       of "--hot": hot = true
       of "-k":
         if i + 1 < args.len:
@@ -2517,7 +2519,7 @@ proc main() =
           inc i
       else: discard
       inc i
-    cmdSnapshot(list, infoId, sessionId, serviceId, restoreId, deleteId, lockId, unlockId, cloneId, cloneType, name, ports, hot, publicKey, secretKey)
+    cmdSnapshot(list, infoId, sessionId, serviceId, restoreId, deleteId, lockId, unlockId, cloneId, cloneType, name, ports, shell, hot, publicKey, secretKey)
     return
 
   if args[0] == "paas":
@@ -2610,7 +2612,7 @@ proc main() =
       else: discard
       inc i
     if snapshotId != "":
-      cmdSnapshot(false, "", snapshotId, "", "", "", "", "", "", "", snapshotName, "", hot, publicKey, secretKey)
+      cmdSnapshot(false, "", snapshotId, "", "", "", "", "", "", "", snapshotName, "", "", hot, publicKey, secretKey)
       return
     cmdSession(list, kill, info, freeze, unfreeze, boost, unboost, execute, command, shell, network, vcpu, tmux, screen, inputFiles, publicKey, secretKey)
     return
@@ -2705,7 +2707,7 @@ proc main() =
       else: discard
       inc i
     if snapshotId != "":
-      cmdSnapshot(false, "", "", snapshotId, "", "", "", "", "", "", snapshotName, "", hot, publicKey, secretKey)
+      cmdSnapshot(false, "", "", snapshotId, "", "", "", "", "", "", snapshotName, "", "", hot, publicKey, secretKey)
       return
     cmdService(name, ports, bootstrap, bootstrapFile, serviceType, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, network, vcpu, unfreezeOnDemand, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains = domains)
     return

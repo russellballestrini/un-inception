@@ -3657,6 +3657,10 @@ HELP;
         if (!empty($sessionOpts['audit'])) {
             $createOpts['audit'] = true;
         }
+        $inputFiles = $this->cliServiceInputFiles($opts);
+        if (!empty($inputFiles)) {
+            $createOpts['input_files'] = $inputFiles;
+        }
 
         $session = $this->createSession($sessionOpts['shell'] ?? 'bash', null, null, $createOpts);
         $this->cliPrintSessionInfo($session);
@@ -3911,26 +3915,7 @@ HELP;
             }
 
             // Handle input files
-            $inputFiles = [];
-            foreach ($opts['files'] as $filepath) {
-                if (file_exists($filepath)) {
-                    $content = file_get_contents($filepath);
-                    $inputFiles[] = [
-                        'filename' => basename($filepath),
-                        'content' => base64_encode($content),
-                    ];
-                }
-            }
-            foreach ($opts['files_path'] as $filepath) {
-                if (file_exists($filepath)) {
-                    $content = file_get_contents($filepath);
-                    $inputFiles[] = [
-                        'filename' => $filepath,
-                        'content' => base64_encode($content),
-                        'preserve_path' => true,
-                    ];
-                }
-            }
+            $inputFiles = $this->cliServiceInputFiles($opts);
             if (!empty($inputFiles)) {
                 $createOpts['input_files'] = $inputFiles;
             }
@@ -3946,10 +3931,26 @@ HELP;
                 }
             }
 
-            // Handle env file
+            // Handle env file and -e/--env flags (applied after creation)
+            $envParts = [];
             if (!empty($serviceOpts['env_file'])) {
-                if (file_exists($serviceOpts['env_file'])) {
-                    // Will be applied after creation
+                if (!file_exists($serviceOpts['env_file'])) {
+                    $this->cliError("Env file not found: " . $serviceOpts['env_file']);
+                    exit(2);
+                }
+                $fileEnv = @file_get_contents($serviceOpts['env_file']);
+                if ($fileEnv === false) {
+                    $this->cliError("Failed to read env file: " . $serviceOpts['env_file']);
+                    exit(1);
+                }
+                $fileEnv = rtrim($fileEnv, "\r\n");
+                if ($fileEnv !== '') {
+                    $envParts[] = $fileEnv;
+                }
+            }
+            if (!empty($opts['env'])) {
+                foreach ($opts['env'] as $envPair) {
+                    $envParts[] = $envPair;
                 }
             }
 
@@ -3961,12 +3962,46 @@ HELP;
                 null,
                 $createOpts
             );
+            $serviceId = $service['service_id'] ?? $service['id'] ?? '';
+            if (!empty($envParts) && $serviceId !== '') {
+                $this->setServiceEnv($serviceId, implode("\n", $envParts));
+            }
             $this->cliPrintServiceInfo($service);
             return;
         }
 
         $this->cliError("No action specified for service command. Use --list, --info, --name, etc.");
         exit(2);
+    }
+
+    /**
+     * Build input_files entries from -f FILE and -F FILE (preserve path) CLI flags.
+     *
+     * @param array $opts Parsed global CLI options
+     * @return array List of ['filename' => ..., 'content' => base64, 'preserve_path'?]
+     */
+    private function cliServiceInputFiles(array $opts): array {
+        $inputFiles = [];
+        foreach ($opts['files'] ?? [] as $filepath) {
+            if (file_exists($filepath)) {
+                $content = file_get_contents($filepath);
+                $inputFiles[] = [
+                    'filename' => basename($filepath),
+                    'content' => base64_encode((string)$content),
+                ];
+            }
+        }
+        foreach ($opts['files_path'] ?? [] as $filepath) {
+            if (file_exists($filepath)) {
+                $content = file_get_contents($filepath);
+                $inputFiles[] = [
+                    'filename' => $filepath,
+                    'content' => base64_encode((string)$content),
+                    'preserve_path' => true,
+                ];
+            }
+        }
+        return $inputFiles;
     }
 
     /**
