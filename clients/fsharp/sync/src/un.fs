@@ -1883,8 +1883,16 @@ Requires a partner API key with log access enabled."""
 let paasUsage () =
     eprintfn "Usage: un paas <command> [options]\n\nCommands:\n  logs    Fetch or stream production logs"
 
+let parseAccountIndex (raw: string) : int option =
+    if String.IsNullOrEmpty(raw) || not (Seq.forall (fun c -> c >= '0' && c <= '9') raw) then
+        None
+    else
+        match Int32.TryParse(raw) with
+        | true, n when n >= 0 -> Some n
+        | _ -> None
+
 // un paas logs [options]: batch fetch (cursor-aware) or SSE follow; returns exit code.
-let cmdPaas (rest: string[]) =
+let cmdPaasWithAccount (preAccount: int option) (rest: string[]) =
     if rest.Length = 0 then
         paasUsage ()
         1
@@ -1900,21 +1908,31 @@ let cmdPaas (rest: string[]) =
         let mutable cliPk : string option = None
         let mutable cliSk : string option = None
         let mutable cursorFile : string option = None
-        let mutable account : int option = None
+        let mutable account : int option = preAccount
         let mutable lines = 100
         let mutable follow = false
         let mutable json = false
         let mutable help = false
+        let mutable errMsg : string option = None
         let mutable i = 1
-        while i < rest.Length do
+        while i < rest.Length && errMsg.IsNone do
             let a = rest.[i]
             let hasNext = i + 1 < rest.Length
             match a with
             | "-p" when hasNext -> i <- i + 1; cliPk <- Some rest.[i]
             | "-k" when hasNext -> i <- i + 1; cliSk <- Some rest.[i]
-            | "--account" when hasNext ->
-                i <- i + 1
-                account <- (match Int32.TryParse(rest.[i]) with | true, n -> Some n | _ -> Some 0)
+            | "--account" ->
+                if not hasNext then
+                    errMsg <- Some "Error: --account requires a non-negative integer argument"
+                else
+                    i <- i + 1
+                    match parseAccountIndex rest.[i] with
+                    | Some n -> account <- Some n
+                    | None -> errMsg <- Some "Error: --account requires a non-negative integer argument"
+            | _ when a.StartsWith("--account=") ->
+                match parseAccountIndex (a.Substring("--account=".Length)) with
+                | Some n -> account <- Some n
+                | None -> errMsg <- Some "Error: --account requires a non-negative integer argument"
             | "--source" when hasNext -> i <- i + 1; source <- rest.[i]
             | "--all" -> source <- "all"
             | "--api" -> source <- "api"
@@ -1935,7 +1953,10 @@ let cmdPaas (rest: string[]) =
             | _ when not (a.StartsWith("-")) -> source <- a // bare positional source: paas logs api
             | _ -> ()
             i <- i + 1
-        if help then
+        if errMsg.IsSome then
+            eprintfn "%s%s%s" red errMsg.Value reset
+            1
+        elif help then
             eprintfn "%s" paasLogsHelp
             0
         else
@@ -1983,6 +2004,8 @@ let cmdPaas (rest: string[]) =
                                 | _ ->
                                     eprintfn "Error: Invalid response format"
                                     1
+
+let cmdPaas (rest: string[]) = cmdPaasWithAccount None rest
 
 let cmdLanguages (args: Args) =
     let (publicKey, secretKey) = getApiKeys args.ApiKey args.AccountIndex
@@ -2512,9 +2535,15 @@ let parseArgs (argv: string[]) =
         | ("-k" | "--api-key") as flag -> args.ApiKey <- Some (requireArg flag)
         | "--account" ->
             let raw = requireArg "--account"
-            match System.Int32.TryParse(raw) with
-            | (true, n) when n >= 0 -> args.AccountIndex <- Some n
-            | _ ->
+            match parseAccountIndex raw with
+            | Some n -> args.AccountIndex <- Some n
+            | None ->
+                eprintfn "%sError: --account requires a non-negative integer argument%s" red reset
+                Environment.Exit(1)
+        | arg when arg.StartsWith("--account=") ->
+            match parseAccountIndex (arg.Substring("--account=".Length)) with
+            | Some n -> args.AccountIndex <- Some n
+            | None ->
                 eprintfn "%sError: --account requires a non-negative integer argument%s" red reset
                 Environment.Exit(1)
         | ("-n" | "--network") as flag -> args.Network <- Some (requireArg flag)
@@ -2836,8 +2865,37 @@ let printHelp () =
 #endif
 let main (argv: string[]) =
     try
-        if argv.Length >= 1 && argv.[0] = "paas" then
-            cmdPaas (Array.skip 1 argv)
+        let mutable preIdx = 0
+        let mutable preAccount : int option = None
+        let mutable preErr : string option = None
+        let mutable scanning = true
+        while scanning && preIdx < argv.Length && preErr.IsNone do
+            let a = argv.[preIdx]
+            if a = "--account" then
+                if preIdx + 1 >= argv.Length then
+                    preErr <- Some "Error: --account requires a non-negative integer argument"
+                else
+                    match parseAccountIndex argv.[preIdx + 1] with
+                    | Some n ->
+                        preAccount <- Some n
+                        preIdx <- preIdx + 2
+                    | None ->
+                        preErr <- Some "Error: --account requires a non-negative integer argument"
+            elif a.StartsWith("--account=") then
+                match parseAccountIndex (a.Substring("--account=".Length)) with
+                | Some n ->
+                    preAccount <- Some n
+                    preIdx <- preIdx + 1
+                | None ->
+                    preErr <- Some "Error: --account requires a non-negative integer argument"
+            else
+                scanning <- false
+
+        if preErr.IsSome then
+            eprintfn "%s%s%s" red preErr.Value reset
+            1
+        elif preIdx < argv.Length && argv.[preIdx] = "paas" then
+            cmdPaasWithAccount preAccount (Array.skip (preIdx + 1) argv)
         else
             let args = parseArgs argv
 

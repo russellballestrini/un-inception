@@ -1733,17 +1733,32 @@ defmodule Un do
   defp dispatch(args), do: execute_command(args)
 
   defp extract_account_arg([], acc, rest_acc), do: {acc, Enum.reverse(rest_acc)}
+  defp extract_account_arg(["--account"], _acc, _rest_acc) do
+    IO.puts(:stderr, "Error: --account requires a non-negative integer argument")
+    System.halt(1)
+  end
   defp extract_account_arg(["--account", n_str | rest], _acc, rest_acc) do
-    n = case Integer.parse(n_str) do
-      {n, ""} -> n
-      _ ->
-        IO.puts(:stderr, "Error: --account requires an integer argument")
-        System.halt(1)
-    end
-    extract_account_arg(rest, n, rest_acc)
+    extract_account_arg(rest, parse_cli_account_arg(n_str), rest_acc)
+  end
+  defp extract_account_arg(["--account=" <> n_str | rest], _acc, rest_acc) do
+    extract_account_arg(rest, parse_cli_account_arg(n_str), rest_acc)
   end
   defp extract_account_arg([arg | rest], acc, rest_acc) do
     extract_account_arg(rest, acc, [arg | rest_acc])
+  end
+
+  defp parse_cli_account_arg(n_str) do
+    if Regex.match?(~r/\A[0-9]+\z/, n_str) do
+      case Integer.parse(n_str) do
+        {n, ""} when n >= 0 -> n
+        _ ->
+          IO.puts(:stderr, "Error: --account requires a non-negative integer argument")
+          System.halt(1)
+      end
+    else
+      IO.puts(:stderr, "Error: --account requires a non-negative integer argument")
+      System.halt(1)
+    end
   end
 
   # Global --os OS / --os=OS, validated before any request or credential lookup
@@ -3185,11 +3200,31 @@ defmodule Un do
               _ -> []
             end
           end)
-        case Enum.at(accounts, account_index) do
-          nil -> :error
-          creds -> {:ok, creds}
+        if not is_integer(account_index) or account_index < 0 do
+          :error
+        else
+          case Enum.at(accounts, account_index) do
+            nil -> :error
+            creds -> {:ok, creds}
+          end
         end
       _ -> :error
+    end
+  end
+
+  defp parse_env_account_index do
+    case System.get_env("UNSANDBOX_ACCOUNT") do
+      nil -> 0
+      s ->
+        trimmed = String.trim(s)
+        if Regex.match?(~r/\A[0-9]+\z/, trimmed) do
+          case Integer.parse(trimmed) do
+            {n, ""} when n >= 0 -> n
+            _ -> 0
+          end
+        else
+          0
+        end
     end
   end
 
@@ -3215,11 +3250,7 @@ defmodule Un do
             {api_key, nil}
           true ->
             # Priority 3: ~/.unsandbox/accounts.csv (or UNSANDBOX_ACCOUNT index)
-            default_index =
-              case System.get_env("UNSANDBOX_ACCOUNT") do
-                nil -> 0
-                s -> case Integer.parse(s) do {n, ""} -> n; _ -> 0 end
-              end
+            default_index = parse_env_account_index()
             case load_credentials_from_csv(home_csv, default_index) do
               {:ok, {pk, sk}} -> {pk, sk}
               :error ->
@@ -3287,10 +3318,7 @@ defmodule Un do
                System.get_env("UNSANDBOX_API_KEY") do
             nil
           else
-            case System.get_env("UNSANDBOX_ACCOUNT") do
-              nil -> 0
-              s -> case Integer.parse(s) do {n, ""} -> n; _ -> 0 end
-            end
+            parse_env_account_index()
           end
 
         n ->

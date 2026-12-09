@@ -2176,7 +2176,17 @@ Options:
 
 Requires a partner API key with log access enabled.''';
 
-Future<int> cmdPaas(List<String> argv) async {
+int? _parseAccountIndex(String raw) {
+  if (raw.isEmpty) return null;
+  for (var i = 0; i < raw.length; i++) {
+    final c = raw.codeUnitAt(i);
+    if (c < 48 || c > 57) return null;
+  }
+  final parsed = int.tryParse(raw);
+  return (parsed != null && parsed >= 0) ? parsed : null;
+}
+
+Future<int> cmdPaas(List<String> argv, {int? preAccount}) async {
   if (argv.isEmpty) {
     stderr.writeln('Usage: un paas <command> [options]\n\nCommands:\n  logs    Fetch or stream production logs');
     return 1;
@@ -2188,7 +2198,7 @@ Future<int> cmdPaas(List<String> argv) async {
   var source = 'all';
   var lines = 100;
   String? since, grepPattern, level, pk, sk, cursorFile;
-  int? account;
+  int? account = preAccount;
   var follow = false, jsonOutput = false;
   for (var i = 1; i < argv.length; i++) {
     final opt = argv[i];
@@ -2206,6 +2216,25 @@ Future<int> cmdPaas(List<String> argv) async {
       follow = true;
     } else if (opt == '--json') {
       jsonOutput = true;
+    } else if (opt == '--account') {
+      if (val == null) {
+        stderr.writeln('${red}Error: --account requires a non-negative integer$reset');
+        return 1;
+      }
+      final parsedAcct = _parseAccountIndex(val);
+      if (parsedAcct == null) {
+        stderr.writeln('${red}Error: --account must be a non-negative integer$reset');
+        return 1;
+      }
+      account = parsedAcct;
+      i++;
+    } else if (opt.startsWith('--account=')) {
+      final parsedAcct = _parseAccountIndex(opt.substring('--account='.length));
+      if (parsedAcct == null) {
+        stderr.writeln('${red}Error: --account must be a non-negative integer$reset');
+        return 1;
+      }
+      account = parsedAcct;
     } else if (opt.startsWith('--cursor-file=')) {
       final v = opt.substring('--cursor-file='.length);
       cursorFile = v.isEmpty ? null : v;
@@ -2231,8 +2260,6 @@ Future<int> cmdPaas(List<String> argv) async {
       pk = val; i++;
     } else if (opt == '-k') {
       sk = val; i++;
-    } else if (opt == '--account') {
-      account = int.tryParse(val); i++;
     }
   }
   final keys = getApiKeys(sk, argsPublicKey: pk, account: account);
@@ -2633,8 +2660,8 @@ Args parseArgs(List<String> argv) {
         break;
       case '--account':
         final rawAcct = requireArg(flag);
-        final parsedAcct = int.tryParse(rawAcct);
-        if (parsedAcct == null || parsedAcct < 0) {
+        final parsedAcct = _parseAccountIndex(rawAcct);
+        if (parsedAcct == null) {
           stderr.writeln('${red}Error: --account must be a non-negative integer$reset');
           exit(1);
         }
@@ -2987,6 +3014,13 @@ Args parseArgs(List<String> argv) {
       default:
         if (flag.startsWith('--os=')) {
           args.targetOs = normalizeTargetOs(flag.substring(5));
+        } else if (flag.startsWith('--account=')) {
+          final parsedAcct = _parseAccountIndex(flag.substring('--account='.length));
+          if (parsedAcct == null) {
+            stderr.writeln('${red}Error: --account must be a non-negative integer$reset');
+            exit(1);
+          }
+          args.account = parsedAcct;
         } else if (flag.startsWith('-')) {
           stderr.writeln('${red}Unknown option: $flag$reset');
           exit(1);
@@ -3106,8 +3140,36 @@ Languages options:
 }
 
 void main(List<String> arguments) async {
-  if (arguments.isNotEmpty && arguments[0] == 'paas') {
-    final rc = await cmdPaas(arguments.sublist(1));
+  var preIdx = 0;
+  int? preAccount;
+  while (preIdx < arguments.length) {
+    final a = arguments[preIdx];
+    if (a == '--account') {
+      if (preIdx + 1 >= arguments.length) {
+        stderr.writeln('${red}Error: --account requires a non-negative integer$reset');
+        exit(1);
+      }
+      final parsedAcct = _parseAccountIndex(arguments[preIdx + 1]);
+      if (parsedAcct == null) {
+        stderr.writeln('${red}Error: --account must be a non-negative integer$reset');
+        exit(1);
+      }
+      preAccount = parsedAcct;
+      preIdx += 2;
+    } else if (a.startsWith('--account=')) {
+      final parsedAcct = _parseAccountIndex(a.substring('--account='.length));
+      if (parsedAcct == null) {
+        stderr.writeln('${red}Error: --account must be a non-negative integer$reset');
+        exit(1);
+      }
+      preAccount = parsedAcct;
+      preIdx += 1;
+    } else {
+      break;
+    }
+  }
+  if (preIdx < arguments.length && arguments[preIdx] == 'paas') {
+    final rc = await cmdPaas(arguments.sublist(preIdx + 1), preAccount: preAccount);
     await stdout.flush();
     exit(rc);
   }

@@ -553,6 +553,7 @@
                    "if [ -z ""$PK"" ]; then PK=""$UNSANDBOX_API_KEY""; SK=''; fi; "
                    "if [ -z ""$PK"" ]; then "
                    "IDX=""${UNSANDBOX_ACCOUNT:-0}""; "
+                   "case ""$IDX"" in ''|*[!0-9]*) IDX=0 ;; esac; "
                    "CNT=-1; "
                    "for CSV in ${HOME:+""$HOME/.unsandbox/accounts.csv""} "
                    """./accounts.csv""; do "

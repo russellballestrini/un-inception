@@ -353,9 +353,43 @@ fun parsePorts(raw: String): List<Int> {
     return ports
 }
 
+fun parseAccountIndex(raw: String): Int? {
+    if (raw.isEmpty() || !raw.all { it in '0'..'9' }) return null
+    val parsed = raw.toIntOrNull()
+    return if (parsed != null && parsed >= 0) parsed else null
+}
+
 fun main(args: Array<String>) {
+    var preIdx = 0
+    var preAccount = -1
+    while (preIdx < args.size) {
+        val a = args[preIdx]
+        if (a == "--account") {
+            if (preIdx + 1 >= args.size) {
+                System.err.println("${RED}Error: --account requires a non-negative integer${RESET}")
+                exitProcess(1)
+            }
+            val parsed = parseAccountIndex(args[preIdx + 1])
+            if (parsed == null) {
+                System.err.println("${RED}Error: --account must be a non-negative integer${RESET}")
+                exitProcess(1)
+            }
+            preAccount = parsed
+            preIdx += 2
+        } else if (a.startsWith("--account=")) {
+            val parsed = parseAccountIndex(a.substring("--account=".length))
+            if (parsed == null) {
+                System.err.println("${RED}Error: --account must be a non-negative integer${RESET}")
+                exitProcess(1)
+            }
+            preAccount = parsed
+            preIdx += 1
+        } else {
+            break
+        }
+    }
     // paas has its own flags (-n, -l, -f mean lines/level/follow there)
-    if (args.isNotEmpty() && args[0] == "paas") exitProcess(cmdPaas(args))
+    if (preIdx < args.size && args[preIdx] == "paas") exitProcess(cmdPaas(args.copyOfRange(preIdx, args.size), preAccount))
     try {
         val parsedArgs = parseArgs(args)
 
@@ -2341,8 +2375,8 @@ fun parseArgs(args: Array<String>): Args {
             "--rotate" -> result.keyRotate = true
             "--otp" -> result.keyOtp = requireArg(flag)
             "--account" -> {
-                val parsedAccount = requireArg(flag).toIntOrNull()
-                if (parsedAccount == null || parsedAccount < 0) {
+                val parsedAccount = parseAccountIndex(requireArg(flag))
+                if (parsedAccount == null) {
                     System.err.println("${RED}Error: --account must be a non-negative integer${RESET}")
                     exitProcess(1)
                 }
@@ -2464,6 +2498,13 @@ fun parseArgs(args: Array<String>): Args {
             else -> {
                 if (flag.startsWith("--os=")) {
                     result.targetOs = parseOsFlag(flag.substring("--os=".length))
+                } else if (flag.startsWith("--account=")) {
+                    val parsedAccount = parseAccountIndex(flag.substring("--account=".length))
+                    if (parsedAccount == null) {
+                        System.err.println("${RED}Error: --account must be a non-negative integer${RESET}")
+                        exitProcess(1)
+                    }
+                    result.accountIndex = parsedAccount
                 } else if (flag.startsWith("-")) {
                     System.err.println("${RED}Unknown option: $flag${RESET}")
                     kotlin.system.exitProcess(1)
@@ -3176,7 +3217,7 @@ Requires a partner API key with log access enabled.
 """
 
 /** `un paas <command>`: currently `logs`. Returns the exit code. */
-fun cmdPaas(argv: Array<String>): Int {
+fun cmdPaas(argv: Array<String>, preAccount: Int = -1): Int {
     if (argv.size < 2) {
         System.err.print("Usage: un paas <command> [options]\n\nCommands:\n  logs    Fetch or stream production logs\n\nRun 'un paas <command> -h' for help on a specific command.\n")
         return 1
@@ -3194,7 +3235,7 @@ fun cmdPaas(argv: Array<String>): Int {
     var skArg: String? = null
     var cursorFile: String? = null
     var lines = 100
-    var account = -1
+    var account = preAccount
     var follow = false
     var json = false
     var i = 2
@@ -3204,7 +3245,26 @@ fun cmdPaas(argv: Array<String>): Int {
         when {
             a == "-p" && more -> pkArg = argv[++i]
             a == "-k" && more -> skArg = argv[++i]
-            a == "--account" && more -> account = argv[++i].toIntOrNull() ?: -1
+            a == "--account" -> {
+                if (!more) {
+                    System.err.println("${RED}Error: --account requires a non-negative integer${RESET}")
+                    return 1
+                }
+                val parsed = parseAccountIndex(argv[++i])
+                if (parsed == null) {
+                    System.err.println("${RED}Error: --account must be a non-negative integer${RESET}")
+                    return 1
+                }
+                account = parsed
+            }
+            a.startsWith("--account=") -> {
+                val parsed = parseAccountIndex(a.substring("--account=".length))
+                if (parsed == null) {
+                    System.err.println("${RED}Error: --account must be a non-negative integer${RESET}")
+                    return 1
+                }
+                account = parsed
+            }
             a == "--source" && more -> source = argv[++i]
             a == "--all" -> source = "all"
             a == "--api" -> source = "api"

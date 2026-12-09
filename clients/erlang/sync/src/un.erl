@@ -1229,17 +1229,35 @@ dispatch(["paas" | Rest]) ->
 dispatch(Args) ->
     execute_command(Args).
 
-%% Strip --account N from argument list, return {Index | undefined, RestArgs}
+%% Strip --account N / --account=N from argument list, return {Index | undefined, RestArgs}
 extract_account_arg([], Acc, RestAcc) ->
     {Acc, lists:reverse(RestAcc)};
+extract_account_arg(["--account"], _Acc, _RestAcc) ->
+    io:format(standard_error, "Error: --account requires a non-negative integer argument~n", []),
+    halt(1);
 extract_account_arg(["--account", NStr | Rest], _Acc, RestAcc) ->
-    N = try list_to_integer(NStr) catch _:_ ->
-        io:format("Error: --account requires an integer argument~n"),
-        halt(1)
-    end,
-    extract_account_arg(Rest, N, RestAcc);
+    extract_account_arg(Rest, parse_cli_account_arg(NStr), RestAcc);
+extract_account_arg(["--account=" ++ NStr | Rest], _Acc, RestAcc) ->
+    extract_account_arg(Rest, parse_cli_account_arg(NStr), RestAcc);
 extract_account_arg([Arg | Rest], Acc, RestAcc) ->
     extract_account_arg(Rest, Acc, [Arg | RestAcc]).
+
+parse_cli_account_arg(NStr) ->
+    case NStr =/= "" andalso lists:all(fun(C) -> C >= $0 andalso C =< $9 end, NStr) of
+        true ->
+            try list_to_integer(NStr) of
+                N when N >= 0 -> N;
+                _ ->
+                    io:format(standard_error, "Error: --account requires a non-negative integer argument~n", []),
+                    halt(1)
+            catch _:_ ->
+                io:format(standard_error, "Error: --account requires a non-negative integer argument~n", []),
+                halt(1)
+            end;
+        false ->
+            io:format(standard_error, "Error: --account requires a non-negative integer argument~n", []),
+            halt(1)
+    end.
 
 %% Strip --os OS / --os=OS from argument list, return {Os | undefined, RestArgs}
 extract_os_arg([], Os, RestAcc) ->
@@ -2611,7 +2629,7 @@ load_credentials_from_csv(CsvPath, AccountIndex) ->
                 end
             end, Lines),
             if
-                AccountIndex < length(ValidAccounts) ->
+                is_integer(AccountIndex), AccountIndex >= 0, AccountIndex < length(ValidAccounts) ->
                     {ok, lists:nth(AccountIndex + 1, ValidAccounts)};
                 true ->
                     error
@@ -2644,6 +2662,22 @@ home_accounts_csv() ->
 load_home_credentials(undefined, _Index) -> error;
 load_home_credentials(Path, Index) -> load_credentials_from_csv(Path, Index).
 
+parse_env_account_index() ->
+    case os:getenv("UNSANDBOX_ACCOUNT") of
+        false -> 0;
+        IdxStr ->
+            Trimmed = string:trim(IdxStr),
+            case Trimmed =/= "" andalso lists:all(fun(C) -> C >= $0 andalso C =< $9 end, Trimmed) of
+                true ->
+                    try list_to_integer(Trimmed) of
+                        N when N >= 0 -> N;
+                        _ -> 0
+                    catch _:_ -> 0
+                    end;
+                false -> 0
+            end
+    end.
+
 get_api_keys() ->
     HomeCsv = home_accounts_csv(),
     %% Priority 1: explicit --account N (stored in process dict by main/1)
@@ -2660,10 +2694,7 @@ get_api_keys() ->
                     {ApiKey, false};
                 true ->
                     %% Priority 3: ~/.unsandbox/accounts.csv (or UNSANDBOX_ACCOUNT index)
-                    DefaultIndex = case os:getenv("UNSANDBOX_ACCOUNT") of
-                        false -> 0;
-                        IdxStr -> try list_to_integer(string:trim(IdxStr)) catch _:_ -> 0 end
-                    end,
+                    DefaultIndex = parse_env_account_index(),
                     case load_home_credentials(HomeCsv, DefaultIndex) of
                         {ok, {PK, SK}} ->
                             {PK, SK};
@@ -2724,10 +2755,7 @@ credentials_csv_path() ->
             case EnvPair orelse os:getenv("UNSANDBOX_API_KEY") =/= false of
                 true -> undefined;
                 false ->
-                    case os:getenv("UNSANDBOX_ACCOUNT") of
-                        false -> 0;
-                        IdxStr -> try list_to_integer(string:trim(IdxStr)) catch _:_ -> 0 end
-                    end
+                    parse_env_account_index()
             end;
         N -> N
     end,

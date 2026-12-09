@@ -227,6 +227,18 @@ is_symlink <- function(path) {
 #' creds <- get_credentials()
 #' creds <- get_credentials(public_key = "unsb-pk-xxxx", secret_key = "unsb-sk-xxxx")
 #' }
+parse_env_account_index <- function() {
+    env_account <- trimws(Sys.getenv("UNSANDBOX_ACCOUNT", ""))
+    if (!nzchar(env_account) || !grepl("^[0-9]+$", env_account)) {
+        return(0L)
+    }
+    parsed <- suppressWarnings(as.integer(env_account))
+    if (is.na(parsed) || parsed < 0L) {
+        return(0L)
+    }
+    return(parsed)
+}
+
 get_credentials <- function(public_key = NULL, secret_key = NULL, account_index = -1) {
     has_pk <- !is.null(public_key) && length(public_key) == 1 && !is.na(public_key) && nzchar(public_key)
     has_sk <- !is.null(secret_key) && length(secret_key) == 1 && !is.na(secret_key) && nzchar(secret_key)
@@ -274,7 +286,7 @@ get_credentials <- function(public_key = NULL, secret_key = NULL, account_index 
                         valid <- c(valid, list(list(public_key = parts[1], secret_key = parts[2])))
                     }
                 }
-                if (length(valid) > idx) {
+                if (!is.na(idx) && idx >= 0L && length(valid) > idx) {
                     return(valid[[idx + 1]])
                 }
             }
@@ -282,7 +294,7 @@ get_credentials <- function(public_key = NULL, secret_key = NULL, account_index 
         return(NULL)
     }
 
-    if (account_index >= 0) {
+    if (!is.na(account_index) && account_index >= 0) {
         result <- load_account_from_csv(account_index)
         if (!is.null(result)) {
             return(result)
@@ -298,11 +310,7 @@ get_credentials <- function(public_key = NULL, secret_key = NULL, account_index 
     }
 
     # Priority 4: ~/.unsandbox/accounts.csv row 0 (or UNSANDBOX_ACCOUNT env)
-    default_idx <- 0
-    env_account <- Sys.getenv("UNSANDBOX_ACCOUNT")
-    if (env_account != "") {
-        default_idx <- as.integer(env_account)
-    }
+    default_idx <- parse_env_account_index()
     result <- load_account_from_csv(default_idx)
     if (!is.null(result)) {
         return(result)
@@ -2691,12 +2699,11 @@ cmd_languages <- function(args) {
 # Mirrors get_credentials' tiers and its row counting.
 credentials_csv_path <- function(account_index = -1) {
     idx <- account_index
-    if (idx < 0) {
+    if (is.na(idx) || idx < 0) {
         if (Sys.getenv("UNSANDBOX_PUBLIC_KEY") != "" && Sys.getenv("UNSANDBOX_SECRET_KEY") != "") {
             return(NULL)
         }
-        env_account <- Sys.getenv("UNSANDBOX_ACCOUNT")
-        idx <- if (env_account != "") as.integer(env_account) else 0
+        idx <- parse_env_account_index()
     }
     home_dir <- unsandbox_home_dir()
     for (accounts_file in c(if (!is.null(home_dir)) file.path(home_dir, "accounts.csv"), "accounts.csv")) {
@@ -2710,7 +2717,7 @@ credentials_csv_path <- function(account_index = -1) {
                 n <- n + 1
             }
         }
-        if (n > idx) return(accounts_file)
+        if (!is.na(idx) && idx >= 0L && n > idx) return(accounts_file)
     }
     return(NULL)
 }

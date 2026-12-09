@@ -232,7 +232,7 @@ namespace eval Un {
     }
 
     proc default_account_row {} {
-        if {[info exists ::env(UNSANDBOX_ACCOUNT)] && [string is integer -strict $::env(UNSANDBOX_ACCOUNT)]} {
+        if {[info exists ::env(UNSANDBOX_ACCOUNT)] && [string is integer -strict $::env(UNSANDBOX_ACCOUNT)] && $::env(UNSANDBOX_ACCOUNT) >= 0} {
             return $::env(UNSANDBOX_ACCOUNT)
         }
         return 0
@@ -1591,7 +1591,21 @@ Requires a partner API key with log access enabled."
             set next [lindex $args [expr {$i + 1}]]
             if {$a eq "-p" && $has} { set pk $next; incr i
             } elseif {$a eq "-k" && $has} { set sk $next; incr i
-            } elseif {$a eq "--account" && $has} { set ACCOUNT_INDEX $next; incr i
+            } elseif {$a eq "--account" || [string match "--account=*" $a]} {
+                if {$a eq "--account"} {
+                    if {!$has} {
+                        puts stderr "Error: --account requires a non-negative integer"
+                        exit 1
+                    }
+                    set acct_val $next; incr i
+                } else {
+                    set acct_val [string range $a 10 end]
+                }
+                if {![string is integer -strict $acct_val] || $acct_val < 0 || [string match "-*" [string trim $acct_val]]} {
+                    puts stderr "Error: --account requires a non-negative integer, got: $acct_val"
+                    exit 1
+                }
+                set ACCOUNT_INDEX $acct_val
             } elseif {$a eq "--source" && $has} { set source $next; incr i
             } elseif {$a eq "--all"} { set source all
             } elseif {$a eq "--api"} { set source api
@@ -2687,10 +2701,14 @@ Environment:
                 }
             }
             set a [lindex $argv $i]
-            if {$a eq "--account"} {
-                incr i
-                set acct_val [require_arg $argv $i "--account"]
-                if {![string is integer -strict $acct_val] || $acct_val < 0} {
+            if {$a eq "--account" || [string match "--account=*" $a]} {
+                if {$a eq "--account"} {
+                    incr i
+                    set acct_val [require_arg $argv $i "--account"]
+                } else {
+                    set acct_val [string range $a 10 end]
+                }
+                if {![string is integer -strict $acct_val] || $acct_val < 0 || [string match "-*" [string trim $acct_val]]} {
                     puts stderr "${RED}Error: --account requires a non-negative integer, got: $acct_val${RESET}"
                     exit 1
                 }

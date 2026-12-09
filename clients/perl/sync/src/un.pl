@@ -158,6 +158,11 @@ sub load_accounts_csv {
     return \@accounts;
 }
 
+sub parse_env_account_index {
+    my $env_raw = defined $ENV{UNSANDBOX_ACCOUNT} ? $ENV{UNSANDBOX_ACCOUNT} : '';
+    return $env_raw =~ /\A[0-9]+\z/ ? int($env_raw) : 0;
+}
+
 sub get_credentials {
     my (%opts) = @_;
 
@@ -186,13 +191,13 @@ sub get_credentials {
     }
 
     # Tier 4: Home directory (row UNSANDBOX_ACCOUNT, default 0)
-    my $row = int($ENV{UNSANDBOX_ACCOUNT} || 0);
+    my $row = parse_env_account_index();
     my $home_accounts = load_accounts_csv();
-    return @{$home_accounts->[$row]} if @$home_accounts > $row;
+    return @{$home_accounts->[$row]} if $row >= 0 && @$home_accounts > $row;
 
     # Tier 5: Local directory
     my $local_accounts = load_accounts_csv("./accounts.csv");
-    return @{$local_accounts->[$row]} if @$local_accounts > $row;
+    return @{$local_accounts->[$row]} if $row >= 0 && @$local_accounts > $row;
 
     set_error("No credentials found");
     return (undef, undef);
@@ -1265,11 +1270,11 @@ sub credentials_csv_path {
     my $ai = exists $opts{account_index} ? $opts{account_index} : $Un::ACCOUNT_INDEX;
     unless (defined $ai && $ai >= 0) {
         return undef if ($ENV{UNSANDBOX_PUBLIC_KEY} && $ENV{UNSANDBOX_SECRET_KEY}) || $ENV{UNSANDBOX_API_KEY};
-        $ai = int($ENV{UNSANDBOX_ACCOUNT} || 0);
+        $ai = parse_env_account_index();
     }
     my $home_dir = unsandbox_home_dir();
     for my $path ((defined $home_dir ? ("$home_dir/accounts.csv") : ()), "./accounts.csv") {
-        return $path if @{load_accounts_csv($path)} > $ai;
+        return $path if $ai >= 0 && @{load_accounts_csv($path)} > $ai;
     }
     return undef;
 }
@@ -2201,6 +2206,15 @@ Requires a partner API key with log access enabled.
 EOF
 }
 
+sub parse_cli_account_index {
+    my ($raw) = @_;
+    if (!defined $raw || $raw !~ /\A[0-9]+\z/) {
+        print STDERR "${RED}Error: --account must be a non-negative integer${RESET}\n";
+        exit 1;
+    }
+    return int($raw);
+}
+
 sub cmd_paas {
     my (@args) = @_;
     unless (@args) {
@@ -2219,7 +2233,16 @@ sub cmd_paas {
         my $a = $args[$i]; my $has = $i + 1 < @args;
         if ($a eq '-p' && $has) { $o{public_key} = $args[++$i] }
         elsif ($a eq '-k' && $has) { $o{secret_key} = $args[++$i] }
-        elsif ($a eq '--account' && $has) { $Un::ACCOUNT_INDEX = int($args[++$i]) }
+        elsif ($a eq '--account') {
+            if (!$has) {
+                print STDERR "${RED}Error: --account requires a value${RESET}\n";
+                exit 1;
+            }
+            $Un::ACCOUNT_INDEX = parse_cli_account_index($args[++$i]);
+        }
+        elsif ($a =~ /^--account=(.*)$/s) {
+            $Un::ACCOUNT_INDEX = parse_cli_account_index($1);
+        }
         elsif ($a eq '--source' && $has) { $o{source} = $args[++$i] }
         elsif ($a eq '--all') { $o{source} = 'all' }
         elsif ($a eq '--api') { $o{source} = 'api' }
@@ -2386,6 +2409,29 @@ sub main {
         files => []
     );
 
+    # Pre-strip --account N / --account=N before subcommand dispatch (including paas)
+    {
+        my @filtered;
+        for (my $j = 0; $j < @ARGV; $j++) {
+            my $a = $ARGV[$j];
+            if ($a eq '--') {
+                push @filtered, @ARGV[$j .. $#ARGV];
+                last;
+            } elsif ($a eq '--account') {
+                if ($j + 1 >= @ARGV) {
+                    print STDERR "${RED}Error: --account requires a value${RESET}\n";
+                    exit 1;
+                }
+                $Un::ACCOUNT_INDEX = parse_cli_account_index($ARGV[++$j]);
+            } elsif ($a =~ /^--account=(.*)$/s) {
+                $Un::ACCOUNT_INDEX = parse_cli_account_index($1);
+            } else {
+                push @filtered, $a;
+            }
+        }
+        @ARGV = @filtered;
+    }
+
     if (@ARGV && $ARGV[0] eq 'paas') {
         exit(cmd_paas(@ARGV[1 .. $#ARGV]));
     }
@@ -2550,12 +2596,9 @@ sub main {
             $options{env_action} = $require_arg->($arg);
             $options{env_target} = $ARGV[++$i] if $i + 1 < @ARGV && defined $ARGV[$i+1] && $ARGV[$i+1] !~ /^-/;
         } elsif ($arg eq '--account') {
-            my $raw = $require_arg->($arg);
-            if ($raw !~ /^\d+$/) {
-                print STDERR "${RED}Error: --account must be a non-negative integer${RESET}\n";
-                exit 1;
-            }
-            $Un::ACCOUNT_INDEX = int($raw);
+            $Un::ACCOUNT_INDEX = parse_cli_account_index($require_arg->($arg));
+        } elsif ($arg =~ /^--account=(.*)$/s) {
+            $Un::ACCOUNT_INDEX = parse_cli_account_index($1);
         } elsif ($arg eq '--os' || $arg =~ /^--os=/) {
             my $value;
             if ($arg eq '--os') {

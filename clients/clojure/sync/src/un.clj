@@ -315,7 +315,7 @@
                       ;; public_key,secret_key[,label...] -- extra fields are labels
                       (map #(str/split % #"," -1))
                       (filter #(>= (count %) 2)))]
-        (when (< index (count rows))
+        (when (and (>= index 0) (< index (count rows)))
           (let [row (nth rows index)]
             [(str/trim (first row)) (str/trim (second row))])))
       (catch Exception _ nil))))
@@ -341,7 +341,10 @@
       ;; accounts.csv fallback (row 0 or UNSANDBOX_ACCOUNT)
       :else
       (let [row-idx (if-let [acc (System/getenv "UNSANDBOX_ACCOUNT")]
-                      (try (Integer/parseInt acc) (catch Exception _ 0))
+                      (try
+                        (let [n (Integer/parseInt (str/trim acc))]
+                          (if (>= n 0) n 0))
+                        (catch Exception _ 0))
                       0)]
         (or (load-accounts-csv home-csv row-idx)
             (load-accounts-csv "./accounts.csv" row-idx)
@@ -1465,7 +1468,10 @@
               (some? *account-index*) *account-index*
               env-creds? nil
               :else (if-let [acc (System/getenv "UNSANDBOX_ACCOUNT")]
-                      (try (Integer/parseInt acc) (catch Exception _ 0))
+                      (try
+                        (let [n (Integer/parseInt (str/trim acc))]
+                          (if (>= n 0) n 0))
+                        (catch Exception _ 0))
                       0))]
     (when (some? idx)
       (first (filter #(load-accounts-csv % idx)
@@ -2755,9 +2761,30 @@
              service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))))
 
 (let [raw-args *command-line-args*
-      account-val (second (drop-while #(not= % "--account") raw-args))
-      account-idx (when account-val
-                    (try (Integer/parseInt account-val) (catch Exception _ nil)))
+      account-idx (loop [in raw-args found nil]
+                    (cond
+                      (empty? in) found
+                      (= (first in) "--account")
+                      (if (next in)
+                        (let [raw (second in)
+                              parsed (try (Integer/parseInt raw) (catch Exception _ nil))]
+                          (if (and (some? parsed) (>= parsed 0) (not (str/starts-with? (str/trim raw) "-")))
+                            (recur (drop 2 in) parsed)
+                            (do (binding [*out* *err*]
+                                  (println (str "Error: --account requires a non-negative integer, got: " raw)))
+                                (System/exit 1))))
+                        (do (binding [*out* *err*]
+                              (println "Error: --account requires a non-negative integer"))
+                            (System/exit 1)))
+                      (.startsWith ^String (first in) "--account=")
+                      (let [raw (subs (first in) 10)
+                            parsed (try (Integer/parseInt raw) (catch Exception _ nil))]
+                        (if (and (some? parsed) (>= parsed 0) (not (str/starts-with? (str/trim raw) "-")))
+                          (recur (rest in) parsed)
+                          (do (binding [*out* *err*]
+                                (println (str "Error: --account requires a non-negative integer, got: " raw)))
+                              (System/exit 1))))
+                      :else (recur (rest in) found)))
       ;; --os OS / --os=OS: global, validated before any credential or HTTP use
       os-raw (loop [in raw-args found nil]
                (cond
@@ -2779,6 +2806,7 @@
                       (cond
                         (empty? in) out
                         (= (first in) "--account") (recur (drop 2 in) out)
+                        (.startsWith ^String (first in) "--account=") (recur (rest in) out)
                         (= (first in) "--os") (recur (drop 2 in) out)
                         (.startsWith ^String (first in) "--os=") (recur (rest in) out)
                         :else (recur (rest in) (conj out (first in)))))]

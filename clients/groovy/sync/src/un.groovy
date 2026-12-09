@@ -2008,8 +2008,17 @@ Requires a partner API key with log access enabled.
 ''')
 }
 
+int parseAccountIndex(String raw) {
+    if (raw == null || !raw.matches('\\A[0-9]+\\z')) return -1
+    try {
+        return Integer.parseInt(raw)
+    } catch (NumberFormatException e) {
+        return -1
+    }
+}
+
 /** `un paas <command>`: currently `logs`. Returns the exit code. */
-def cmdPaas(List argv) {
+def cmdPaas(List argv, int preAccount = -1) {
     if (argv.size() < 2) {
         System.err.print("Usage: un paas <command> [options]\n\nCommands:\n  logs    Fetch or stream production logs\n\nRun 'un paas <command> -h' for help on a specific command.\n")
         return 1
@@ -2020,7 +2029,7 @@ def cmdPaas(List argv) {
         return 1
     }
     String source = 'all', since = null, grep = null, level = null, pk = null, sk = null, cursorFile = null
-    int lines = 100, account = -1
+    int lines = 100, account = preAccount
     boolean follow = false, json = false
     def clamp = { String v -> int n = (v.isInteger() ? v as int : 0); Math.max(1, Math.min(10000, n)) }
     for (int i = 2; i < argv.size(); i++) {
@@ -2028,7 +2037,27 @@ def cmdPaas(List argv) {
         boolean more = i + 1 < argv.size()
         if (a == '-p' && more) pk = argv[++i]
         else if (a == '-k' && more) sk = argv[++i]
-        else if (a == '--account' && more) { String v = argv[++i]; account = v.isInteger() ? v as int : -1 }
+        else if (a == '--account') {
+            if (!more) {
+                System.err.println("${RED}Error: --account requires a non-negative integer${RESET}")
+                return 1
+            }
+            i++
+            int parsed = parseAccountIndex(argv[i])
+            if (parsed < 0) {
+                System.err.println("${RED}Error: --account must be a non-negative integer${RESET}")
+                return 1
+            }
+            account = parsed
+        }
+        else if (a.startsWith('--account=')) {
+            int parsed = parseAccountIndex(a.substring('--account='.length()))
+            if (parsed < 0) {
+                System.err.println("${RED}Error: --account must be a non-negative integer${RESET}")
+                return 1
+            }
+            account = parsed
+        }
         else if (a == '--source' && more) source = argv[++i]
         else if (a == '--all') source = 'all'
         else if (a == '--api') source = 'api'
@@ -3616,11 +3645,12 @@ def parseArgs(argv) {
                 break
             case '--account':
                 def rawAcct = requireArg(curFlag)
-                if (!rawAcct.isInteger() || rawAcct.toInteger() < 0) {
+                def parsedAcct = parseAccountIndex(rawAcct)
+                if (parsedAcct < 0) {
                     System.err.println("${RED}Error: --account must be a non-negative integer${RESET}")
                     System.exit(1)
                 }
-                args.accountIndex = rawAcct.toInteger()
+                args.accountIndex = parsedAcct
                 break
             case '-n':
             case '--network':
@@ -3884,6 +3914,13 @@ def parseArgs(argv) {
             default:
                 if (curFlag.startsWith('--os=')) {
                     args.targetOs = parseOsFlag(curFlag.substring('--os='.length()))
+                } else if (curFlag.startsWith('--account=')) {
+                    def parsedAcct = parseAccountIndex(curFlag.substring('--account='.length()))
+                    if (parsedAcct < 0) {
+                        System.err.println("${RED}Error: --account must be a non-negative integer${RESET}")
+                        System.exit(1)
+                    }
+                    args.accountIndex = parsedAcct
                 } else if (curFlag.startsWith('-')) {
                     System.err.println("${RED}Unknown option: ${curFlag}${RESET}")
                     System.exit(1)
@@ -4001,8 +4038,38 @@ Library Usage:
 // ============================================================================
 
 // paas has its own flags (-n, -l, -f mean lines/level/follow there)
-if (this.args && this.args[0] == 'paas') {
-    System.exit(cmdPaas(this.args as List))
+if (this.args) {
+    int preIdx = 0
+    int preAccount = -1
+    while (preIdx < this.args.length) {
+        String a = this.args[preIdx]
+        if (a == '--account') {
+            if (preIdx + 1 >= this.args.length) {
+                System.err.println("${RED}Error: --account requires a non-negative integer${RESET}")
+                System.exit(1)
+            }
+            int parsed = parseAccountIndex(this.args[preIdx + 1])
+            if (parsed < 0) {
+                System.err.println("${RED}Error: --account must be a non-negative integer${RESET}")
+                System.exit(1)
+            }
+            preAccount = parsed
+            preIdx += 2
+        } else if (a.startsWith('--account=')) {
+            int parsed = parseAccountIndex(a.substring('--account='.length()))
+            if (parsed < 0) {
+                System.err.println("${RED}Error: --account must be a non-negative integer${RESET}")
+                System.exit(1)
+            }
+            preAccount = parsed
+            preIdx += 1
+        } else {
+            break
+        }
+    }
+    if (preIdx < this.args.length && this.args[preIdx] == 'paas') {
+        System.exit(cmdPaas((this.args as List).subList(preIdx, this.args.length), preAccount))
+    }
 }
 
 try {

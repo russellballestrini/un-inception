@@ -5251,6 +5251,19 @@ func hasHelpFlag(args []string) bool {
 	return false
 }
 
+// isNonNegDigits reports whether s is a non-empty ASCII decimal integer.
+func isNonNegDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // CliMain is the main entry point for the CLI
 func CliMain() {
 	if len(os.Args) < 2 {
@@ -5258,9 +5271,50 @@ func CliMain() {
 		os.Exit(ExitInvalidArgs)
 	}
 
+	// Pre-scan leading global --account before paas early-dispatch
+	rawArgs := os.Args[1:]
+	paasIdx := 0
+	preAccount := ""
+	hasPreAccount := false
+	for paasIdx < len(rawArgs) {
+		tok := rawArgs[paasIdx]
+		if tok == "--account" {
+			if paasIdx+1 >= len(rawArgs) {
+				fmt.Fprintln(os.Stderr, "Error: --account requires a non-negative integer")
+				os.Exit(ExitInvalidArgs)
+			}
+			raw := rawArgs[paasIdx+1]
+			if n, err := strconv.Atoi(raw); !isNonNegDigits(raw) || err != nil || n < 0 {
+				fmt.Fprintf(os.Stderr, "Error: invalid --account '%s' (expected non-negative integer)\n", raw)
+				os.Exit(ExitInvalidArgs)
+			}
+			preAccount = raw
+			hasPreAccount = true
+			paasIdx += 2
+		} else if strings.HasPrefix(tok, "--account=") {
+			raw := strings.TrimPrefix(tok, "--account=")
+			if n, err := strconv.Atoi(raw); !isNonNegDigits(raw) || err != nil || n < 0 {
+				fmt.Fprintf(os.Stderr, "Error: invalid --account '%s' (expected non-negative integer)\n", raw)
+				os.Exit(ExitInvalidArgs)
+			}
+			preAccount = raw
+			hasPreAccount = true
+			paasIdx++
+		} else {
+			break
+		}
+	}
+
 	// paas has its own flags (-n, -l, -f mean lines/level/follow there)
-	if os.Args[1] == "paas" {
-		os.Exit(runPaas(os.Args[2:]))
+	if paasIdx < len(rawArgs) && rawArgs[paasIdx] == "paas" {
+		paasRest := rawArgs[paasIdx+1:]
+		if hasPreAccount && len(paasRest) > 0 && paasRest[0] == "logs" {
+			forwarded := make([]string, 0, len(paasRest)+2)
+			forwarded = append(forwarded, paasRest[0], "--account", preAccount)
+			forwarded = append(forwarded, paasRest[1:]...)
+			paasRest = forwarded
+		}
+		os.Exit(runPaas(paasRest))
 	}
 
 	opts, remaining := parseGlobalFlags(os.Args[1:])

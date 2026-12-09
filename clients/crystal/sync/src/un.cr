@@ -2368,7 +2368,49 @@ end
 
 def main
   target_os = extract_os_flag(ARGV)
-  paas_main(ARGV.to_a) if ARGV.size >= 1 && (ARGV[0] == "paas" || ARGV[0] == "logs")
+  paas_idx = 0
+  pre_account : String? = nil
+  while paas_idx < ARGV.size
+    tok = ARGV[paas_idx]
+    if tok == "--account"
+      if paas_idx + 1 >= ARGV.size
+        STDERR.puts "#{RED}Error: --account requires a non-negative integer#{RESET}"
+        exit 1
+      end
+      raw = ARGV[paas_idx + 1]
+      parsed = raw.matches?(/\A[0-9]+\z/) ? raw.to_i32? : nil
+      unless parsed
+        STDERR.puts "#{RED}Error: --account must be a non-negative integer#{RESET}"
+        exit 1
+      end
+      pre_account = raw
+      paas_idx += 2
+    elsif tok.starts_with?("--account=")
+      raw = tok["--account=".size..]
+      parsed = raw.matches?(/\A[0-9]+\z/) ? raw.to_i32? : nil
+      unless parsed
+        STDERR.puts "#{RED}Error: --account must be a non-negative integer#{RESET}"
+        exit 1
+      end
+      pre_account = raw
+      paas_idx += 1
+    else
+      break
+    end
+  end
+  if paas_idx < ARGV.size && (ARGV[paas_idx] == "paas" || ARGV[paas_idx] == "logs")
+    paas_argv = ARGV[paas_idx..].to_a
+    if acct = pre_account
+      if paas_argv[0] == "paas"
+        if paas_argv.size >= 2 && paas_argv[1] == "logs"
+          paas_argv = [paas_argv[0], paas_argv[1], "--account", acct] + paas_argv[2..]
+        end
+      else
+        paas_argv = [paas_argv[0], "--account", acct] + paas_argv[1..]
+      end
+    end
+    paas_main(paas_argv)
+  end
   args = {
     :source_file => nil,
     :api_key => nil,

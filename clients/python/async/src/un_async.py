@@ -3551,9 +3551,21 @@ async def _paas_command(argv: List[str]) -> int:
         has = i + 1 < len(args)
         if a == "-p" and has: pk = nxt()
         elif a == "-k" and has: sk = nxt()
-        elif a == "--account" and has:
-            try: account = int(nxt())
-            except ValueError: account = 0
+        elif a == "--account" or a.startswith("--account="):
+            if a == "--account":
+                if not has:
+                    print("Error: --account requires a non-negative integer", file=sys.stderr)
+                    return 1
+                raw_account = nxt()
+            else:
+                raw_account = a[len("--account="):]
+            try:
+                account = int(raw_account)
+            except (TypeError, ValueError):
+                account = -1
+            if account < 0 or (isinstance(raw_account, str) and raw_account.strip().startswith("-")):
+                print(f"Error: --account requires a non-negative integer, got: {raw_account!r}", file=sys.stderr)
+                return 1
         elif a == "--source" and has: source = nxt()
         elif a == "--all": source = "all"
         elif a == "--api": source = "api"
@@ -3834,6 +3846,17 @@ def _format_list_output(items: List[Dict[str, Any]], resource_type: str) -> str:
     return "\n".join(lines)
 
 
+def _non_negative_int(value: str) -> int:
+    """Argparse type accepting only non-negative integers (>= 0)."""
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"must be a non-negative integer, got: {value!r}")
+    if n < 0 or value.strip().startswith("-"):
+        raise argparse.ArgumentTypeError(f"must be a non-negative integer, got: {value!r}")
+    return n
+
+
 def _build_parser(subcommands: bool = True) -> argparse.ArgumentParser:
     """Build the argument parser for the CLI.
 
@@ -3885,7 +3908,7 @@ Examples:
                         metavar="N", help="vCPU count (1-8, default: 1)")
     parser.add_argument("-y", "--yes", action="store_true",
                         help="Skip confirmation prompts")
-    parser.add_argument("--account", type=int, metavar="N",
+    parser.add_argument("--account", type=_non_negative_int, metavar="N",
                         help="Select account row N from accounts.csv (overrides env vars)")
     parser.add_argument("--os", type=str.lower, choices=OS_CHOICES, metavar="OS",
                         help="Target OS: linux (default) or freebsd (execute, session, service)")

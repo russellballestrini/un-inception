@@ -1265,20 +1265,44 @@ threadDelay us = do
   _ <- readProcessWithExitCode "sleep" [show (fromIntegral ms / 1000.0 :: Double)] ""
   return ()
 
--- Strip --account N from argument list, set cliAccountIndex IORef
+parseNonNegInt :: String -> Maybe Int
+parseNonNegInt s
+  | not (null s) && all (\c -> c >= '0' && c <= '9') s =
+      case reads s :: [(Integer, String)] of
+        [(n, "")] | n >= 0 && n <= toInteger (maxBound :: Int) -> Just (fromInteger n)
+        _ -> Nothing
+  | otherwise = Nothing
+
+parseEnvAccountIndex :: Maybe String -> Int
+parseEnvAccountIndex Nothing = 0
+parseEnvAccountIndex (Just s) =
+  let trimmed = reverse . dropWhile (`elem` " \t\r\n") . reverse . dropWhile (`elem` " \t\r\n") $ s
+  in maybe 0 id (parseNonNegInt trimmed)
+
+setAccountIndex :: String -> IO ()
+setAccountIndex n_str =
+  case parseNonNegInt n_str of
+    Just n -> writeIORef cliAccountIndex (Just n)
+    Nothing -> do
+      hPutStrLn stderr "Error: --account requires a non-negative integer argument"
+      exitFailure
+
+-- Strip --account N / --account=N from argument list, set cliAccountIndex IORef
 stripAccountArg :: [String] -> IO [String]
 stripAccountArg [] = return []
+stripAccountArg ["--account"] = do
+  hPutStrLn stderr "Error: --account requires a non-negative integer argument"
+  exitFailure
 stripAccountArg ("--account":n_str:rest) = do
-  case reads n_str of
-    [(n, "")] -> do
-      writeIORef cliAccountIndex (Just n)
+  setAccountIndex n_str
+  stripAccountArg rest
+stripAccountArg (arg:rest)
+  | "--account=" `isPrefixOf` arg = do
+      setAccountIndex (drop 10 arg)
       stripAccountArg rest
-    _ -> do
-      hPutStrLn stderr "Error: --account requires an integer argument"
-      exitFailure
-stripAccountArg (arg:rest) = do
-  rest' <- stripAccountArg rest
-  return (arg : rest')
+  | otherwise = do
+      rest' <- stripAccountArg rest
+      return (arg : rest')
 
 -- Strip global --os OS / --os=OS (before our subcommand or source file),
 -- validate it and set cliOs IORef. Exits before any request.
@@ -2419,7 +2443,7 @@ loadCredentialsFromCsv csvPath accountIndex = do
                            sk' = trim (takeWhile (/= ',') (drop 1 rest))
                      , length pk' > 8 && length sk' > 8
                      ]
-      if accountIndex < length accounts then
+      if accountIndex >= 0 && accountIndex < length accounts then
         return $ Just (accounts !! accountIndex)
       else
         return Nothing
@@ -2459,7 +2483,7 @@ getApiKeys = do
         _ -> do
           -- Priority 3: ~/.unsandbox/accounts.csv (or UNSANDBOX_ACCOUNT index)
           defaultIndexStr <- lookupEnv "UNSANDBOX_ACCOUNT"
-          let defaultIndex = maybe 0 (\s -> case reads s of [(n,"")] -> n; _ -> 0) defaultIndexStr
+          let defaultIndex = parseEnvAccountIndex defaultIndexStr
           creds <- loadHomeCredentials mHome defaultIndex
           case creds of
             Just (pk, sk) -> return (pk, Just sk)
@@ -3069,7 +3093,7 @@ credentialsCsvPath = do
   secretKey <- lookupEnv "UNSANDBOX_SECRET_KEY"
   apiKey <- lookupEnv "UNSANDBOX_API_KEY"
   defaultIndexStr <- lookupEnv "UNSANDBOX_ACCOUNT"
-  let defaultIndex = maybe 0 (\s -> case reads s of [(n,"")] -> n; _ -> 0) defaultIndexStr
+  let defaultIndex = parseEnvAccountIndex defaultIndexStr
       fromCsv idx = do
         c1 <- loadHomeCredentials mHome idx
         case (c1, mHome) of

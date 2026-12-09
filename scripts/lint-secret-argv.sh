@@ -6350,5 +6350,518 @@ if [ -n "$w57_strict_hits" ]; then
     fail=1
 fi
 
+# Wave 58-1: negative/non-numeric UNSANDBOX_ACCOUNT crash & leak guard across
+# R, Julia, Lua, Perl, Haskell, Erlang, and Elixir.
+w58_u1_hits=""
+if [ -f clients/r/sync/src/un.r ]; then
+    w58_r=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*#/) continue
+                if (L[i] !~ /as\.integer\([[:space:]]*env_account[[:space:]]*\)/) continue
+                guarded = 0
+                lo = (i - 4 > 1) ? i - 4 : 1
+                hi = (i + 4 < NR) ? i + 4 : NR
+                for (j = lo; j <= hi; j++) {
+                    if (L[j] ~ /^[[:space:]]*#/) continue
+                    if (L[j] ~ /(is\.na|grepl)[[:space:]]*\(/) { guarded = 1; break }
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' clients/r/sync/src/un.r 2>/dev/null)
+    [ -n "$w58_r" ] && w58_u1_hits="${w58_u1_hits}${w58_r}
+"
+fi
+if [ -f clients/julia/sync/src/un.jl ]; then
+    w58_jl=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*#/) continue
+                if (L[i] !~ /default_idx[[:space:]]*<[[:space:]]*length\(accts\)/) continue
+                guarded = 0
+                lo = (i - 5 > 1) ? i - 5 : 1
+                for (j = lo; j <= i; j++) {
+                    if (L[j] ~ /^[[:space:]]*#/) continue
+                    if (L[j] ~ /(default_idx[[:space:]]*>=[[:space:]]*0|0[[:space:]]*<=[[:space:]]*default_idx|default_idx[[:space:]]*<[[:space:]]*0)/) {
+                        guarded = 1; break
+                    }
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' clients/julia/sync/src/un.jl 2>/dev/null)
+    [ -n "$w58_jl" ] && w58_u1_hits="${w58_u1_hits}${w58_jl}
+"
+fi
+if [ -f clients/lua/sync/src/un.lua ]; then
+    w58_lua=$(grep -nHE '\(tonumber\([[:space:]]*os\.getenv\([[:space:]]*["'\'']UNSANDBOX_ACCOUNT["'\''][^)]*\)[[:space:]]*\)[[:space:]]*or[[:space:]]*0[[:space:]]*\)[[:space:]]*\+[[:space:]]*1' \
+        clients/lua/sync/src/un.lua 2>/dev/null | grep -vE '^[[:space:]]*--' || true)
+    [ -n "$w58_lua" ] && w58_u1_hits="${w58_u1_hits}${w58_lua}
+"
+fi
+if [ -f clients/perl/sync/src/un.pl ]; then
+    w58_pl=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*#/) continue
+                if (L[i] !~ /int\([[:space:]]*\$ENV\{['\''"]?UNSANDBOX_ACCOUNT['\''"]?\}/) continue
+                guarded = 0
+                lo = (i - 4 > 1) ? i - 4 : 1
+                hi = (i + 4 < NR) ? i + 4 : NR
+                for (j = lo; j <= hi; j++) {
+                    if (L[j] ~ /^[[:space:]]*#/) continue
+                    if (L[j] ~ /(>=[[:space:]]*0|<[[:space:]]*0|\/\^(\\d|\[0-9\])\+\$\/|\/\\A(\\d|\[0-9\])\+\\z\/)/) {
+                        guarded = 1; break
+                    }
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' clients/perl/sync/src/un.pl 2>/dev/null)
+    [ -n "$w58_pl" ] && w58_u1_hits="${w58_u1_hits}${w58_pl}
+"
+fi
+if [ -f clients/haskell/sync/src/un.hs ]; then
+    w58_hs=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*--/) continue
+                if (L[i] !~ /accountIndex[[:space:]]*<[[:space:]]*length[[:space:]]+accounts/) continue
+                guarded = 0
+                lo = (i - 4 > 1) ? i - 4 : 1
+                for (j = lo; j <= i; j++) {
+                    if (L[j] ~ /^[[:space:]]*--/) continue
+                    if (L[j] ~ /(accountIndex[[:space:]]*>=[[:space:]]*0|0[[:space:]]*<=[[:space:]]*accountIndex|accountIndex[[:space:]]*<[[:space:]]*0)/) {
+                        guarded = 1; break
+                    }
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' clients/haskell/sync/src/un.hs 2>/dev/null)
+    [ -n "$w58_hs" ] && w58_u1_hits="${w58_u1_hits}${w58_hs}
+"
+fi
+if [ -f clients/erlang/sync/src/un.erl ]; then
+    w58_erl=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*%/) continue
+                if (L[i] !~ /AccountIndex[[:space:]]*<[[:space:]]*length\(ValidAccounts\)/) continue
+                guarded = 0
+                lo = (i - 5 > 1) ? i - 5 : 1
+                for (j = lo; j <= i; j++) {
+                    if (L[j] ~ /^[[:space:]]*%/) continue
+                    if (L[j] ~ /(AccountIndex[[:space:]]*>=[[:space:]]*0|0[[:space:]]*=<[[:space:]]*AccountIndex|AccountIndex[[:space:]]*<[[:space:]]*0)/) {
+                        guarded = 1; break
+                    }
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' clients/erlang/sync/src/un.erl 2>/dev/null)
+    [ -n "$w58_erl" ] && w58_u1_hits="${w58_u1_hits}${w58_erl}
+"
+fi
+if [ -f clients/elixir/sync/src/un.ex ]; then
+    w58_ex=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*#/) continue
+                if (L[i] !~ /Enum\.at\([[:space:]]*accounts,[[:space:]]*account_index[[:space:]]*\)/) continue
+                guarded = 0
+                lo = (i - 35 > 1) ? i - 35 : 1
+                for (j = lo; j <= i; j++) {
+                    if (L[j] ~ /^[[:space:]]*#/) continue
+                    if (L[j] ~ /(account_index[[:space:]]*<[[:space:]]*0|account_index[[:space:]]*>=[[:space:]]*0|0[[:space:]]*<=[[:space:]]*account_index)/) {
+                        guarded = 1; break
+                    }
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' clients/elixir/sync/src/un.ex 2>/dev/null)
+    [ -n "$w58_ex" ] && w58_u1_hits="${w58_u1_hits}${w58_ex}
+"
+fi
+if [ -n "$w58_u1_hits" ]; then
+    echo "FAIL: negative/non-numeric UNSANDBOX_ACCOUNT crash or wrap-around leak regression (Wave 58-1)"
+    printf '%s' "$w58_u1_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 58-2: JVM/.NET/Dart paas logs --account strictness & Java sync negative guard.
+w58_u2_hits=""
+for csf in clients/csharp/sync/src/Un.cs clients/dotnet/sync/src/Un.cs clients/dotnet/async/src/Un.cs; do
+    [ -f "$csf" ] || continue
+    w58_cs=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                if (L[i] !~ /"--account"/) continue
+                hi = (i + 6 < NR) ? i + 6 : NR
+                for (j = i; j <= hi; j++) {
+                    if (j > i && L[j] ~ /^[[:space:]]*\}?[[:space:]]*else([[:space:]]|$)/ && L[j] !~ /--account/) break
+                    if (L[j] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                    if (L[j] ~ /\?[[:space:]]*n[[:space:]]*:[[:space:]]*(0|-1)([^0-9]|$)/ ||
+                        L[j] ~ /int\.TryParse\([^)]*\)[[:space:]]*\?[^:]+:[[:space:]]*(0|-1)([^0-9]|$)/) {
+                        print FILENAME ":" j ":" L[j]
+                        break
+                    }
+                }
+            }
+        }
+    ' "$csf" 2>/dev/null)
+    [ -n "$w58_cs" ] && w58_u2_hits="${w58_u2_hits}${w58_cs}
+"
+done
+if [ -f clients/fsharp/sync/src/un.fs ]; then
+    w58_fs=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*\/\//) continue
+                if (L[i] !~ /"--account"/) continue
+                hi = (i + 8 < NR) ? i + 8 : NR
+                for (j = i; j <= hi; j++) {
+                    if (L[j] ~ /^[[:space:]]*\/\//) continue
+                    if (L[j] ~ /->[[:space:]]*Some[[:space:]]+0([^0-9]|$)/) {
+                        print FILENAME ":" j ":" L[j]
+                        break
+                    }
+                }
+            }
+        }
+    ' clients/fsharp/sync/src/un.fs 2>/dev/null)
+    [ -n "$w58_fs" ] && w58_u2_hits="${w58_u2_hits}${w58_fs}
+"
+fi
+if [ -f clients/dart/sync/src/un.dart ]; then
+    w58_dart=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                if (L[i] !~ /['\''"]--account/) continue
+                hi = (i + 6 < NR) ? i + 6 : NR
+                for (j = i; j <= hi; j++) {
+                    if (j > i && L[j] ~ /^[[:space:]]*\}?[[:space:]]*(else|case)[[:space:]]/ && L[j] !~ /--account/) break
+                    if (L[j] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                    if (L[j] ~ /account[[:space:]]*=[[:space:]]*int\.tryParse\(/ ||
+                        L[j] ~ /int\.tryParse\([^)]*\)[[:space:]]*\?\?[[:space:]]*(0|-1)([^0-9]|$)/) {
+                        print FILENAME ":" j ":" L[j]
+                        break
+                    }
+                }
+            }
+        }
+    ' clients/dart/sync/src/un.dart 2>/dev/null)
+    [ -n "$w58_dart" ] && w58_u2_hits="${w58_u2_hits}${w58_dart}
+"
+fi
+for jf in clients/java/sync/src/Un.java clients/java/async/src/UnsandboxAsync.java; do
+    [ -f "$jf" ] || continue
+    w58_java=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                if (L[i] !~ /"--account"/) continue
+                hi = (i + 8 < NR) ? i + 8 : NR
+                for (j = i; j <= hi; j++) {
+                    if (j > i && L[j] ~ /^[[:space:]]*\}?[[:space:]]*else([[:space:]]|$)/ && L[j] !~ /--account/) break
+                    if (L[j] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                    ctx = L[j] (j + 1 <= NR ? " " L[j + 1] : "")
+                    if (ctx ~ /catch[[:space:]]*\([[:space:]]*NumberFormatException[^)]*\)[[:space:]]*\{[[:space:]]*account[[:space:]]*=[[:space:]]*(-1|0)[[:space:]]*;/) {
+                        print FILENAME ":" j ":" L[j]
+                        break
+                    }
+                }
+            }
+        }
+    ' "$jf" 2>/dev/null)
+    [ -n "$w58_java" ] && w58_u2_hits="${w58_u2_hits}${w58_java}
+"
+done
+if [ -f clients/java/sync/src/Un.java ]; then
+    grep -E 'accountIndex[[:space:]]*<[[:space:]]*0' clients/java/sync/src/Un.java 2>/dev/null \
+        | grep -qvE '^[[:space:]]*(\/\/|\*)' \
+        || w58_u2_hits="${w58_u2_hits}clients/java/sync/src/Un.java: missing negative accountIndex < 0 guard
+"
+fi
+if [ -f clients/groovy/sync/src/un.groovy ]; then
+    w58_gr=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                if (L[i] !~ /['\''"]--account/) continue
+                hi = (i + 6 < NR) ? i + 6 : NR
+                for (j = i; j <= hi; j++) {
+                    if (j > i && L[j] ~ /^[[:space:]]*\}?[[:space:]]*else([[:space:]]|$)/ && L[j] !~ /--account/) break
+                    if (L[j] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                    if (L[j] ~ /isInteger\(\)[[:space:]]*\?[^:]+:[[:space:]]*(-1|0)([^0-9]|$)/) {
+                        print FILENAME ":" j ":" L[j]
+                        break
+                    }
+                }
+            }
+        }
+    ' clients/groovy/sync/src/un.groovy 2>/dev/null)
+    [ -n "$w58_gr" ] && w58_u2_hits="${w58_u2_hits}${w58_gr}
+"
+fi
+if [ -f clients/kotlin/sync/src/un.kt ]; then
+    w58_kt=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                if (L[i] !~ /"--account"/) continue
+                hi = (i + 6 < NR) ? i + 6 : NR
+                for (j = i; j <= hi; j++) {
+                    if (L[j] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                    if (L[j] ~ /\?:[[:space:]]*(-1|0)([^0-9]|$)/) {
+                        print FILENAME ":" j ":" L[j]
+                        break
+                    }
+                }
+            }
+        }
+    ' clients/kotlin/sync/src/un.kt 2>/dev/null)
+    [ -n "$w58_kt" ] && w58_u2_hits="${w58_u2_hits}${w58_kt}
+"
+fi
+if [ -n "$w58_u2_hits" ]; then
+    echo "FAIL: JVM/.NET/Dart paas logs --account fallback coercion or Java negative guard regression (Wave 58-2)"
+    printf '%s' "$w58_u2_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 58-3: Python/Functional/Tcl/Forth/COBOL --account & UNSANDBOX_ACCOUNT strictness.
+w58_u3_hits=""
+for pyf in clients/python/sync/src/un.py clients/python/async/src/un_async.py; do
+    [ -f "$pyf" ] || continue
+    w58_py=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*#/) continue
+                ctx = L[i] (i + 1 <= NR ? " " L[i + 1] : "")
+                if (L[i] ~ /except[[:space:]]+ValueError:[[:space:]]*account[[:space:]]*=[[:space:]]*(0|-1|None)([^A-Za-z0-9_]|$)/ ||
+                    (L[i] ~ /except[[:space:]]+ValueError:[[:space:]]*$/ && i + 1 <= NR && L[i + 1] ~ /^[[:space:]]*account[[:space:]]*=[[:space:]]*(0|-1|None)([^A-Za-z0-9_]|$)/)) {
+                    print FILENAME ":" i ":" ctx
+                }
+            }
+        }
+    ' "$pyf" 2>/dev/null)
+    [ -n "$w58_py" ] && w58_u3_hits="${w58_u3_hits}${w58_py}
+"
+done
+if [ -f clients/clojure/sync/src/un.clj ]; then
+    w58_clj=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*;/) continue
+                if (L[i] !~ /"--account/) continue
+                hi = (i + 6 < NR) ? i + 6 : NR
+                for (j = i; j <= hi; j++) {
+                    if (L[j] ~ /^[[:space:]]*;/) continue
+                    if (L[j] ~ /\(catch[[:space:]]+(Exception|NumberFormatException|Throwable)[[:space:]]+[^[:space:])]+[[:space:]]+nil\)/) {
+                        exits = 0
+                        ehi = (j + 8 < NR) ? j + 8 : NR
+                        for (k = j; k <= ehi; k++) {
+                            if (L[k] ~ /^[[:space:]]*;/) continue
+                            if (L[k] ~ /System\/exit/) { exits = 1; break }
+                        }
+                        if (!exits) {
+                            print FILENAME ":" j ":" L[j]
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    ' clients/clojure/sync/src/un.clj 2>/dev/null)
+    [ -n "$w58_clj" ] && w58_u3_hits="${w58_u3_hits}${w58_clj}
+"
+fi
+if [ -f clients/lisp/sync/src/un.lisp ]; then
+    w58_lisp=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*;/) continue
+                if (L[i] !~ /"--account"/) continue
+                hi = (i + 6 < NR) ? i + 6 : NR
+                for (j = i; j <= hi; j++) {
+                    if (L[j] ~ /^[[:space:]]*;/) continue
+                    if (L[j] ~ /\(error[[:space:]]*\(\)[[:space:]]*nil\)/) {
+                        print FILENAME ":" j ":" L[j]
+                        break
+                    }
+                }
+            }
+        }
+    ' clients/lisp/sync/src/un.lisp 2>/dev/null)
+    [ -n "$w58_lisp" ] && w58_u3_hits="${w58_u3_hits}${w58_lisp}
+"
+fi
+if [ -f clients/scheme/sync/src/un.scm ]; then
+    w58_scm=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*;/) continue
+                if (L[i] !~ /"--account"/) continue
+                hi = (i + 6 < NR) ? i + 6 : NR
+                for (j = i; j <= hi; j++) {
+                    if (L[j] ~ /^[[:space:]]*;/) continue
+                    if (L[j] ~ /\(set![[:space:]]+\*account-index\*.*#f\)/) {
+                        print FILENAME ":" j ":" L[j]
+                        break
+                    }
+                }
+            }
+        }
+    ' clients/scheme/sync/src/un.scm 2>/dev/null)
+    [ -n "$w58_scm" ] && w58_u3_hits="${w58_u3_hits}${w58_scm}
+"
+fi
+if [ -f clients/tcl/sync/src/un.tcl ]; then
+    w58_tcl=$(grep -nHE 'set[[:space:]]+ACCOUNT_INDEX[[:space:]]+\$next([^A-Za-z0-9_]|$)' \
+        clients/tcl/sync/src/un.tcl 2>/dev/null | grep -vE '^[[:space:]]*#' || true)
+    [ -n "$w58_tcl" ] && w58_u3_hits="${w58_u3_hits}${w58_tcl}
+"
+fi
+if [ -f clients/forth/sync/src/un.forth ]; then
+    w58_forth=$(grep -nHE '2[[:space:]]+arg[[:space:]]+s>number[[:space:]]+drop[[:space:]]+account-index[[:space:]]+!' \
+        clients/forth/sync/src/un.forth 2>/dev/null | grep -vE '^[[:space:]]*\\' || true)
+    [ -n "$w58_forth" ] && w58_u3_hits="${w58_u3_hits}${w58_forth}
+"
+fi
+if [ -f clients/cobol/sync/src/un.cob ]; then
+    w58_cob=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*\*>/) continue
+                if (L[i] !~ /IDX=""?\$\{UNSANDBOX_ACCOUNT:-0\}""?/) continue
+                guarded = 0
+                hi = (i + 8 < NR) ? i + 8 : NR
+                for (j = i; j <= hi; j++) {
+                    if (L[j] ~ /^[[:space:]]*\*>/) continue
+                    if (L[j] ~ /case[[:space:]]+""?\$IDX""?/) { guarded = 1; break }
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' clients/cobol/sync/src/un.cob 2>/dev/null)
+    [ -n "$w58_cob" ] && w58_u3_hits="${w58_u3_hits}${w58_cob}
+"
+fi
+if [ -f clients/prolog/sync/src/un.pro ]; then
+    w58_pro=$(grep -nHE "Argv[[:space:]]*=[[:space:]]*\['--account'," \
+        clients/prolog/sync/src/un.pro 2>/dev/null | grep -vE '^[[:space:]]*%' || true)
+    [ -n "$w58_pro" ] && w58_u3_hits="${w58_u3_hits}${w58_pro}
+"
+fi
+if [ -f clients/ocaml/sync/src/un.ml ]; then
+    w58_ml=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*\(\*/) continue
+                if (L[i] !~ /account_index[[:space:]]*<[[:space:]]*List\.length[[:space:]]+accounts/) continue
+                guarded = 0
+                lo = (i - 4 > 1) ? i - 4 : 1
+                for (j = lo; j <= i; j++) {
+                    if (L[j] ~ /^[[:space:]]*\(\*/) continue
+                    if (L[j] ~ /(account_index[[:space:]]*>=[[:space:]]*0|0[[:space:]]*<=[[:space:]]*account_index|account_index[[:space:]]*<[[:space:]]*0)/) {
+                        guarded = 1; break
+                    }
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' clients/ocaml/sync/src/un.ml 2>/dev/null)
+    [ -n "$w58_ml" ] && w58_u3_hits="${w58_u3_hits}${w58_ml}
+"
+fi
+if [ -n "$w58_u3_hits" ]; then
+    echo "FAIL: Python/Functional/Tcl/Forth/COBOL --account or UNSANDBOX_ACCOUNT strictness regression (Wave 58-3)"
+    printf '%s' "$w58_u3_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 58-4: pre-paas --account strip/forwarding across 21 SDKs. None may
+# dispatch args[0] == "paas" on raw argv without first stripping/forwarding --account.
+w58_paas_hits=""
+for pf58 in \
+    clients/csharp/sync/src/Un.cs \
+    clients/dotnet/sync/src/Un.cs \
+    clients/dotnet/async/src/Un.cs \
+    clients/fsharp/sync/src/un.fs \
+    clients/dart/sync/src/un.dart \
+    clients/java/sync/src/Un.java \
+    clients/java/async/src/UnsandboxAsync.java \
+    clients/groovy/sync/src/un.groovy \
+    clients/kotlin/sync/src/un.kt \
+    clients/julia/sync/src/un.jl \
+    clients/perl/sync/src/un.pl \
+    clients/javascript/sync/src/un.js \
+    clients/javascript/async/src/un_async.js \
+    clients/php/sync/src/un.php \
+    clients/php/async/src/UnsandboxAsync.php \
+    clients/go/sync/src/un.go \
+    clients/go/async/src/un_async.go \
+    clients/rust/sync/src/lib.rs \
+    clients/rust/async/src/lib.rs \
+    clients/swift/sync/src/un.swift \
+    clients/crystal/sync/src/un.cr; do
+    [ -f "$pf58" ] || continue
+    w58_p=$(awk '
+        function iscomment(s) { return s ~ /^[[:space:]]*(\/\/|\/\*|\*|#)/ }
+        { L[NR] = $0 }
+        END {
+            found = 0
+            for (i = 1; i <= NR; i++) {
+                if (iscomment(L[i])) continue
+                if (L[i] ~ /(===?|==|\.equals\(|eq[[:space:]]+|[[:space:]]=[[:space:]]|Some\()[[:space:]]*["'\'']paas["'\'']/) {
+                    if (L[i] ~ /argv\[0\][[:space:]]*==[[:space:]]*"paas"[[:space:]]*\?/ || L[i] ~ /paas_argv\[0\]/) continue
+                    found++
+                    ok = 0
+                    lo = (i - 70 > 1) ? i - 70 : 1
+                    for (j = lo; j < i; j++) {
+                        if (iscomment(L[j])) continue
+                        if (L[j] ~ /--account/ ||
+                            tolower(L[j]) ~ /(strip|extract|take|peel|prescan|scan|forward|split|pull|consume)[a-z0-9_]*account|paas[a-z0-9_]*account|account[a-z0-9_]*paas/) {
+                            ok = 1; break
+                        }
+                    }
+                    if (!ok) print FILENAME ":" i ": dispatches paas without pre-stripping --account: " L[i]
+                }
+            }
+            if (found == 0) print FILENAME ": no paas dispatch match found"
+        }
+    ' "$pf58" 2>/dev/null)
+    [ -n "$w58_p" ] && w58_paas_hits="${w58_paas_hits}${w58_p}
+"
+done
+if [ -n "$w58_paas_hits" ]; then
+    echo "FAIL: SDK dispatches paas on raw argv without pre-stripping/forwarding --account (Wave 58-4)"
+    printf '%s' "$w58_paas_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

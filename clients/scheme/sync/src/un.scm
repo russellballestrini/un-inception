@@ -695,10 +695,18 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
                                                     (string-trim-both (cadr fields))))))))))
                   (loop))))
             (close-input-port port)
-            (if (< index (length rows))
+            (if (and (exact-integer? index) (>= index 0) (< index (length rows)))
                 (list-ref rows index)
                 #f)))
         (lambda (key . args) #f))))
+
+(define (parse-nonneg-account s)
+  "Parse S as an exact non-negative base-10 integer, or #f if invalid."
+  (and (string? s)
+       (let ((t (string-trim-both s)))
+         (and (string-match "^[0-9]+$" t)
+              (let ((n (string->number t 10)))
+                (and (exact-integer? n) (>= n 0) n))))))
 
 (define (get-api-keys)
   (let ((public-key (getenv "UNSANDBOX_PUBLIC_KEY"))
@@ -722,12 +730,7 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
       ;; accounts.csv fallback (row 0 or UNSANDBOX_ACCOUNT env var)
       (else
        (let* ((acc-env (getenv "UNSANDBOX_ACCOUNT"))
-              (row-idx (if acc-env
-                           (catch #t
-                             (lambda () (string->number acc-env))
-                             (lambda (key . args) 0))
-                           0))
-              (row-idx (if (number? row-idx) (inexact->exact row-idx) 0))
+              (row-idx (or (parse-nonneg-account acc-env) 0))
               (result (or (load-accounts-csv
                             (string-append home "/.unsandbox/accounts.csv")
                             row-idx)
@@ -2229,8 +2232,8 @@ Any other filter is rejected with an error."
       ((getenv "UNSANDBOX_API_KEY") #f)
       (else
        (let* ((acc-env (getenv "UNSANDBOX_ACCOUNT"))
-              (n (and acc-env (string->number acc-env))))
-         (first-csv (if (number? n) (inexact->exact n) 0)))))))
+              (row-idx (or (parse-nonneg-account acc-env) 0)))
+         (first-csv row-idx))))))
 
 (define* (write-private-file path content #:optional (mode #o600))
   "Atomic private write: refuse symlinks (dangling ones too), create a random
@@ -2886,14 +2889,30 @@ Any other filter is rejected with an error."
           (execute-main args)))))
 
 (define (strip-account-flag args)
-  "Remove --account N from args list, setting *account-index* as side-effect."
+  "Remove --account N / --account=N from args list, setting *account-index* as side-effect."
+  (define (set-account! raw)
+    (let ((n (parse-nonneg-account raw)))
+      (if n
+          (set! *account-index* n)
+          (begin
+            (format (current-error-port)
+                    "Error: --account requires a non-negative integer, got: ~a\n" raw)
+            (exit 1)))))
   (let loop ((in args) (out '()))
     (cond
       ((null? in) (reverse out))
-      ((and (equal? (car in) "--account") (pair? (cdr in)))
-       (let ((n (string->number (cadr in))))
-         (set! *account-index* (if (number? n) (inexact->exact n) #f))
-         (loop (cddr in) out)))
+      ((equal? (car in) "--account")
+       (if (pair? (cdr in))
+           (begin
+             (set-account! (cadr in))
+             (loop (cddr in) out))
+           (begin
+             (display "Error: --account requires a non-negative integer\n" (current-error-port))
+             (exit 1))))
+      ((and (>= (string-length (car in)) 10)
+            (string=? (substring (car in) 0 10) "--account="))
+       (set-account! (substring (car in) 10))
+       (loop (cdr in) out))
       (else (loop (cdr in) (cons (car in) out))))))
 
 ;; Global --os OS / --os=OS: linux | freebsd, case-insensitive, sent as "os"

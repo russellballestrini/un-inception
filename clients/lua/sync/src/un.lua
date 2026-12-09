@@ -553,6 +553,17 @@ function Un.load_accounts_csv(path)
     return accounts
 end
 
+function Un.parse_env_account_index()
+    local raw = os.getenv("UNSANDBOX_ACCOUNT")
+    if type(raw) == "string" and string.match(raw, "^%d+$") then
+        local n = tonumber(raw)
+        if n and n >= 0 and n < math.huge and n == math.floor(n) then
+            return n
+        end
+    end
+    return 0
+end
+
 function Un.get_credentials(opts)
     opts = opts or {}
 
@@ -564,12 +575,12 @@ function Un.get_credentials(opts)
     -- Tier 2: --account N flag → bypass env vars, load CSV row N directly
     local ai = opts.account_index
     if (ai == nil) and Un.ACCOUNT_INDEX >= 0 then ai = Un.ACCOUNT_INDEX end
-    if ai and ai >= 0 then
+    if ai and ai >= 0 and ai == math.floor(ai) then
         local row = ai + 1  -- Lua tables are 1-indexed
         local accounts = Un.load_accounts_csv()
-        if #accounts >= row then return accounts[row][1], accounts[row][2] end
+        if row >= 1 and #accounts >= row then return accounts[row][1], accounts[row][2] end
         accounts = Un.load_accounts_csv("./accounts.csv")
-        if #accounts >= row then return accounts[row][1], accounts[row][2] end
+        if row >= 1 and #accounts >= row then return accounts[row][1], accounts[row][2] end
         Un.set_error("Account index " .. ai .. " not found in accounts.csv")
         return nil, nil
     end
@@ -585,13 +596,13 @@ function Un.get_credentials(opts)
     end
 
     -- Tier 4: Home directory (row UNSANDBOX_ACCOUNT, default 0)
-    local row = (tonumber(os.getenv("UNSANDBOX_ACCOUNT") or "") or 0) + 1
+    local row = Un.parse_env_account_index() + 1
     local accounts = Un.load_accounts_csv()
-    if #accounts >= row then return accounts[row][1], accounts[row][2] end
+    if row >= 1 and #accounts >= row then return accounts[row][1], accounts[row][2] end
 
     -- Tier 5: Local directory
     accounts = Un.load_accounts_csv("./accounts.csv")
-    if #accounts >= row then return accounts[row][1], accounts[row][2] end
+    if row >= 1 and #accounts >= row then return accounts[row][1], accounts[row][2] end
 
     Un.set_error("No credentials found")
     return nil, nil
@@ -1931,10 +1942,10 @@ local function credentials_csv_path()
     else
         if os.getenv("UNSANDBOX_PUBLIC_KEY") and os.getenv("UNSANDBOX_SECRET_KEY") then return nil end
         if os.getenv("UNSANDBOX_API_KEY") then return nil end
-        row = (tonumber(os.getenv("UNSANDBOX_ACCOUNT") or "") or 0) + 1
+        row = Un.parse_env_account_index() + 1
     end
     for _, path in ipairs({ home_csv or false, "./accounts.csv" }) do
-        if path and #Un.load_accounts_csv(path) >= row then return path end
+        if path and row >= 1 and #Un.load_accounts_csv(path) >= row then return path end
     end
     return nil
 end

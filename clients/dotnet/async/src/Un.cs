@@ -82,9 +82,45 @@ using var httpClient = new HttpClient(new HttpClientHandler { AllowAutoRedirect 
 
 try
 {
+    var preIdx = 0;
+    var preAccount = -1;
+    while (preIdx < args.Length)
+    {
+        var a = args[preIdx];
+        if (a == "--account")
+        {
+            if (preIdx + 1 >= args.Length)
+            {
+                Console.Error.WriteLine($"{RED}Error: --account requires a non-negative integer{RESET}");
+                return 1;
+            }
+            if (!TryParseAccountIndex(args[preIdx + 1], out var parsedAcct))
+            {
+                Console.Error.WriteLine($"{RED}Error: --account must be a non-negative integer{RESET}");
+                return 1;
+            }
+            preAccount = parsedAcct;
+            preIdx += 2;
+        }
+        else if (a.StartsWith("--account="))
+        {
+            if (!TryParseAccountIndex(a["--account=".Length..], out var parsedAcct))
+            {
+                Console.Error.WriteLine($"{RED}Error: --account must be a non-negative integer{RESET}");
+                return 1;
+            }
+            preAccount = parsedAcct;
+            preIdx += 1;
+        }
+        else
+        {
+            break;
+        }
+    }
+
     // `un paas logs ...` (portal /logs/{source}); `un logs ...` kept as an alias
-    if (args.Length >= 1 && (args[0] == "paas" || args[0] == "logs"))
-        return await CmdPaasAsync(args[0] == "paas" ? args[1..] : args);
+    if (preIdx < args.Length && (args[preIdx] == "paas" || args[preIdx] == "logs"))
+        return await CmdPaasAsync(args[preIdx] == "paas" ? args[(preIdx + 1)..] : args[preIdx..], preAccount);
 
     var parsedArgs = ParseArgs(args);
 
@@ -1799,7 +1835,16 @@ Args ParseArgs(string[] args)
         else if (arg == "--otp") result.KeyOtp = RequireArg(args, ref i, arg);
         else if (arg == "--account")
         {
-            if (!int.TryParse(RequireArg(args, ref i, arg), out var acct) || acct < 0)
+            if (!TryParseAccountIndex(RequireArg(args, ref i, arg), out var acct))
+            {
+                Console.Error.WriteLine($"{RED}Error: --account must be a non-negative integer{RESET}");
+                Environment.Exit(1);
+            }
+            result.Account = acct;
+        }
+        else if (arg.StartsWith("--account="))
+        {
+            if (!TryParseAccountIndex(arg["--account=".Length..], out var acct))
             {
                 Console.Error.WriteLine($"{RED}Error: --account must be a non-negative integer{RESET}");
                 Environment.Exit(1);
@@ -1858,7 +1903,18 @@ Args ParseArgs(string[] args)
 // un paas logs: portal GET /logs/{source}[/stream] (partner log access)
 // =============================================================================
 
-async Task<int> CmdPaasAsync(string[] rest)
+bool TryParseAccountIndex(string raw, out int value)
+{
+    value = -1;
+    if (string.IsNullOrEmpty(raw)) return false;
+    foreach (var ch in raw)
+    {
+        if (ch < '0' || ch > '9') return false;
+    }
+    return int.TryParse(raw, out value) && value >= 0;
+}
+
+async Task<int> CmdPaasAsync(string[] rest, int preAccount = -1)
 {
     if (rest.Length == 0)
     {
@@ -1872,7 +1928,7 @@ async Task<int> CmdPaasAsync(string[] rest)
     }
     string source = "all";
     string? since = null, grep = null, level = null, cliPk = null, cliSk = null, cursorFile = null;
-    int lines = 100, account = -1;
+    int lines = 100, account = preAccount;
     bool follow = false, json = false;
     for (var i = 1; i < rest.Length; i++)
     {
@@ -1880,7 +1936,29 @@ async Task<int> CmdPaasAsync(string[] rest)
         var hasNext = i + 1 < rest.Length;
         if (a == "-p" && hasNext) cliPk = rest[++i];
         else if (a == "-k" && hasNext) cliSk = rest[++i];
-        else if (a == "--account" && hasNext) account = int.TryParse(rest[++i], out var n) ? n : 0;
+        else if (a == "--account")
+        {
+            if (!hasNext)
+            {
+                Console.Error.WriteLine($"{RED}Error: --account requires a non-negative integer{RESET}");
+                return 1;
+            }
+            if (!TryParseAccountIndex(rest[++i], out var n))
+            {
+                Console.Error.WriteLine($"{RED}Error: --account must be a non-negative integer{RESET}");
+                return 1;
+            }
+            account = n;
+        }
+        else if (a.StartsWith("--account="))
+        {
+            if (!TryParseAccountIndex(a["--account=".Length..], out var n))
+            {
+                Console.Error.WriteLine($"{RED}Error: --account must be a non-negative integer{RESET}");
+                return 1;
+            }
+            account = n;
+        }
         else if (a == "--source" && hasNext) source = rest[++i];
         else if (a == "--all") source = "all";
         else if (a == "--api") source = "api";

@@ -6830,8 +6830,50 @@ fn cmd_languages(opts: &CliOptions) -> i32 {
 /// ```
 pub fn cli_main() -> i32 {
     let args: Vec<String> = env::args().collect();
-    if args.get(1).map(|a| a.as_str()) == Some("paas") {
-        return cmd_paas(&args[2..]);
+    let mut paas_idx: usize = 1;
+    let mut pre_account: Option<String> = None;
+    while paas_idx < args.len() {
+        if args[paas_idx] == "--account" {
+            let Some(raw) = args.get(paas_idx + 1) else {
+                eprintln!("Error: --account requires a non-negative integer");
+                return EXIT_INVALID_ARGS;
+            };
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) || raw.parse::<usize>().is_err() {
+                eprintln!(
+                    "Error: invalid --account '{}' (expected non-negative integer)",
+                    raw
+                );
+                return EXIT_INVALID_ARGS;
+            }
+            pre_account = Some(raw.clone());
+            paas_idx += 2;
+        } else if let Some(raw) = args[paas_idx].strip_prefix("--account=") {
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) || raw.parse::<usize>().is_err() {
+                eprintln!(
+                    "Error: invalid --account '{}' (expected non-negative integer)",
+                    raw
+                );
+                return EXIT_INVALID_ARGS;
+            }
+            pre_account = Some(raw.to_string());
+            paas_idx += 1;
+        } else {
+            break;
+        }
+    }
+    if args.get(paas_idx).map(|a| a.as_str()) == Some("paas") {
+        let paas_rest = &args[paas_idx + 1..];
+        if let Some(acct) = pre_account {
+            if paas_rest.first().map(|a| a.as_str()) == Some("logs") {
+                let mut forwarded = Vec::with_capacity(paas_rest.len() + 2);
+                forwarded.push(paas_rest[0].clone());
+                forwarded.push("--account".to_string());
+                forwarded.push(acct);
+                forwarded.extend_from_slice(&paas_rest[1..]);
+                return cmd_paas(&forwarded);
+            }
+        }
+        return cmd_paas(paas_rest);
     }
     let opts = parse_args(&args);
 

@@ -632,7 +632,7 @@ let load_csv_at path account_index =
     try
       let content = read_file path in
       let accounts = parse_accounts_csv content in
-      if account_index < List.length accounts then
+      if account_index >= 0 && account_index < List.length accounts then
         Some (List.nth accounts account_index)
       else None
     with _ -> None
@@ -683,7 +683,9 @@ let get_credentials ?public_key ?secret_key ?(account_index=0) () =
       | _ ->
         (* Priority 4: ~/.unsandbox/accounts.csv (or UNSANDBOX_ACCOUNT index) *)
         let default_index =
-          try int_of_string (String.trim (Sys.getenv "UNSANDBOX_ACCOUNT"))
+          try
+            let n = int_of_string (String.trim (Sys.getenv "UNSANDBOX_ACCOUNT")) in
+            if n >= 0 then n else 0
           with Not_found | Failure _ -> 0
         in
         match get_credentials_from_file ~account_index:default_index () with
@@ -2674,7 +2676,9 @@ let credentials_csv_path () =
   else begin
     let index =
       if !cli_account_index >= 0 then !cli_account_index
-      else (try int_of_string (String.trim (Sys.getenv "UNSANDBOX_ACCOUNT"))
+      else (try
+              let n = int_of_string (String.trim (Sys.getenv "UNSANDBOX_ACCOUNT")) in
+              if n >= 0 then n else 0
             with Not_found | Failure _ -> 0) in
     let home_csvs = match get_home_dir () with
       | Some home -> [Filename.concat home ".unsandbox/accounts.csv"]
@@ -3682,13 +3686,36 @@ let paas_command args =
     exit 1
 
 let strip_account_arg args =
+  let is_digits s =
+    String.length s > 0 &&
+    let rec check i =
+      if i >= String.length s then true
+      else (s.[i] >= '0' && s.[i] <= '9' && check (i + 1))
+    in
+    check 0
+  in
+  let set_account raw =
+    let s = String.trim raw in
+    if not (is_digits s) then begin
+      Printf.fprintf stderr "Error: --account requires a non-negative integer, got: %s\n" raw;
+      exit 1
+    end;
+    match int_of_string_opt s with
+    | Some n when n >= 0 -> cli_account_index := n
+    | _ ->
+      Printf.fprintf stderr "Error: --account requires a non-negative integer, got: %s\n" raw;
+      exit 1
+  in
   let rec aux = function
     | [] -> []
+    | ["--account"] ->
+      Printf.fprintf stderr "Error: --account requires a non-negative integer\n";
+      exit 1
     | "--account" :: n_str :: rest ->
-      (try cli_account_index := int_of_string (String.trim n_str)
-       with Failure _ ->
-         Printf.fprintf stderr "Error: --account requires an integer argument\n";
-         exit 1);
+      set_account n_str;
+      aux rest
+    | arg :: rest when String.length arg >= 10 && String.sub arg 0 10 = "--account=" ->
+      set_account (String.sub arg 10 (String.length arg - 10));
       aux rest
     | arg :: rest -> arg :: aux rest
   in

@@ -198,7 +198,9 @@ get_public_key(PublicKey) :-
         ->  true
         ;   % Try accounts.csv with UNSANDBOX_ACCOUNT or row 0
             (   getenv('UNSANDBOX_ACCOUNT', IdxStr),
-                atom_number(IdxStr, DefaultIdx)
+                atom_number(IdxStr, DefaultIdx),
+                integer(DefaultIdx),
+                DefaultIdx >= 0
             ->  true
             ;   DefaultIdx = 0
             ),
@@ -224,7 +226,9 @@ get_secret_key(SecretKey) :-
         ->  true
         ;   % Try accounts.csv with UNSANDBOX_ACCOUNT or row 0
             (   getenv('UNSANDBOX_ACCOUNT', IdxStr),
-                atom_number(IdxStr, DefaultIdx)
+                atom_number(IdxStr, DefaultIdx),
+                integer(DefaultIdx),
+                DefaultIdx >= 0
             ->  true
             ;   DefaultIdx = 0
             ),
@@ -1762,6 +1766,45 @@ normalize_network(Value, Net) :-
         halt(1)
     ).
 
+% Global --account N / --account=N at any position (preserves -s LANG CODE).
+all_digits([]).
+all_digits([C|Cs]) :-
+    C >= 48,
+    C =< 57,
+    all_digits(Cs).
+
+parse_account_index(NStr, N) :-
+    (   atom(NStr),
+        atom_codes(NStr, Codes),
+        Codes \= [],
+        all_digits(Codes),
+        atom_number(NStr, N),
+        integer(N),
+        N >= 0
+    ->  true
+    ;   format(user_error, 'Error: --account requires a non-negative integer, got: ~w~n', [NStr]),
+        halt(1)
+    ).
+
+strip_account_flag([], [], -1).
+strip_account_flag([F, L, C|T], [F, L, C|R], Acc) :-
+    memberchk(F, ['-s', '--shell']), !,
+    strip_account_flag(T, R, Acc).
+strip_account_flag(['--account'], _, _) :- !,
+    write(user_error, 'Error: --account requires a non-negative integer\n'),
+    halt(1).
+strip_account_flag(['--account', NStr|T], R, Acc) :- !,
+    parse_account_index(NStr, N1),
+    strip_account_flag(T, R, N2),
+    (   N2 >= 0 -> Acc = N2 ; Acc = N1 ).
+strip_account_flag([Arg|T], R, Acc) :-
+    atom(Arg), atom_concat('--account=', NStr, Arg), !,
+    parse_account_index(NStr, N1),
+    strip_account_flag(T, R, N2),
+    (   N2 >= 0 -> Acc = N2 ; Acc = N1 ).
+strip_account_flag([A|T], [A|R], Acc) :-
+    strip_account_flag(T, R, Acc).
+
 % Main program
 main(Argv) :-
     % Initialize account_index global to -1 (not set)
@@ -1769,16 +1812,9 @@ main(Argv) :-
     api_base(ApiBase),
     setenv('UN_API', ApiBase),
 
-    % Parse --account N global flag if present
-    (   Argv = ['--account', NStr|AfterAccount]
-    ->  (   atom_number(NStr, N), integer(N)
-        ->  nb_setval(account_index, N),
-            ActualArgv0 = AfterAccount
-        ;   write(user_error, 'Error: --account requires an integer argument\n'),
-            halt(1)
-        )
-    ;   ActualArgv0 = Argv
-    ),
+    % Parse --account N / --account=N global flag at any position
+    strip_account_flag(Argv, ActualArgv0, AccountIdx),
+    nb_setval(account_index, AccountIdx),
 
     % Parse --os OS / --os=OS global flag; our bash flows read it as UN_OS
     parse_os_flag(ActualArgv0, ActualArgv1, TargetOs),

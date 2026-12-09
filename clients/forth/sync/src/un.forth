@@ -162,6 +162,25 @@
 variable account-index
 -1 account-index !
 
+: account-invalid ( addr len -- )
+    s\" Error: --account requires a non-negative integer, got: " stderr write-file drop
+    stderr write-line drop
+    1 (bye)
+;
+
+\ Parse non-empty ASCII digits '0'..'9' as a non-negative integer; exits on invalid
+: parse-account-index ( addr len -- n )
+    dup 0= over 9 > or if account-invalid then
+    2dup over + swap ?do
+        i c@ [char] 0 [char] 9 1+ within 0= if
+            unloop account-invalid
+        then
+    loop
+    0 -rot over + swap ?do
+        i c@ [char] 0 - swap 10 * +
+    loop
+;
+
 \ Argument shift: 0 normally, 2 when --account N is prepended
 variable arg-shift
 0 arg-shift !
@@ -3193,18 +3212,21 @@ variable rot-len
         last-rc @ (bye)
     then
 
-    \ Global options before our subcommand: --account N, --os OS, --os=OS
+    \ Global options before our subcommand: --account N, --account=N, --os OS, --os=OS
     \ (consumed with shift-args, so handlers see our subcommand at arg 1)
     begin
         argc @ 2 < if false else
         1 arg 2dup s\" --account" compare 0= if
             2drop
             argc @ 3 < if
-                s\" Error: --account requires a numeric argument" type cr
+                s\" Error: --account requires a non-negative integer" stderr write-line drop
                 1 (bye)
             then
-            2 arg s>number drop account-index !
+            2 arg parse-account-index account-index !
             shift-args shift-args true
+        else 2dup 10 min s\" --account=" compare 0= if
+            10 /string parse-account-index account-index !
+            shift-args true
         else 2dup s\" --os" compare 0= if
             2drop
             argc @ 3 < if
@@ -3223,7 +3245,7 @@ variable rot-len
             shift-args shift-args true
         else
             2drop false
-        then then then then then
+        then then then then then then
     0= until
 
     sargc 2 < if

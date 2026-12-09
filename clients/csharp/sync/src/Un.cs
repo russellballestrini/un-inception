@@ -111,15 +111,64 @@ class Un
         {".ps1", "powershell"}
     };
 
+    static bool TryParseAccountIndex(string raw, out int value)
+    {
+        value = -1;
+        if (string.IsNullOrEmpty(raw)) return false;
+        for (int idx = 0; idx < raw.Length; idx++)
+        {
+            if (raw[idx] < '0' || raw[idx] > '9') return false;
+        }
+        return int.TryParse(raw, out value) && value >= 0;
+    }
+
     static void Main(string[] args)
     {
         try
         {
-            if (args.Length >= 1 && args[0] == "paas")
+            int preIdx = 0;
+            int preAccount = -1;
+            while (preIdx < args.Length)
             {
-                var rest = new string[args.Length - 1];
-                Array.Copy(args, 1, rest, 0, rest.Length);
-                Environment.Exit(CmdPaas(rest));
+                string a = args[preIdx];
+                if (a == "--account")
+                {
+                    if (preIdx + 1 >= args.Length)
+                    {
+                        Console.Error.WriteLine($"{RED}Error: --account requires a non-negative integer{RESET}");
+                        Environment.Exit(1);
+                    }
+                    int parsedAcct;
+                    if (!TryParseAccountIndex(args[preIdx + 1], out parsedAcct))
+                    {
+                        Console.Error.WriteLine($"{RED}Error: --account must be a non-negative integer{RESET}");
+                        Environment.Exit(1);
+                    }
+                    preAccount = parsedAcct;
+                    preIdx += 2;
+                }
+                else if (a.StartsWith("--account="))
+                {
+                    int parsedAcct;
+                    if (!TryParseAccountIndex(a.Substring("--account=".Length), out parsedAcct))
+                    {
+                        Console.Error.WriteLine($"{RED}Error: --account must be a non-negative integer{RESET}");
+                        Environment.Exit(1);
+                    }
+                    preAccount = parsedAcct;
+                    preIdx += 1;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            if (preIdx < args.Length && args[preIdx] == "paas")
+            {
+                var rest = new string[args.Length - preIdx - 1];
+                Array.Copy(args, preIdx + 1, rest, 0, rest.Length);
+                Environment.Exit(CmdPaas(rest, preAccount));
             }
 
             var parsedArgs = ParseArgs(args);
@@ -2711,7 +2760,17 @@ class Un
             {
                 string rawAcct = RequireArg(args, ref i, arg);
                 int parsedAcct;
-                if (!int.TryParse(rawAcct, out parsedAcct) || parsedAcct < 0)
+                if (!TryParseAccountIndex(rawAcct, out parsedAcct))
+                {
+                    Console.Error.WriteLine($"{RED}Error: --account must be a non-negative integer{RESET}");
+                    Environment.Exit(1);
+                }
+                result.Account = parsedAcct;
+            }
+            else if (arg.StartsWith("--account="))
+            {
+                int parsedAcct;
+                if (!TryParseAccountIndex(arg.Substring("--account=".Length), out parsedAcct))
                 {
                     Console.Error.WriteLine($"{RED}Error: --account must be a non-negative integer{RESET}");
                     Environment.Exit(1);
@@ -2846,7 +2905,7 @@ Options:
 
 Requires a partner API key with log access enabled.";
 
-    static int CmdPaas(string[] rest)
+    static int CmdPaas(string[] rest, int preAccount = -1)
     {
         if (rest.Length == 0)
         {
@@ -2861,7 +2920,7 @@ Requires a partner API key with log access enabled.";
         }
         string source = "all";
         string since = null, grep = null, level = null, cliPk = null, cliSk = null, cursorFile = null;
-        int lines = 100, account = -1;
+        int lines = 100, account = preAccount;
         bool follow = false, json = false;
         for (int i = 1; i < rest.Length; i++)
         {
@@ -2869,7 +2928,31 @@ Requires a partner API key with log access enabled.";
             bool hasNext = i + 1 < rest.Length;
             if (a == "-p" && hasNext) cliPk = rest[++i];
             else if (a == "-k" && hasNext) cliSk = rest[++i];
-            else if (a == "--account" && hasNext) account = int.TryParse(rest[++i], out int n) ? n : 0;
+            else if (a == "--account")
+            {
+                if (!hasNext)
+                {
+                    Console.Error.WriteLine($"{RED}Error: --account requires a non-negative integer{RESET}");
+                    return 1;
+                }
+                int parsedAcct;
+                if (!TryParseAccountIndex(rest[++i], out parsedAcct))
+                {
+                    Console.Error.WriteLine($"{RED}Error: --account must be a non-negative integer{RESET}");
+                    return 1;
+                }
+                account = parsedAcct;
+            }
+            else if (a.StartsWith("--account="))
+            {
+                int parsedAcct;
+                if (!TryParseAccountIndex(a.Substring("--account=".Length), out parsedAcct))
+                {
+                    Console.Error.WriteLine($"{RED}Error: --account must be a non-negative integer{RESET}");
+                    return 1;
+                }
+                account = parsedAcct;
+            }
             else if (a == "--source" && hasNext) source = rest[++i];
             else if (a == "--all") source = "all";
             else if (a == "--api") source = "api";

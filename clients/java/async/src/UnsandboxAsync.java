@@ -3790,8 +3790,25 @@ public class UnsandboxAsync {
         return Math.max(1, Math.min(10000, n));
     }
 
+    private static int parseAccountIndex(String raw) {
+        if (raw == null || raw.isEmpty()) return -1;
+        for (int idx = 0; idx < raw.length(); idx++) {
+            char c = raw.charAt(idx);
+            if (c < '0' || c > '9') return -1;
+        }
+        try {
+            return Integer.parseInt(raw);
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
     /** `un paas <command>`: currently `logs`. Returns the exit code. */
     static int cmdPaas(String[] args) {
+        return cmdPaas(args, -1);
+    }
+
+    static int cmdPaas(String[] args, int preAccount) {
         if (args.length < 2) {
             System.err.print("Usage: un paas <command> [options]\n\nCommands:\n  logs    Fetch or stream production logs\n\nRun 'un paas <command> -h' for help on a specific command.\n");
             return 1;
@@ -3802,7 +3819,7 @@ public class UnsandboxAsync {
             return 1;
         }
         String source = "all", since = null, grep = null, level = null, pk = null, sk = null;
-        int lines = 100, account = -1;
+        int lines = 100, account = preAccount;
         boolean follow = false, json = false;
         Path cursorFile = null;
         for (int i = 2; i < args.length; i++) {
@@ -3810,7 +3827,26 @@ public class UnsandboxAsync {
             boolean more = i + 1 < args.length;
             if (a.equals("-p") && more) pk = args[++i];
             else if (a.equals("-k") && more) sk = args[++i];
-            else if (a.equals("--account") && more) { try { account = Integer.parseInt(args[++i]); } catch (NumberFormatException e) { account = -1; } }
+            else if (a.equals("--account")) {
+                if (!more) {
+                    System.err.println("Error: --account requires a non-negative integer argument");
+                    return 1;
+                }
+                int parsed = parseAccountIndex(args[++i]);
+                if (parsed < 0) {
+                    System.err.println("Error: --account requires a non-negative integer argument");
+                    return 1;
+                }
+                account = parsed;
+            }
+            else if (a.startsWith("--account=")) {
+                int parsed = parseAccountIndex(a.substring("--account=".length()));
+                if (parsed < 0) {
+                    System.err.println("Error: --account requires a non-negative integer argument");
+                    return 1;
+                }
+                account = parsed;
+            }
             else if (a.equals("--source") && more) source = args[++i];
             else if (a.equals("--all")) source = "all";
             else if (a.equals("--api")) source = "api";
@@ -3930,9 +3966,38 @@ public class UnsandboxAsync {
             System.exit(0);
         }
 
+        int preIdx = 0;
+        int preAccount = -1;
+        while (preIdx < args.length) {
+            String a = args[preIdx];
+            if (a.equals("--account")) {
+                if (preIdx + 1 >= args.length) {
+                    System.err.println("Error: --account requires a non-negative integer argument");
+                    System.exit(2);
+                }
+                int parsed = parseAccountIndex(args[preIdx + 1]);
+                if (parsed < 0) {
+                    System.err.println("Error: --account requires a non-negative integer argument");
+                    System.exit(2);
+                }
+                preAccount = parsed;
+                preIdx += 2;
+            } else if (a.startsWith("--account=")) {
+                int parsed = parseAccountIndex(a.substring("--account=".length()));
+                if (parsed < 0) {
+                    System.err.println("Error: --account requires a non-negative integer argument");
+                    System.exit(2);
+                }
+                preAccount = parsed;
+                preIdx += 1;
+            } else {
+                break;
+            }
+        }
+
         // paas has its own flags (-n, -l, -f mean lines/level/follow there)
-        if (args[0].equals("paas")) {
-            int rc = cmdPaas(args);
+        if (preIdx < args.length && args[preIdx].equals("paas")) {
+            int rc = cmdPaas(Arrays.copyOfRange(args, preIdx, args.length), preAccount);
             shutdown();
             System.exit(rc);
         }
@@ -3976,15 +4041,17 @@ public class UnsandboxAsync {
                 i++;
             } else if (arg.equals("--account")) {
                 if (i + 1 >= args.length) {
-                    System.err.println("Error: --account requires an argument");
+                    System.err.println("Error: --account requires a non-negative integer argument");
                     System.exit(2);
                 }
-                try {
-                    accountIndex = Integer.parseInt(args[++i]);
-                } catch (NumberFormatException e) {
-                    System.err.println("Error: --account requires an integer argument");
+                accountIndex = parseAccountIndex(args[++i]);
+                if (accountIndex < 0) {
+                    System.err.println("Error: --account requires a non-negative integer argument");
                     System.exit(2);
                 }
+                i++;
+            } else if (arg.startsWith("--account=")) {
+                accountIndex = parseAccountIndex(arg.substring("--account=".length()));
                 if (accountIndex < 0) {
                     System.err.println("Error: --account requires a non-negative integer argument");
                     System.exit(2);

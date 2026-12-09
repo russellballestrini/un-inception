@@ -88,6 +88,9 @@ const LANGUAGES_CACHE_TTL = 3600
 # Target OS from the global --os flag: nothing = API default (linux)
 const TARGET_OS = Ref{Union{String,Nothing}}(nothing)
 
+# Account index from the global --account flag: -1 = unset
+const CLI_ACCOUNT_INDEX = Ref{Int}(-1)
+
 """
     normalize_os(value) -> String
 
@@ -239,16 +242,38 @@ function load_accounts_csv(path::String)::Vector{Tuple{String,String}}
     return accounts
 end
 
+function parse_env_account_index()::Int
+    raw = strip(get(ENV, "UNSANDBOX_ACCOUNT", ""))
+    isempty(raw) && return 0
+    occursin(r"^[0-9]+$", raw) || return 0
+    parsed = tryparse(Int, raw)
+    return (parsed !== nothing && parsed >= 0) ? parsed : 0
+end
+
+function parse_cli_account_index(raw::AbstractString)::Int
+    if !occursin(r"^[0-9]+$", raw)
+        println(stderr, "$(RED)Error: --account requires a non-negative integer, got: $raw$(RESET)")
+        exit(1)
+    end
+    parsed = tryparse(Int, raw)
+    if parsed === nothing || parsed < 0
+        println(stderr, "$(RED)Error: --account requires a non-negative integer, got: $raw$(RESET)")
+        exit(1)
+    end
+    return parsed
+end
+
 function get_credentials(; account_index::Int=-1)::Tuple{String,String}
+    effective_idx = account_index >= 0 ? account_index : CLI_ACCOUNT_INDEX[]
     # Priority 2: --account N => accounts.csv row N (bypasses env vars)
-    if account_index >= 0
+    if effective_idx >= 0
         for path in [joinpath(homedir(), ".unsandbox", "accounts.csv"), "accounts.csv"]
             accts = load_accounts_csv(path)
-            if account_index < length(accts)
-                return accts[account_index + 1]
+            if 0 <= effective_idx && effective_idx < length(accts)
+                return accts[effective_idx + 1]
             end
         end
-        println(stderr, "$(RED)Error: No account at index $account_index in accounts.csv$(RESET)")
+        println(stderr, "$(RED)Error: No account at index $effective_idx in accounts.csv$(RESET)")
         exit(1)
     end
 
@@ -260,11 +285,10 @@ function get_credentials(; account_index::Int=-1)::Tuple{String,String}
     end
 
     # Priority 4: ~/.unsandbox/accounts.csv row 0 (or UNSANDBOX_ACCOUNT env)
-    default_idx = tryparse(Int, get(ENV, "UNSANDBOX_ACCOUNT", "0"))
-    default_idx = something(default_idx, 0)
+    default_idx = parse_env_account_index()
     for path in [joinpath(homedir(), ".unsandbox", "accounts.csv"), "accounts.csv"]
         accts = load_accounts_csv(path)
-        if default_idx < length(accts)
+        if 0 <= default_idx && default_idx < length(accts)
             return accts[default_idx + 1]
         end
     end
@@ -1433,15 +1457,16 @@ function credentials_csv_path(args_key, account_index::Int)
     if args_key !== nothing && !isempty(string(args_key)) && !isempty(get(ENV, "UNSANDBOX_SECRET_KEY", ""))
         return nothing
     end
-    idx = account_index
+    idx = account_index >= 0 ? account_index : CLI_ACCOUNT_INDEX[]
     if idx < 0
         if !isempty(get(ENV, "UNSANDBOX_PUBLIC_KEY", "")) && !isempty(get(ENV, "UNSANDBOX_SECRET_KEY", ""))
             return nothing
         end
-        idx = something(tryparse(Int, get(ENV, "UNSANDBOX_ACCOUNT", "0")), 0)
+        idx = parse_env_account_index()
     end
     for path in [joinpath(homedir(), ".unsandbox", "accounts.csv"), "accounts.csv"]
-        if idx < length(load_accounts_csv(path))
+        accts = load_accounts_csv(path)
+        if 0 <= idx && idx < length(accts)
             return path
         end
     end
@@ -1719,10 +1744,39 @@ function take_os_flag(argv::Vector{String})::Vector{String}
     return rest
 end
 
+# Strip --account N / --account=N from argv before subcommand dispatch (including paas),
+# validating strictly as a non-negative integer and recording CLI_ACCOUNT_INDEX.
+function take_account_flag(argv::Vector{String})::Vector{String}
+    rest = String[]
+    i = 1
+    while i <= length(argv)
+        arg = argv[i]
+        if arg == "--"
+            append!(rest, argv[i:end])
+            break
+        elseif arg == "--account"
+            if i + 1 > length(argv)
+                println(stderr, "$(RED)Error: --account requires a non-negative integer$(RESET)")
+                exit(1)
+            end
+            CLI_ACCOUNT_INDEX[] = parse_cli_account_index(argv[i + 1])
+            i += 2
+        elseif startswith(arg, "--account=")
+            val = arg[length("--account=") + 1:end]
+            CLI_ACCOUNT_INDEX[] = parse_cli_account_index(val)
+            i += 1
+        else
+            push!(rest, arg)
+            i += 1
+        end
+    end
+    return rest
+end
+
 function main()
-    argv = take_os_flag(collect(String, ARGS))
+    argv = take_os_flag(take_account_flag(collect(String, ARGS)))
     if !isempty(argv) && argv[1] == "paas"
-        exit(cmd_paas(argv[2:end]))
+        exit(cmd_paas(argv[2:end]; account_index=CLI_ACCOUNT_INDEX[]))
     end
     s = ArgParseSettings(description="Unsandbox CLI - Execute code in secure sandboxes")
 
@@ -3729,7 +3783,7 @@ Options:
 
 Requires a partner API key with log access enabled."""
 
-function cmd_paas(argv)::Int
+function cmd_paas(argv; account_index::Int=-1)::Int
     if isempty(argv)
         println(stderr, "Usage: un.jl paas <command> [options]\n\nCommands:\n  logs    Fetch or stream production logs")
         return 1
@@ -3739,7 +3793,7 @@ function cmd_paas(argv)::Int
         return 1
     end
     source = "all"; lines = 100; since = nothing; grep = nothing; level = nothing
-    follow = false; json_output = false; pk = nothing; sk = nothing; account = -1
+    follow = false; json_output = false; pk = nothing; sk = nothing; account = account_index
     cursor_file = nothing
     i = 2
     while i <= length(argv)
@@ -3755,6 +3809,15 @@ function cmd_paas(argv)::Int
         elseif opt == "--json"; json_output = true
         elseif startswith(opt, "--cursor-file=")
             cursor_file = opt[length("--cursor-file=") + 1:end]
+        elseif startswith(opt, "--account=")
+            account = parse_cli_account_index(opt[length("--account=") + 1:end])
+        elseif opt == "--account"
+            if val === nothing
+                println(stderr, "$(RED)Error: --account requires a non-negative integer$(RESET)")
+                exit(1)
+            end
+            account = parse_cli_account_index(val)
+            i += 1
         elseif val === nothing
         elseif opt == "--pool"; source = "pool/$val"; i += 1
         elseif opt == "--source"; source = val; i += 1
@@ -3765,7 +3828,6 @@ function cmd_paas(argv)::Int
         elseif opt in ("--level", "-l"); level = val; i += 1
         elseif opt == "-p"; pk = val; i += 1
         elseif opt == "-k"; sk = val; i += 1
-        elseif opt == "--account"; account = something(tryparse(Int, val), -1); i += 1
         elseif opt == "--cursor-file"; cursor_file = val; i += 1
         end
         i += 1

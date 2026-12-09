@@ -3149,8 +3149,42 @@ HELP;
     public function cliMain(array $argv): void {
         $script = array_shift($argv);
 
-        if (($argv[0] ?? null) === 'paas') {
-            exit($this->cliPaas(array_slice($argv, 1)));
+        $paasIdx = 0;
+        $preAccount = null;
+        $argc = count($argv);
+        while ($paasIdx < $argc) {
+            $tok = $argv[$paasIdx];
+            if ($tok === '--account') {
+                if ($paasIdx + 1 >= $argc) {
+                    fwrite(STDERR, "Error: --account requires a non-negative integer\n");
+                    exit(1);
+                }
+                $raw = (string)$argv[$paasIdx + 1];
+                if (!preg_match('/^\d+$/', $raw)) {
+                    fwrite(STDERR, "Error: invalid --account '{$raw}' (expected non-negative integer)\n");
+                    exit(1);
+                }
+                $preAccount = $raw;
+                $paasIdx += 2;
+            } elseif (strncmp($tok, '--account=', 10) === 0) {
+                $raw = substr($tok, 10);
+                if (!preg_match('/^\d+$/', $raw)) {
+                    fwrite(STDERR, "Error: invalid --account '{$raw}' (expected non-negative integer)\n");
+                    exit(1);
+                }
+                $preAccount = $raw;
+                $paasIdx += 1;
+            } else {
+                break;
+            }
+        }
+
+        if (($argv[$paasIdx] ?? null) === 'paas') {
+            $paasRest = array_slice($argv, $paasIdx + 1);
+            if ($preAccount !== null && ($paasRest[0] ?? null) === 'logs') {
+                $paasRest = array_merge([$paasRest[0], '--account', $preAccount], array_slice($paasRest, 1));
+            }
+            exit($this->cliPaas($paasRest));
         }
 
         if (empty($argv)) {

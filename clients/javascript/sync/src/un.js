@@ -4677,8 +4677,40 @@ async function paasLogsFollow(source, grep, level, publicKey, secretKey) {
 async function cliMain() {
   const args = process.argv.slice(2);
 
-  if (args[0] === 'paas') {
-    process.exitCode = await paasCommand(args.slice(1));
+  let paasIdx = 0;
+  let preAccount = null;
+  while (paasIdx < args.length) {
+    if (args[paasIdx] === '--account') {
+      if (paasIdx + 1 >= args.length) {
+        console.error('Error: --account requires a non-negative integer');
+        process.exit(1);
+      }
+      const raw = args[paasIdx + 1];
+      if (!/^\d+$/.test(raw)) {
+        console.error(`Error: invalid --account '${raw}' (expected non-negative integer)`);
+        process.exit(1);
+      }
+      preAccount = raw;
+      paasIdx += 2;
+    } else if (args[paasIdx].startsWith('--account=')) {
+      const raw = args[paasIdx].slice('--account='.length);
+      if (!/^\d+$/.test(raw)) {
+        console.error(`Error: invalid --account '${raw}' (expected non-negative integer)`);
+        process.exit(1);
+      }
+      preAccount = raw;
+      paasIdx += 1;
+    } else {
+      break;
+    }
+  }
+
+  if (args[paasIdx] === 'paas') {
+    const paasRest = args.slice(paasIdx + 1);
+    const paasArgs = (preAccount !== null && paasRest[0] === 'logs')
+      ? [paasRest[0], '--account', preAccount, ...paasRest.slice(1)]
+      : paasRest;
+    process.exitCode = await paasCommand(paasArgs);
     return;
   }
 

@@ -3754,14 +3754,46 @@ func handleLanguagesCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws 
 struct UnCLI {
     static func main() {
         let argv = CommandLine.arguments
-        if argv.count >= 2 && (argv[1] == "paas" || argv[1] == "logs") {
+        var paasIdx = 1
+        var preAccount: String? = nil
+        while paasIdx < argv.count {
+            let tok = argv[paasIdx]
+            if tok == "--account" {
+                guard paasIdx + 1 < argv.count else {
+                    fputs("Error: --account requires a non-negative integer\n", stderr)
+                    exit(1)
+                }
+                let raw = argv[paasIdx + 1]
+                guard !raw.isEmpty, raw.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }), let parsedAcct = Int(raw), parsedAcct >= 0 else {
+                    fputs("Error: invalid --account '\(raw)' (expected non-negative integer)\n", stderr)
+                    exit(1)
+                }
+                preAccount = String(parsedAcct)
+                paasIdx += 2
+            } else if tok.hasPrefix("--account=") {
+                let raw = String(tok.dropFirst("--account=".count))
+                guard !raw.isEmpty, raw.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }), let parsedAcct = Int(raw), parsedAcct >= 0 else {
+                    fputs("Error: invalid --account '\(raw)' (expected non-negative integer)\n", stderr)
+                    exit(1)
+                }
+                preAccount = String(parsedAcct)
+                paasIdx += 1
+            } else {
+                break
+            }
+        }
+        if paasIdx < argv.count && (argv[paasIdx] == "paas" || argv[paasIdx] == "logs") {
             // `un paas logs ...` (and the older top-level `un logs ...` alias)
-            let rest = argv[1] == "paas" ? Array(argv.dropFirst(2)) : ["logs"] + Array(argv.dropFirst(2))
+            let rest = argv[paasIdx] == "paas" ? Array(argv.dropFirst(paasIdx + 1)) : ["logs"] + Array(argv.dropFirst(paasIdx + 1))
             guard rest.first == "logs" else {
                 fputs("Usage: un paas <command> [options]\n\nCommands:\n  logs    Fetch or stream production logs\n", stderr)
                 exit(1)
             }
-            let o = parsePaasLogsArgs(Array(rest.dropFirst()))
+            var logsArgs = Array(rest.dropFirst())
+            if let acct = preAccount {
+                logsArgs = ["--account", acct] + logsArgs
+            }
+            let o = parsePaasLogsArgs(logsArgs)
             if o.help { printPaasLogsHelp(); exit(0) }
             do {
                 let (pk, sk) = try resolveCredentials(publicKey: o.publicKey, secretKey: o.secretKey, accountIndex: o.account)

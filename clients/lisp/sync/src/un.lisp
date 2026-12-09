@@ -685,7 +685,7 @@
                                     (string-trim '(#\Space #\Tab) (subseq trimmed (1+ comma-pos) end-pos)))
                               rows))))))
           (let ((rows (nreverse rows)))
-            (when (< index (length rows))
+            (when (and (>= index 0) (< index (length rows)))
               (nth index rows)))))
       (error () nil))))
 
@@ -710,7 +710,10 @@
       (t
        (let* ((acc-env (uiop:getenv "UNSANDBOX_ACCOUNT"))
               (row-idx (if acc-env
-                           (handler-case (parse-integer acc-env) (error () 0))
+                           (handler-case
+                               (let ((n (parse-integer acc-env :junk-allowed nil)))
+                                 (if (>= n 0) n 0))
+                             (error () 0))
                            0))
               (result (or (and home-csv (load-accounts-csv home-csv row-idx))
                           (load-accounts-csv "./accounts.csv" row-idx))))
@@ -1179,8 +1182,14 @@
         ((not (null *account-index*)) (find-csv *account-index*))
         ((and (uiop:getenv "UNSANDBOX_PUBLIC_KEY") (uiop:getenv "UNSANDBOX_SECRET_KEY")) nil)
         ((uiop:getenv "UNSANDBOX_API_KEY") nil)
-        (t (let ((acc-env (uiop:getenv "UNSANDBOX_ACCOUNT")))
-             (find-csv (if acc-env (handler-case (parse-integer acc-env) (error () 0)) 0))))))))
+        (t (let* ((acc-env (uiop:getenv "UNSANDBOX_ACCOUNT"))
+                  (row-idx (if acc-env
+                               (handler-case
+                                   (let ((n (parse-integer acc-env :junk-allowed nil)))
+                                     (if (>= n 0) n 0))
+                                 (error () 0))
+                               0)))
+             (find-csv row-idx)))))))
 
 (defvar *private-file-random-state* (make-random-state t))
 
@@ -2230,21 +2239,35 @@
                     do (format t "~a~%" (subseq array-content (1+ start) end))))
             (format t "")))))
 
+(defun parse-account-index-strict (raw)
+  "Parse RAW as a non-negative integer for --account; quit 1 on invalid."
+  (let* ((trimmed (string-trim '(#\Space #\Tab) raw))
+         (parsed (handler-case (parse-integer raw :junk-allowed nil) (error () nil))))
+    (when (or (null parsed) (< parsed 0) (and (> (length trimmed) 0) (char= (char trimmed 0) #\-)))
+      (format *error-output* "Error: --account requires a non-negative integer, got: ~a~%" raw)
+      (uiop:quit 1))
+    parsed))
+
 (defun strip-account-flag (args)
-  "Remove --account N from args, set *account-index* as side-effect. Returns filtered args."
+  "Remove --account N / --account=N from args, set *account-index* as side-effect. Returns filtered args."
   (let ((result nil)
         (i 0)
         (vec (coerce args 'vector)))
     (loop while (< i (length vec)) do
-      (cond
-        ((string= (aref vec i) "--account")
-         (when (< (+ i 1) (length vec))
-           (setf *account-index*
-                 (handler-case (parse-integer (aref vec (+ i 1))) (error () nil))))
-         (incf i 2))
-        (t
-         (push (aref vec i) result)
-         (incf i))))
+      (let ((arg (aref vec i)))
+        (cond
+          ((string= arg "--account")
+           (when (>= (+ i 1) (length vec))
+             (format *error-output* "Error: --account requires a non-negative integer~%")
+             (uiop:quit 1))
+           (setf *account-index* (parse-account-index-strict (aref vec (+ i 1))))
+           (incf i 2))
+          ((and (>= (length arg) 10) (string= (subseq arg 0 10) "--account="))
+           (setf *account-index* (parse-account-index-strict (subseq arg 10)))
+           (incf i))
+          (t
+           (push arg result)
+           (incf i)))))
     (nreverse result)))
 
 (defun strip-os-flag (args)
