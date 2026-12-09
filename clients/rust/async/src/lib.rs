@@ -4220,6 +4220,8 @@ struct CliOptions {
     output_dir: Option<String>,    // -o, --output
     public_key: Option<String>,    // -p, --public-key
     secret_key: Option<String>,    // -k, --secret-key
+    account_index: Option<usize>,  // --account N
+    account_error: Option<String>, // --account error to report
     network: Option<String>,       // -n, --network
     os: Option<String>,            // --os (normalized)
     os_error: Option<String>,      // --os error to report
@@ -4229,6 +4231,7 @@ struct CliOptions {
     key_rotate: bool,              // key --rotate
     key_buy_credit: bool,          // key --buy-credit
     key_otp: Option<String>,       // key --rotate --otp CODE
+    languages_json: bool,          // languages --json
     help: bool,                    // -h, --help
 
     // Command and positional args
@@ -4313,6 +4316,7 @@ USAGE:
     un key                               Check API key
     un key --rotate [--otp CODE]         Rotate API secret (sudo OTP)
     un key --buy-credit                  Buy credit in browser
+    un languages [--json]                List available languages
     un paas logs [OPTIONS]               Fetch or stream PaaS logs (un paas logs -h)
 
 GLOBAL OPTIONS:
@@ -4324,6 +4328,7 @@ GLOBAL OPTIONS:
     -o, --output DIR       Output directory for artifacts
     -p, --public-key KEY   API public key
     -k, --secret-key KEY   API secret key
+    --account N            Select account row N from accounts.csv (overrides env vars)
     -n, --network MODE     Network mode: zerotrust or semitrusted
     --os OS                Target OS: linux (default) or freebsd (execute, session, service)
     -v, --vcpu N           vCPU count (1-8)
@@ -4524,6 +4529,44 @@ fn parse_args(args: &[String]) -> CliOptions {
                 } else {
                     i += 1;
                 }
+            }
+            "--account" => {
+                if i + 1 < args.len() {
+                    let raw = &args[i + 1];
+                    match raw.parse::<usize>() {
+                        Ok(n) => {
+                            opts.account_index = Some(n);
+                            opts.account_error = None;
+                        }
+                        Err(_) => {
+                            opts.account_error = Some(format!(
+                                "invalid --account '{}' (expected non-negative integer)",
+                                raw
+                            ));
+                        }
+                    }
+                    i += 2;
+                } else {
+                    opts.account_error =
+                        Some("--account requires a non-negative integer".to_string());
+                    i += 1;
+                }
+            }
+            s if s.starts_with("--account=") => {
+                let raw = &s["--account=".len()..];
+                match raw.parse::<usize>() {
+                    Ok(n) => {
+                        opts.account_index = Some(n);
+                        opts.account_error = None;
+                    }
+                    Err(_) => {
+                        opts.account_error = Some(format!(
+                            "invalid --account '{}' (expected non-negative integer)",
+                            raw
+                        ));
+                    }
+                }
+                i += 1;
             }
             "--os" => {
                 if i + 1 < args.len() {
@@ -4829,6 +4872,10 @@ fn parse_args(args: &[String]) -> CliOptions {
                 opts.image_filter = Some(arg[2..].to_string());
                 i += 1;
             }
+            "--json" => {
+                opts.languages_json = true;
+                i += 1;
+            }
             "--publish" => {
                 if i + 1 < args.len() {
                     opts.image_publish = Some(args[i + 1].clone());
@@ -4895,7 +4942,8 @@ fn parse_args(args: &[String]) -> CliOptions {
                 // Positional argument or subcommand
                 if opts.command.is_none() && !arg.starts_with('-') {
                     match arg.as_str() {
-                        "session" | "service" | "snapshot" | "image" | "key" | "env" => {
+                        "session" | "service" | "snapshot" | "image" | "key" | "env"
+                        | "languages" => {
                             if opts.command.is_some() {
                                 opts.subcommand = Some(arg.clone());
                             } else {
@@ -4918,9 +4966,10 @@ fn parse_args(args: &[String]) -> CliOptions {
 }
 
 fn get_credentials(opts: &CliOptions) -> Result<Credentials> {
-    resolve_credentials(
+    resolve_credentials_account(
         opts.public_key.as_deref(),
         opts.secret_key.as_deref(),
+        opts.account_index,
     )
 }
 
@@ -6389,15 +6438,20 @@ fn credentials_csv_path(opts: &CliOptions) -> Option<PathBuf> {
     {
         return None;
     }
-    let env_pk = env::var("UNSANDBOX_PUBLIC_KEY").unwrap_or_default();
-    let env_sk = env::var("UNSANDBOX_SECRET_KEY").unwrap_or_default();
-    if !env_pk.is_empty() && !env_sk.is_empty() {
-        return None;
-    }
-    let index: usize = env::var("UNSANDBOX_ACCOUNT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let index: usize = match opts.account_index {
+        Some(idx) => idx,
+        None => {
+            let env_pk = env::var("UNSANDBOX_PUBLIC_KEY").unwrap_or_default();
+            let env_sk = env::var("UNSANDBOX_SECRET_KEY").unwrap_or_default();
+            if !env_pk.is_empty() && !env_sk.is_empty() {
+                return None;
+            }
+            env::var("UNSANDBOX_ACCOUNT")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0)
+        }
+    };
     let mut candidates = Vec::new();
     if let Some(dir) = get_unsandbox_dir() {
         candidates.push(dir.join("accounts.csv"));
@@ -6599,6 +6653,36 @@ async fn cmd_key_rotate(opts: &CliOptions, creds: &Credentials) -> i32 {
     EXIT_SUCCESS
 }
 
+async fn cmd_languages(opts: &CliOptions) -> i32 {
+    let creds = match get_credentials(opts) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            return EXIT_AUTH_ERROR;
+        }
+    };
+
+    match get_languages(&creds).await {
+        Ok(languages) => {
+            if opts.languages_json {
+                // Output as JSON array
+                let json = serde_json::to_string(&languages).unwrap_or_else(|_| "[]".to_string());
+                println!("{}", json);
+            } else {
+                // Output one language per line
+                for lang in &languages {
+                    println!("{}", lang);
+                }
+            }
+            EXIT_SUCCESS
+        }
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            EXIT_API_ERROR
+        }
+    }
+}
+
 async fn cli_main_async() -> i32 {
     let args: Vec<String> = env::args().collect();
     if args.get(1).map(|a| a.as_str()) == Some("paas") {
@@ -6625,6 +6709,11 @@ async fn cli_main_async() -> i32 {
         return EXIT_INVALID_ARGS;
     }
 
+    if let Some(ref err) = opts.account_error {
+        eprintln!("Error: {}", err);
+        return EXIT_INVALID_ARGS;
+    }
+
     // Dispatch based on command
     match opts.command.as_deref() {
         Some("session") => cmd_session(&opts).await,
@@ -6632,6 +6721,7 @@ async fn cli_main_async() -> i32 {
         Some("snapshot") => cmd_snapshot(&opts).await,
         Some("image") => cmd_image(&opts).await,
         Some("key") => cmd_key(&opts).await,
+        Some("languages") => cmd_languages(&opts).await,
         None => {
             // Default: execute code
             if opts.positional.is_empty() && opts.shell.is_none() {

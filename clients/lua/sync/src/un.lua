@@ -2104,6 +2104,14 @@ local function cli_key_rotate(otp_arg)
     end
 end
 
+local function require_arg(args, idx, flag)
+    if idx > #args then
+        io.stderr:write(RED .. "Error: " .. flag .. " requires a value" .. RESET .. "\n")
+        os.exit(1)
+    end
+    return args[idx]
+end
+
 -- CLI entry point
 -- CLI only when run as a script, not when loaded with require("un")
 if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
@@ -2117,8 +2125,13 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
     local target_os = nil
     while _j <= #args do
         if args[_j] == "--account" then
+            local val = require_arg(args, _j + 1, "--account")
+            if not string.match(val, "^%d+$") then
+                io.stderr:write(RED .. "Error: --account requires a non-negative integer, got: " .. tostring(val) .. RESET .. "\n")
+                os.exit(1)
+            end
+            Un.ACCOUNT_INDEX = tonumber(val)
             _j = _j + 1
-            Un.ACCOUNT_INDEX = tonumber(args[_j]) or -1
         elseif args[_j] == "--os" or string.sub(args[_j], 1, 5) == "--os=" then
             local os_value
             if args[_j] == "--os" then
@@ -2126,8 +2139,8 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                     io.stderr:write(RED .. "Error: --os requires a value: linux or freebsd" .. RESET .. "\n")
                     os.exit(1)
                 end
+                os_value = args[_j + 1]
                 _j = _j + 1
-                os_value = args[_j]
             else
                 os_value = string.sub(args[_j], 6)
             end
@@ -2174,9 +2187,9 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                     io.stderr:write(RED .. "Error: " .. a .. " requires a directory" .. RESET .. "\n")
                     os.exit(1)
                 end
-                k = k + 1
-                exec_opts.output_dir = args[k]
+                exec_opts.output_dir = args[k + 1]
                 exec_opts.return_artifact = true
+                k = k + 1
             else
                 table.insert(kept, a)
             end
@@ -2223,8 +2236,8 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             elseif args[k] == "--buy-credit" then
                 buyCredit = true
             elseif args[k] == "--otp" then
+                otp = require_arg(args, k + 1, "--otp")
                 k = k + 1
-                otp = args[k]
             end
             k = k + 1
         end
@@ -2338,15 +2351,15 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                     io.stderr:write(RED .. "Error: " .. args[i] .. " requires a shell name" .. RESET .. "\n")
                     os.exit(1)
                 end
+                shell = args[i + 1]
                 i = i + 1
-                shell = args[i]
             elseif args[i] == "-f" or args[i] == "--file" or args[i] == "--files" then
                 if i + 1 > #args or not args[i + 1] or args[i + 1] == "" then
                     io.stderr:write(RED .. "Error: " .. args[i] .. " requires a file path" .. RESET .. "\n")
                     os.exit(1)
                 end
+                local fpath = args[i + 1]
                 i = i + 1
-                local fpath = args[i]
                 local fh = io.open(fpath, "rb")
                 if not fh then
                     io.stderr:write(RED .. "Error: Input file not found: " .. tostring(fpath) .. RESET .. "\n")
@@ -2362,51 +2375,51 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                     io.stderr:write(RED .. "Error: " .. args[i] .. " requires a network mode" .. RESET .. "\n")
                     os.exit(1)
                 end
+                network = args[i + 1]
                 i = i + 1
-                network = args[i]
             elseif args[i] == "--snapshot" then
                 action = "snapshot"
+                target = require_arg(args, i + 1, "--snapshot")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--snapshot-name" then
+                snap.name = require_arg(args, i + 1, "--snapshot-name")
                 i = i + 1
-                snap.name = args[i]
             elseif args[i] == "--hot" then
                 snap.hot = true
             elseif args[i] == "--info" then
                 action = "info"
+                target = require_arg(args, i + 1, "--info")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--kill" then
                 action = "kill"
+                target = require_arg(args, i + 1, "--kill")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--freeze" then
                 action = "freeze"
+                target = require_arg(args, i + 1, "--freeze")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--unfreeze" then
                 action = "unfreeze"
+                target = require_arg(args, i + 1, "--unfreeze")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--boost" then
                 action = "boost"
+                target = require_arg(args, i + 1, "--boost")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--unboost" then
                 action = "unboost"
+                target = require_arg(args, i + 1, "--unboost")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "-v" or args[i] == "--vcpu" then
                 local flag = args[i]
-                i = i + 1
-                local raw = args[i]
-                local n = raw and tonumber(raw)
-                if not n or n ~= math.floor(n) or n < 1 or n > 8 then
+                local raw = require_arg(args, i + 1, flag)
+                local n = tonumber(raw)
+                if not string.match(raw, "^%d+$") or not n or n ~= math.floor(n) or n < 1 or n > 8 then
                     io.stderr:write(RED .. "Error: " .. flag .. " requires an integer 1-8, got: " .. tostring(raw) .. RESET .. "\n")
                     os.exit(1)
                 end
                 vcpu = n
+                i = i + 1
             end
             i = i + 1
         end
@@ -2513,20 +2526,20 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 action = "list"
             elseif args[i] == "--snapshot" then
                 action = "snapshot"
+                target = require_arg(args, i + 1, "--snapshot")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--snapshot-name" then
+                snap.name = require_arg(args, i + 1, "--snapshot-name")
                 i = i + 1
-                snap.name = args[i]
             elseif args[i] == "--hot" then
                 snap.hot = true
             elseif args[i] == "--name" then
+                create.name = require_arg(args, i + 1, "--name")
                 i = i + 1
-                create.name = args[i]
             elseif args[i] == "--ports" then
-                i = i + 1
+                local raw_ports = require_arg(args, i + 1, "--ports")
                 create.ports = {}
-                for p in (args[i] or ""):gmatch("[^,]+") do
+                for p in raw_ports:gmatch("[^,]+") do
                     local n = tonumber(p)
                     if not n then
                         io.stderr:write(RED .. "Error: invalid port '" .. p .. "'" .. RESET .. "\n")
@@ -2534,111 +2547,112 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                     end
                     table.insert(create.ports, n)
                 end
-            elseif args[i] == "--domains" then
                 i = i + 1
+            elseif args[i] == "--domains" then
+                local raw_domains = require_arg(args, i + 1, "--domains")
                 create.custom_domains = {}
-                for d in (args[i] or ""):gmatch("[^,]+") do
+                for d in raw_domains:gmatch("[^,]+") do
                     d = d:match("^%s*(.-)%s*$")
                     if d ~= "" then table.insert(create.custom_domains, d) end
                 end
                 if #create.custom_domains == 0 then create.custom_domains = nil end
+                i = i + 1
             elseif args[i] == "--type" then
+                create.service_type = require_arg(args, i + 1, "--type")
                 i = i + 1
-                create.service_type = args[i]
             elseif args[i] == "--bootstrap" then
+                create.bootstrap = require_arg(args, i + 1, "--bootstrap")
                 i = i + 1
-                create.bootstrap = args[i]
             elseif args[i] == "--bootstrap-file" then
-                i = i + 1
-                local fh = args[i] and io.open(args[i], "rb")
+                local bpath = require_arg(args, i + 1, "--bootstrap-file")
+                local fh = io.open(bpath, "rb")
                 if not fh then
-                    io.stderr:write(RED .. "Error: Bootstrap file not found: " .. tostring(args[i]) .. RESET .. "\n")
+                    io.stderr:write(RED .. "Error: Bootstrap file not found: " .. tostring(bpath) .. RESET .. "\n")
                     os.exit(1)
                 end
                 create.bootstrap_content = fh:read("*a")
                 fh:close()
+                i = i + 1
             elseif args[i] == "--info" then
                 action = "info"
+                target = require_arg(args, i + 1, "--info")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--destroy" then
                 action = "destroy"
+                target = require_arg(args, i + 1, "--destroy")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--lock" then
                 if i + 1 > #args or not args[i + 1] or args[i + 1] == "" or args[i + 1]:sub(1, 1) == "-" then
                     io.stderr:write(RED .. "Error: --lock requires a service ID" .. RESET .. "\n")
                     os.exit(1)
                 end
                 action = "lock"
+                target = args[i + 1]
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--unlock" then
                 if i + 1 > #args or not args[i + 1] or args[i + 1] == "" or args[i + 1]:sub(1, 1) == "-" then
                     io.stderr:write(RED .. "Error: --unlock requires a service ID" .. RESET .. "\n")
                     os.exit(1)
                 end
                 action = "unlock"
+                target = args[i + 1]
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--redeploy" then
                 action = "redeploy"
+                target = require_arg(args, i + 1, "--redeploy")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--freeze" then
                 action = "freeze"
+                target = require_arg(args, i + 1, "--freeze")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--unfreeze" then
                 action = "unfreeze"
+                target = require_arg(args, i + 1, "--unfreeze")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--logs" then
                 action = "logs"
+                target = require_arg(args, i + 1, "--logs")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--execute" then
                 if i + 2 > #args or not args[i + 1] or args[i + 1] == "" or not args[i + 2] or args[i + 2] == "" then
                     io.stderr:write(RED .. "Error: --execute requires service ID and command" .. RESET .. "\n")
                     os.exit(1)
                 end
                 action = "execute"
-                i = i + 1
-                target = args[i]
-                i = i + 1
-                exec_cmd = args[i]
+                target = args[i + 1]
+                exec_cmd = args[i + 2]
+                i = i + 2
             elseif args[i] == "--resize" then
                 action = "resize"
+                target = require_arg(args, i + 1, "--resize")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--vcpu" or args[i] == "-v" then
                 local flag = args[i]
                 if i + 1 > #args or not args[i + 1] or args[i + 1] == "" then
                     io.stderr:write(RED .. "Error: " .. flag .. " requires an integer (1-8)" .. RESET .. "\n")
                     os.exit(1)
                 end
-                i = i + 1
-                local raw = args[i]
+                local raw = args[i + 1]
                 local n = tonumber(raw)
-                if not n or n ~= math.floor(n) or n < 1 or n > 8 then
+                if not string.match(raw, "^%d+$") or not n or n ~= math.floor(n) or n < 1 or n > 8 then
                     io.stderr:write(RED .. "Error: " .. flag .. " requires an integer (1-8), got: " .. tostring(raw) .. RESET .. "\n")
                     os.exit(1)
                 end
                 create.vcpu = n
+                i = i + 1
             elseif args[i] == "-n" or args[i] == "--network" then
                 if i + 1 > #args or not args[i + 1] or args[i + 1] == "" then
                     io.stderr:write(RED .. "Error: " .. args[i] .. " requires a network mode" .. RESET .. "\n")
                     os.exit(1)
                 end
+                create.network = args[i + 1]
                 i = i + 1
-                create.network = args[i]
             elseif args[i] == "-e" or args[i] == "--env" then
                 if i + 1 > #args or not args[i + 1] then
                     io.stderr:write(RED .. "Error: " .. args[i] .. " requires KEY=VAL" .. RESET .. "\n")
                     os.exit(1)
                 end
-                i = i + 1
-                local pair = args[i]
+                local pair = args[i + 1]
                 local eq = pair:find("=", 1, true)
                 if not eq or eq < 2 then
                     io.stderr:write(RED .. "Error: invalid env format '" .. tostring(pair) .. "' (expected KEY=VAL)" .. RESET .. "\n")
@@ -2646,26 +2660,27 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 end
                 env_map[pair:sub(1, eq - 1)] = pair:sub(eq + 1)
                 has_env = true
+                i = i + 1
             elseif args[i] == "--env-file" then
                 if i + 1 > #args or not args[i + 1] or args[i + 1] == "" then
                     io.stderr:write(RED .. "Error: --env-file requires a file path" .. RESET .. "\n")
                     os.exit(1)
                 end
-                i = i + 1
-                local fh = io.open(args[i], "rb")
+                local epath = args[i + 1]
+                local fh = io.open(epath, "rb")
                 if not fh then
-                    io.stderr:write(RED .. "Error: Env file not found: " .. tostring(args[i]) .. RESET .. "\n")
+                    io.stderr:write(RED .. "Error: Env file not found: " .. tostring(epath) .. RESET .. "\n")
                     os.exit(1)
                 end
                 create.env_file = fh:read("*a")
                 fh:close()
+                i = i + 1
             elseif args[i] == "-f" or args[i] == "--files" then
                 if i + 1 > #args or not args[i + 1] or args[i + 1] == "" then
                     io.stderr:write(RED .. "Error: " .. args[i] .. " requires a file path" .. RESET .. "\n")
                     os.exit(1)
                 end
-                i = i + 1
-                local fpath = args[i]
+                local fpath = args[i + 1]
                 local fh = io.open(fpath, "rb")
                 if not fh then
                     io.stderr:write(RED .. "Error: Input file not found: " .. tostring(fpath) .. RESET .. "\n")
@@ -2676,6 +2691,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 create.input_files = create.input_files or {}
                 local fname = fpath:match("([^/\\]+)$") or fpath
                 table.insert(create.input_files, { filename = fname, content = base64_encode(fcontent) })
+                i = i + 1
             end
             i = i + 1
         end
@@ -2846,41 +2862,40 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 action = "list"
             elseif args[i] == "--info" then
                 action = "info"
+                target = require_arg(args, i + 1, "--info")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--delete" then
                 action = "delete"
+                target = require_arg(args, i + 1, "--delete")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--restore" then
                 action = "restore"
+                target = require_arg(args, i + 1, "--restore")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--lock" then
                 action = "lock"
+                target = require_arg(args, i + 1, "--lock")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--unlock" then
                 action = "unlock"
+                target = require_arg(args, i + 1, "--unlock")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--clone" then
                 action = "clone"
+                target = require_arg(args, i + 1, "--clone")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--type" or args[i] == "--clone-type" then
+                clone_type = require_arg(args, i + 1, args[i])
                 i = i + 1
-                clone_type = args[i]
             elseif args[i] == "--name" then
+                name = require_arg(args, i + 1, "--name")
                 i = i + 1
-                name = args[i]
             elseif args[i] == "--ports" then
                 if i + 1 > #args then
                     io.stderr:write(RED .. "Error: --ports requires comma-separated integers 1-65535" .. RESET .. "\n")
                     os.exit(1)
                 end
-                i = i + 1
-                local raw_ports = args[i] or ""
+                local raw_ports = args[i + 1] or ""
                 if raw_ports:match("^%s*,") or raw_ports:match(",%s*,") or raw_ports:match(",%s*$") then
                     io.stderr:write(RED .. "Error: invalid ports '" .. raw_ports .. "' (expected comma-separated integers 1-65535)" .. RESET .. "\n")
                     os.exit(1)
@@ -2899,9 +2914,10 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                     io.stderr:write(RED .. "Error: --ports requires comma-separated integers 1-65535" .. RESET .. "\n")
                     os.exit(1)
                 end
-            elseif args[i] == "--shell" then
                 i = i + 1
-                shell = args[i]
+            elseif args[i] == "--shell" then
+                shell = require_arg(args, i + 1, "--shell")
+                i = i + 1
             end
             i = i + 1
         end
@@ -2995,64 +3011,63 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 action = "list"
                 filter = args[i]:sub(3)
             elseif args[i] == "--grant" or args[i] == "--revoke" or args[i] == "--transfer" then
-                action = args[i]:sub(3)
-                target = args[i + 1]
-                key_arg = args[i + 2]
+                local flag = args[i]
+                action = flag:sub(3)
+                target = require_arg(args, i + 1, flag)
+                key_arg = require_arg(args, i + 2, flag)
                 i = i + 2
             elseif args[i] == "--trusted" then
                 action = "trusted"
+                target = require_arg(args, i + 1, "--trusted")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--description" then
+                description = require_arg(args, i + 1, "--description")
                 i = i + 1
-                description = args[i]
             elseif args[i] == "--info" then
                 action = "info"
+                target = require_arg(args, i + 1, "--info")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--delete" then
                 action = "delete"
+                target = require_arg(args, i + 1, "--delete")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--lock" then
                 action = "lock"
+                target = require_arg(args, i + 1, "--lock")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--unlock" then
                 action = "unlock"
+                target = require_arg(args, i + 1, "--unlock")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--publish" then
                 action = "publish"
+                target = require_arg(args, i + 1, "--publish")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--source-type" then
+                source_type = require_arg(args, i + 1, "--source-type")
                 i = i + 1
-                source_type = args[i]
             elseif args[i] == "--visibility" then
                 action = "visibility"
-                i = i + 1
-                target = args[i]
-                i = i + 1
-                visibility_mode = args[i]
+                target = require_arg(args, i + 1, "--visibility")
+                visibility_mode = require_arg(args, i + 2, "--visibility")
+                i = i + 2
             elseif args[i] == "--spawn" then
                 action = "spawn"
+                target = require_arg(args, i + 1, "--spawn")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--clone" then
                 action = "clone"
+                target = require_arg(args, i + 1, "--clone")
                 i = i + 1
-                target = args[i]
             elseif args[i] == "--name" then
+                name = require_arg(args, i + 1, "--name")
                 i = i + 1
-                name = args[i]
             elseif args[i] == "--ports" then
                 if i + 1 > #args then
                     io.stderr:write(RED .. "Error: --ports requires comma-separated integers 1-65535" .. RESET .. "\n")
                     os.exit(1)
                 end
-                i = i + 1
-                local raw_ports = args[i] or ""
+                local raw_ports = args[i + 1] or ""
                 if raw_ports:match("^%s*,") or raw_ports:match(",%s*,") or raw_ports:match(",%s*$") then
                     io.stderr:write(RED .. "Error: invalid ports '" .. raw_ports .. "' (expected comma-separated integers 1-65535)" .. RESET .. "\n")
                     os.exit(1)
@@ -3071,6 +3086,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                     io.stderr:write(RED .. "Error: --ports requires comma-separated integers 1-65535" .. RESET .. "\n")
                     os.exit(1)
                 end
+                i = i + 1
             end
             i = i + 1
         end

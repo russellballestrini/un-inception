@@ -2093,6 +2093,15 @@ sub uri-encode(Str $s) {
     return $s.subst(/<-[A..Za..z0..9\-_.~]>/, { .encode.list.map({ '%' ~ .fmt('%02X') }).join }, :g);
 }
 
+sub require-arg(@args, Int $i is rw, Str $flag --> Str) {
+    if $i + 1 >= @args.elems {
+        note "{$RED}Error: {$flag} requires a value{$RESET}";
+        exit 1;
+    }
+    $i++;
+    return ~@args[$i];
+}
+
 sub parse-vcpu-arg(@args, Int $i --> Int) {
     my $flag = @args[$i];
     unless $i + 1 < @args.elems {
@@ -2124,34 +2133,34 @@ sub cmd-execute(@args, Int :$account-index = -1) {
     my $inline-language = '';
 
     # Parse arguments
-    my $i = 0;
+    my Int $i = 0;
     while $i < @args.elems {
         given @args[$i] {
             when '-s' {
-                $i++;
-                $inline-language = @args[$i] // '';
+                $inline-language = require-arg(@args, $i, '-s');
             }
             when '-e' | '--env' {
-                $i++;
-                my ($key, $value) = @args[$i].split('=', 2);
-                %env-vars{$key} = $value;
+                my $pair = require-arg(@args, $i, ~$_);
+                my $eq = $pair.index('=');
+                if !$eq.defined || $eq < 1 {
+                    note "{$RED}Error: Invalid env format '$pair' (expected KEY=VAL){$RESET}";
+                    exit 1;
+                }
+                %env-vars{$pair.substr(0, $eq)} = $pair.substr($eq + 1);
             }
             when '-f' {
-                $i++;
-                @input-files.push(@args[$i]);
+                @input-files.push(require-arg(@args, $i, '-f'));
             }
             when '-a' | '--artifacts' {
                 $artifacts = True;
             }
             when '-o' | '--output' | '--output-dir' {
                 # -o DIR implies -a
-                $i++;
-                $output-dir = @args[$i];
+                $output-dir = require-arg(@args, $i, ~$_);
                 $artifacts = True;
             }
             when '-n' | '--network' {
-                $i++;
-                $network = @args[$i];
+                $network = require-arg(@args, $i, ~$_);
             }
             when '-v' | '--vcpu' {
                 $vcpu = parse-vcpu-arg(@args, $i);
@@ -2508,7 +2517,7 @@ sub cmd-service(@args, Int :$account-index = -1) {
     my @input-files;
 
     # Parse arguments
-    my $i = 0;
+    my Int $i = 0;
     while $i < @args.elems {
         given @args[$i] {
             when '--list' {
@@ -2543,10 +2552,8 @@ sub cmd-service(@args, Int :$account-index = -1) {
                     note "{$RED}Error: --execute requires service ID and command{$RESET}";
                     exit 1;
                 }
-                $i++;
-                $execute-id = @args[$i] // '';
-                $i++;
-                $execute-cmd = @args[$i] // '';
+                $execute-id = require-arg(@args, $i, '--execute');
+                $execute-cmd = require-arg(@args, $i, '--execute');
                 if $execute-id eq '' || $execute-cmd eq '' {
                     note "{$RED}Error: --execute requires service ID and command{$RESET}";
                     exit 1;
@@ -2632,10 +2639,8 @@ sub cmd-service(@args, Int :$account-index = -1) {
                     note "{$RED}Error: --set-unfreeze-on-demand requires service ID and true|false{$RESET}";
                     exit 1;
                 }
-                $i++;
-                $set-unfreeze-on-demand-id = @args[$i];
-                $i++;
-                my $val = @args[$i];
+                $set-unfreeze-on-demand-id = require-arg(@args, $i, '--set-unfreeze-on-demand');
+                my $val = require-arg(@args, $i, '--set-unfreeze-on-demand');
                 $set-unfreeze-on-demand-val = ($val eq 'true' || $val eq '1');
             }
             when '--unfreeze-on-demand' {
@@ -3122,7 +3127,13 @@ sub cmd-key-rotate(@args, Int :$account-index = -1) {
 
     my $otp-arg;
     for ^@args.elems -> $i {
-        $otp-arg = @args[$i + 1].trim if @args[$i] eq '--otp' && $i + 1 < @args.elems;
+        if @args[$i] eq '--otp' {
+            unless $i + 1 < @args.elems {
+                note "{$RED}Error: --otp requires a value{$RESET}";
+                exit 1;
+            }
+            $otp-arg = @args[$i + 1].trim;
+        }
     }
 
     my ($code, $retry-after, $resp-body, %data);
@@ -3323,7 +3334,7 @@ sub cmd-image(@args, Int :$account-index = -1) {
     my $list-filter = '';
 
     # Parse arguments
-    my $i = 0;
+    my Int $i = 0;
     while $i < @args.elems {
         given @args[$i] {
             when '--list' {
@@ -3345,54 +3356,45 @@ sub cmd-image(@args, Int :$account-index = -1) {
                 $list-filter = 'public';
             }
             when '--info' {
-                $i++;
-                $info-id = @args[$i];
+                $info-id = require-arg(@args, $i, '--info');
             }
             when '--delete' {
-                $i++;
-                $delete-id = @args[$i];
+                $delete-id = require-arg(@args, $i, '--delete');
             }
             when '--lock' {
-                $i++;
-                $lock-id = @args[$i];
+                $lock-id = require-arg(@args, $i, '--lock');
             }
             when '--unlock' {
-                $i++;
-                $unlock-id = @args[$i];
+                $unlock-id = require-arg(@args, $i, '--unlock');
             }
             when '--publish' {
-                $i++;
-                $publish-id = @args[$i];
+                $publish-id = require-arg(@args, $i, '--publish');
             }
             when '--source-type' {
-                $i++;
-                $source-type = @args[$i];
+                $source-type = require-arg(@args, $i, '--source-type');
             }
             when '--visibility' {
-                $i++;
-                $visibility-id = @args[$i];
-                $i++;
-                $visibility-mode = @args[$i] if $i < @args.elems && !@args[$i].starts-with('-');
+                if $i + 2 >= @args.elems || @args[$i + 1].starts-with('-') || @args[$i + 2].starts-with('-') {
+                    note "{$RED}Error: --visibility requires image ID and visibility mode (private, unlisted, or public){$RESET}";
+                    exit 1;
+                }
+                $visibility-id = require-arg(@args, $i, '--visibility');
+                $visibility-mode = require-arg(@args, $i, '--visibility');
             }
             when '--spawn' {
-                $i++;
-                $spawn-id = @args[$i];
+                $spawn-id = require-arg(@args, $i, '--spawn');
             }
             when '--clone' {
-                $i++;
-                $clone-id = @args[$i];
+                $clone-id = require-arg(@args, $i, '--clone');
             }
             when '--name' {
-                $i++;
-                $name = @args[$i];
+                $name = require-arg(@args, $i, '--name');
             }
             when '--description' {
-                $i++;
-                $description = @args[$i];
+                $description = require-arg(@args, $i, '--description');
             }
             when '--ports' {
-                $i++;
-                $ports = @args[$i];
+                $ports = require-arg(@args, $i, '--ports');
             }
         }
         $i++;
@@ -3535,23 +3537,23 @@ sub cmd-snapshot(@args, Int :$account-index = -1) {
     my $shell = '';
 
     # Parse arguments
-    my $i = 0;
+    my Int $i = 0;
     while $i < @args.elems {
         given @args[$i] {
             when '--list' | '-l' { $list-mode = True; }
-            when '--info' { $i++; $info-id = @args[$i]; }
-            when '--delete' { $i++; $delete-id = @args[$i]; }
-            when '--lock' { $i++; $lock-id = @args[$i]; }
-            when '--unlock' { $i++; $unlock-id = @args[$i]; }
-            when '--restore' { $i++; $restore-id = @args[$i]; }
-            when '--clone' { $i++; $clone-id = @args[$i]; }
-            when '--session' { $i++; $session-id = @args[$i]; }
-            when '--service' { $i++; $service-id = @args[$i]; }
-            when '--name' { $i++; $name = @args[$i]; }
+            when '--info' { $info-id = require-arg(@args, $i, '--info'); }
+            when '--delete' { $delete-id = require-arg(@args, $i, '--delete'); }
+            when '--lock' { $lock-id = require-arg(@args, $i, '--lock'); }
+            when '--unlock' { $unlock-id = require-arg(@args, $i, '--unlock'); }
+            when '--restore' { $restore-id = require-arg(@args, $i, '--restore'); }
+            when '--clone' { $clone-id = require-arg(@args, $i, '--clone'); }
+            when '--session' { $session-id = require-arg(@args, $i, '--session'); }
+            when '--service' { $service-id = require-arg(@args, $i, '--service'); }
+            when '--name' { $name = require-arg(@args, $i, '--name'); }
             when '--hot' { $hot = True; }
-            when '--type' | '--clone-type' { $i++; $clone-type = @args[$i]; }
-            when '--ports' { $i++; $ports = @args[$i]; }
-            when '--shell' | '-s' { $i++; $shell = @args[$i]; }
+            when '--type' | '--clone-type' { $clone-type = require-arg(@args, $i, ~$_); }
+            when '--ports' { $ports = require-arg(@args, $i, '--ports'); }
+            when '--shell' | '-s' { $shell = require-arg(@args, $i, ~$_); }
         }
         $i++;
     }
@@ -3803,8 +3805,17 @@ sub MAIN(*@args is copy) is export {
     my $account-index = -1;
     my $i = 0;
     while $i < @args.elems {
-        if @args[$i] eq '--account' && $i + 1 < @args.elems {
-            $account-index = @args[$i + 1].Int;
+        if @args[$i] eq '--account' {
+            unless $i + 1 < @args.elems {
+                note "{$RED}Error: --account requires a non-negative integer{$RESET}";
+                exit 1;
+            }
+            my $raw-acct = @args[$i + 1];
+            unless $raw-acct ~~ /^\d+$/ {
+                note "{$RED}Error: --account requires a non-negative integer, got: $raw-acct{$RESET}";
+                exit 1;
+            }
+            $account-index = $raw-acct.Int;
             @args.splice($i, 2);
         } else {
             $i++;

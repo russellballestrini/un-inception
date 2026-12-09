@@ -1848,6 +1848,15 @@ Requires a partner API key with log access enabled."
         puts "Time Remaining: $remaining"
     }
 
+    proc require_arg {args_list idx flag} {
+        variable RED; variable RESET
+        if {$idx >= [llength $args_list]} {
+            puts stderr "${RED}Error: $flag requires a value${RESET}"
+            exit 1
+        }
+        return [lindex $args_list $idx]
+    }
+
     proc cmd_session {args} {
         variable GREEN; variable RED; variable RESET; variable TARGET_OS
         set action ""
@@ -1879,13 +1888,13 @@ Requires a partner API key with log access enabled."
                     incr i
                     set network [lindex $args $i]
                 }
-                --snapshot { set action "snapshot"; incr i; set target [lindex $args $i] }
-                --snapshot-name { incr i; set snap_name [lindex $args $i] }
+                --snapshot { set action "snapshot"; incr i; set target [require_arg $args $i $arg] }
+                --snapshot-name { incr i; set snap_name [require_arg $args $i $arg] }
                 --hot { set hot true }
-                --info { set action "info"; incr i; set target [lindex $args $i] }
-                --kill { set action "kill"; incr i; set target [lindex $args $i] }
-                --freeze { set action "freeze"; incr i; set target [lindex $args $i] }
-                --unfreeze { set action "unfreeze"; incr i; set target [lindex $args $i] }
+                --info { set action "info"; incr i; set target [require_arg $args $i $arg] }
+                --kill { set action "kill"; incr i; set target [require_arg $args $i $arg] }
+                --freeze { set action "freeze"; incr i; set target [require_arg $args $i $arg] }
+                --unfreeze { set action "unfreeze"; incr i; set target [require_arg $args $i $arg] }
                 --boost {
                     if {$i + 1 >= [llength $args]} {
                         puts stderr "${RED}Error: --boost requires a session ID${RESET}"
@@ -2003,17 +2012,17 @@ Requires a partner API key with log access enabled."
             set arg [lindex $args $i]
             switch -exact -- $arg {
                 --list - -l { set action "list" }
-                --snapshot { set action "snapshot"; incr i; set target [lindex $args $i] }
-                --snapshot-name { incr i; set snap_name [lindex $args $i] }
+                --snapshot { set action "snapshot"; incr i; set target [require_arg $args $i $arg] }
+                --snapshot-name { incr i; set snap_name [require_arg $args $i $arg] }
                 --hot { set hot true }
-                --info { set action "info"; incr i; set target [lindex $args $i] }
-                --destroy { set action "destroy"; incr i; set target [lindex $args $i] }
-                --redeploy { set action "redeploy"; incr i; set target [lindex $args $i] }
-                --freeze { set action "freeze"; incr i; set target [lindex $args $i] }
-                --unfreeze { set action "unfreeze"; incr i; set target [lindex $args $i] }
-                --lock { set action "lock"; incr i; set target [lindex $args $i] }
-                --unlock { set action "unlock"; incr i; set target [lindex $args $i] }
-                --logs { set action "logs"; incr i; set target [lindex $args $i] }
+                --info { set action "info"; incr i; set target [require_arg $args $i $arg] }
+                --destroy { set action "destroy"; incr i; set target [require_arg $args $i $arg] }
+                --redeploy { set action "redeploy"; incr i; set target [require_arg $args $i $arg] }
+                --freeze { set action "freeze"; incr i; set target [require_arg $args $i $arg] }
+                --unfreeze { set action "unfreeze"; incr i; set target [require_arg $args $i $arg] }
+                --lock { set action "lock"; incr i; set target [require_arg $args $i $arg] }
+                --unlock { set action "unlock"; incr i; set target [require_arg $args $i $arg] }
+                --logs { set action "logs"; incr i; set target [require_arg $args $i $arg] }
                 --execute {
                     if {$i + 2 >= [llength $args]} {
                         puts stderr "${RED}Error: --execute requires service ID and command${RESET}"
@@ -2025,7 +2034,7 @@ Requires a partner API key with log access enabled."
                     incr i
                     set exec_cmd [lindex $args $i]
                 }
-                --resize { set action "resize"; incr i; set target [lindex $args $i] }
+                --resize { set action "resize"; incr i; set target [require_arg $args $i $arg] }
                 --vcpu - -v {
                     if {$i + 1 >= [llength $args]} {
                         puts stderr "${RED}Error: $arg requires an integer 1-8${RESET}"
@@ -2082,12 +2091,12 @@ Requires a partner API key with log access enabled."
                     }
                     lappend input_files $encoded
                 }
-                --name { incr i; set name [lindex $args $i] }
-                --ports { incr i; set ports [lindex $args $i] }
-                --domains { incr i; set domains [lindex $args $i] }
-                --type { incr i; set service_type [lindex $args $i] }
-                --bootstrap { incr i; set bootstrap [lindex $args $i] }
-                --bootstrap-file { incr i; set bootstrap_file [lindex $args $i] }
+                --name { incr i; set name [require_arg $args $i $arg] }
+                --ports { incr i; set ports [require_arg $args $i $arg] }
+                --domains { incr i; set domains [require_arg $args $i $arg] }
+                --type { incr i; set service_type [require_arg $args $i $arg] }
+                --bootstrap { incr i; set bootstrap [require_arg $args $i $arg] }
+                --bootstrap-file { incr i; set bootstrap_file [require_arg $args $i $arg] }
             }
         }
 
@@ -2237,16 +2246,16 @@ Requires a partner API key with log access enabled."
             set arg [lindex $args $i]
             switch -exact -- $arg {
                 --list - -l { set action "list" }
-                --info { set action "info"; incr i; set target [lindex $args $i] }
-                --delete { set action "delete"; incr i; set target [lindex $args $i] }
-                --restore { set action "restore"; incr i; set target [lindex $args $i] }
-                --lock { set action "lock"; incr i; set target [lindex $args $i] }
-                --unlock { set action "unlock"; incr i; set target [lindex $args $i] }
-                --clone { set action "clone"; incr i; set target [lindex $args $i] }
-                --type - --clone-type { incr i; set clone_type [lindex $args $i] }
-                --name { incr i; set name [lindex $args $i] }
-                --ports { incr i; set ports [lindex $args $i] }
-                --shell { incr i; set shell [lindex $args $i] }
+                --info { set action "info"; incr i; set target [require_arg $args $i $arg] }
+                --delete { set action "delete"; incr i; set target [require_arg $args $i $arg] }
+                --restore { set action "restore"; incr i; set target [require_arg $args $i $arg] }
+                --lock { set action "lock"; incr i; set target [require_arg $args $i $arg] }
+                --unlock { set action "unlock"; incr i; set target [require_arg $args $i $arg] }
+                --clone { set action "clone"; incr i; set target [require_arg $args $i $arg] }
+                --type - --clone-type { incr i; set clone_type [require_arg $args $i $arg] }
+                --name { incr i; set name [require_arg $args $i $arg] }
+                --ports { incr i; set ports [require_arg $args $i $arg] }
+                --shell { incr i; set shell [require_arg $args $i $arg] }
             }
         }
 
@@ -2310,26 +2319,26 @@ Requires a partner API key with log access enabled."
                 }
                 --grant - --revoke - --transfer {
                     set action [string range $arg 2 end]
-                    incr i; set target [lindex $args $i]
-                    incr i; set key_arg [lindex $args $i]
+                    incr i; set target [require_arg $args $i $arg]
+                    incr i; set key_arg [require_arg $args $i $arg]
                 }
-                --trusted { set action "trusted"; incr i; set target [lindex $args $i] }
-                --description { incr i; set description [lindex $args $i] }
-                --info { set action "info"; incr i; set target [lindex $args $i] }
-                --delete { set action "delete"; incr i; set target [lindex $args $i] }
-                --lock { set action "lock"; incr i; set target [lindex $args $i] }
-                --unlock { set action "unlock"; incr i; set target [lindex $args $i] }
-                --publish { set action "publish"; incr i; set target [lindex $args $i] }
-                --source-type { incr i; set source_type [lindex $args $i] }
+                --trusted { set action "trusted"; incr i; set target [require_arg $args $i $arg] }
+                --description { incr i; set description [require_arg $args $i $arg] }
+                --info { set action "info"; incr i; set target [require_arg $args $i $arg] }
+                --delete { set action "delete"; incr i; set target [require_arg $args $i $arg] }
+                --lock { set action "lock"; incr i; set target [require_arg $args $i $arg] }
+                --unlock { set action "unlock"; incr i; set target [require_arg $args $i $arg] }
+                --publish { set action "publish"; incr i; set target [require_arg $args $i $arg] }
+                --source-type { incr i; set source_type [require_arg $args $i $arg] }
                 --visibility {
                     set action "visibility"
-                    incr i; set target [lindex $args $i]
-                    incr i; set visibility_mode [lindex $args $i]
+                    incr i; set target [require_arg $args $i $arg]
+                    incr i; set visibility_mode [require_arg $args $i $arg]
                 }
-                --spawn { set action "spawn"; incr i; set target [lindex $args $i] }
-                --clone { set action "clone"; incr i; set target [lindex $args $i] }
-                --name { incr i; set name [lindex $args $i] }
-                --ports { incr i; set ports [lindex $args $i] }
+                --spawn { set action "spawn"; incr i; set target [require_arg $args $i $arg] }
+                --clone { set action "clone"; incr i; set target [require_arg $args $i $arg] }
+                --name { incr i; set name [require_arg $args $i $arg] }
+                --ports { incr i; set ports [require_arg $args $i $arg] }
             }
         }
 
@@ -2680,7 +2689,12 @@ Environment:
             set a [lindex $argv $i]
             if {$a eq "--account"} {
                 incr i
-                set ACCOUNT_INDEX [lindex $argv $i]
+                set acct_val [require_arg $argv $i "--account"]
+                if {![string is integer -strict $acct_val] || $acct_val < 0} {
+                    puts stderr "${RED}Error: --account requires a non-negative integer, got: $acct_val${RESET}"
+                    exit 1
+                }
+                set ACCOUNT_INDEX $acct_val
             } elseif {$a eq "--os" || [string match "--os=*" $a]} {
                 if {$a eq "--os"} {
                     if {$i + 1 >= [llength $argv]} {

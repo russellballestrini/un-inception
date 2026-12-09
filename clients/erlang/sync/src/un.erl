@@ -3661,14 +3661,17 @@ cli_service_env_delete(ServiceId) ->
     io:format("\033[32mVault deleted: ~s\033[0m~n", [ServiceId]).
 
 cli_service_resize(ServiceId, VcpuStr) ->
-    ApiKey = get_api_key(),
-    Vcpu = list_to_integer(VcpuStr),
+    Vcpu = try list_to_integer(VcpuStr) catch _:_ ->
+        io:format(standard_error, "\033[31mError: --vcpu must be an integer between 1 and 8\033[0m~n", []),
+        halt(1)
+    end,
     if
         Vcpu < 1 orelse Vcpu > 8 ->
             io:format(standard_error, "\033[31mError: --vcpu must be between 1 and 8\033[0m~n", []),
             halt(1);
         true -> ok
     end,
+    ApiKey = get_api_key(),
     Json = "{\"vcpu\":" ++ integer_to_list(Vcpu) ++ "}",
     TmpFile = write_temp_file(Json),
     _ = curl_patch(ApiKey, "/services/" ++ rid(ServiceId), TmpFile),

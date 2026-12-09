@@ -2449,7 +2449,15 @@ def main
 
     opts.on("-k API_KEY", "--api-key=API_KEY", "Secret/API key") { |k| args[:api_key] = k }
     opts.on("-p PUBLIC_KEY", "--public-key=PUBLIC_KEY", "Public key (use with -k for secret key)") { |k| args[:public_key] = k }
-    opts.on("--account=N", "Use row N from accounts.csv (0-based)") { |n| args[:account] = n.to_i32 }
+    opts.on("--account=N", "Use row N from accounts.csv (0-based)") { |n|
+      v = n.matches?(/\A[0-9]+\z/) ? n.to_i32? : nil
+      if v
+        args[:account] = v
+      else
+        STDERR.puts "#{RED}Error: --account must be a non-negative integer#{RESET}"
+        exit 1
+      end
+    }
     opts.on("--rotate", "key: rotate this key's secret (sudo OTP), update accounts.csv") { args[:rotate] = true }
     opts.on("--otp=CODE", "key --rotate: finish a rotation started without a terminal") { |c| args[:otp] = c }
     opts.on("-n NETWORK", "--network=NETWORK", "Network mode") { |n| args[:network] = n }
@@ -2513,7 +2521,15 @@ def main
     opts.on("--hot", "Create hot snapshot") { args[:snapshot_hot] = true }
     # Logs options
     opts.on("--source=SOURCE", "Log source (all, api, portal, pool/cammy, pool/ai)") { |s| args[:logs_source] = s }
-    opts.on("--lines=N", "Number of log lines") { |n| args[:logs_lines] = n.to_i }
+    opts.on("--lines=N", "Number of log lines") { |n|
+      v = n.to_i?
+      if v
+        args[:logs_lines] = v.clamp(1, 10000)
+      else
+        STDERR.puts "#{RED}Error: --lines must be an integer#{RESET}"
+        exit 1
+      end
+    }
     opts.on("--since=TIME", "Time window (1m, 5m, 1h, 1d)") { |t| args[:logs_since] = t }
     opts.on("--grep=PATTERN", "Filter pattern") { |p| args[:logs_grep] = p }
     opts.on("--follow", "Follow log stream") { args[:logs_follow] = true }
@@ -2799,10 +2815,17 @@ def main
               end
             when "--lines"
               if i + 1 < before.size
-                args[:logs_lines] = before[i + 1].to_i
+                v = before[i + 1].to_i?
+                if v
+                  args[:logs_lines] = v.clamp(1, 10000)
+                else
+                  STDERR.puts "#{RED}Error: --lines must be an integer#{RESET}"
+                  exit 1
+                end
                 i += 2
               else
-                i += 1
+                STDERR.puts "#{RED}Error: --lines requires a value#{RESET}"
+                exit 1
               end
             when "--since"
               if i + 1 < before.size

@@ -3605,6 +3605,14 @@ cmd_service <- function(args) {
     quit(status = 1)
 }
 
+require_arg <- function(args, idx, flag) {
+    if (idx > length(args)) {
+        cat(paste0(RED, "Error: ", flag, " requires a value", RESET, "\n"), file = stderr())
+        quit(status = 1)
+    }
+    args[idx]
+}
+
 parse_args <- function() {
     args <- commandArgs(trailingOnly = TRUE)
 
@@ -3722,25 +3730,20 @@ parse_args <- function() {
             result$command <- "image"
             i <- i + 1
         } else if (arg %in% c("-p", "--public-key")) {
-            i <- i + 1
-            if (i > length(args)) {
-                cat(sprintf("%sError: %s requires a value%s\n", RED, arg, RESET), file = stderr())
-                quit(status = 1)
-            }
-            result$public_key <- args[i]
-            i <- i + 1
+            result$public_key <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg %in% c("-k", "--api-key")) {
-            i <- i + 1
-            if (i > length(args)) {
-                cat(sprintf("%sError: %s requires a value%s\n", RED, arg, RESET), file = stderr())
+            result$api_key <- require_arg(args, i + 1, arg)
+            i <- i + 2
+        } else if (arg == "--account") {
+            val <- require_arg(args, i + 1, arg)
+            parsed <- suppressWarnings(as.integer(val))
+            if (!grepl("^[0-9]+$", val) || is.na(parsed) || parsed < 0L) {
+                cat(paste0(RED, "Error: --account requires a non-negative integer, got: ", val, RESET, "\n"), file = stderr())
                 quit(status = 1)
             }
-            result$api_key <- args[i]
-            i <- i + 1
-        } else if (arg == "--account") {
-            i <- i + 1
-            result$account_index <- as.integer(args[i])
-            i <- i + 1
+            result$account_index <- parsed
+            i <- i + 2
         } else if (arg == "--os" || startsWith(arg, "--os=")) {
             if (arg == "--os") {
                 if (i + 1 > length(args)) {
@@ -3759,228 +3762,188 @@ parse_args <- function() {
             }
             result$os <- tolower(os_value)
         } else if (arg %in% c("-s", "--language") && is.null(result$command)) {
-            i <- i + 1
-            result$language <- args[i]
-            i <- i + 1
+            result$language <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg %in% c("-n", "--network")) {
-            i <- i + 1
-            result$network <- args[i]
-            i <- i + 1
+            result$network <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg %in% c("-e", "--env")) {
-            i <- i + 1
+            val <- require_arg(args, i + 1, arg)
             if (!is.null(result$command) && result$command == "service") {
-                result$svc_envs <- c(result$svc_envs, args[i])
+                result$svc_envs <- c(result$svc_envs, val)
             } else {
-                result$env <- c(result$env, args[i])
+                result$env <- c(result$env, val)
             }
-            i <- i + 1
+            i <- i + 2
         } else if (arg == "--env-file") {
-            i <- i + 1
-            result$svc_env_file <- args[i]
-            i <- i + 1
+            result$svc_env_file <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg %in% c("-f", "--files")) {
-            i <- i + 1
-            result$files <- c(result$files, args[i])
-            i <- i + 1
+            result$files <- c(result$files, require_arg(args, i + 1, arg))
+            i <- i + 2
         } else if (arg %in% c("-a", "--artifacts")) {
             result$artifacts <- TRUE
             i <- i + 1
         } else if (arg %in% c("-o", "--output", "--output-dir")) {
-            i <- i + 1
-            result$output_dir <- args[i]
-            i <- i + 1
+            result$output_dir <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg %in% c("-l", "--list")) {
             result$list <- TRUE
             i <- i + 1
         } else if (arg == "--kill") {
-            i <- i + 1
-            result$kill <- args[i]
-            i <- i + 1
+            result$kill <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg == "--boost") {
-            i <- i + 1
-            if (i > length(args)) {
+            if (i + 1 > length(args)) {
                 cat(sprintf("%sError: --boost requires a session ID%s\n", RED, RESET), file = stderr())
                 quit(status = 1)
             }
-            result$boost <- args[i]
-            i <- i + 1
+            result$boost <- args[i + 1]
+            i <- i + 2
         } else if (arg == "--unboost") {
-            i <- i + 1
-            if (i > length(args)) {
+            if (i + 1 > length(args)) {
                 cat(sprintf("%sError: --unboost requires a session ID%s\n", RED, RESET), file = stderr())
                 quit(status = 1)
             }
-            result$unboost <- args[i]
-            i <- i + 1
+            result$unboost <- args[i + 1]
+            i <- i + 2
         } else if (arg == "--info") {
-            i <- i + 1
+            val <- require_arg(args, i + 1, arg)
             if (!is.null(result$command) && result$command == "image") {
-                result$image_info <- args[i]
+                result$image_info <- val
             } else {
-                result$info <- args[i]
+                result$info <- val
             }
-            i <- i + 1
+            i <- i + 2
         } else if (arg == "--logs") {
-            i <- i + 1
-            result$logs <- args[i]
-            i <- i + 1
+            result$logs <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg == "--execute") {
-            i <- i + 1
-            if (i <= length(args)) {
-                result$execute_id <- args[i]
-                i <- i + 1
-            } else {
-                result$execute_id <- ""
-            }
-            if (i <= length(args)) {
-                result$execute_cmd <- args[i]
-                i <- i + 1
-            } else {
-                result$execute_cmd <- ""
-            }
+            result$execute_id <- require_arg(args, i + 1, arg)
+            result$execute_cmd <- require_arg(args, i + 2, arg)
+            i <- i + 3
         } else if (arg == "--freeze") {
-            i <- i + 1
-            result$sleep <- args[i]
-            i <- i + 1
+            result$sleep <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg == "--unfreeze") {
-            i <- i + 1
-            result$wake <- args[i]
-            i <- i + 1
+            result$wake <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg == "--destroy") {
-            i <- i + 1
-            result$destroy <- args[i]
-            i <- i + 1
+            result$destroy <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg == "--redeploy") {
-            i <- i + 1
-            result$redeploy <- args[i]
-            i <- i + 1
+            result$redeploy <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg == "--resize") {
-            i <- i + 1
-            result$resize <- args[i]
-            i <- i + 1
+            result$resize <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg == "--dump-bootstrap") {
-            i <- i + 1
-            result$dump_bootstrap <- args[i]
-            i <- i + 1
+            result$dump_bootstrap <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg == "--dump-file") {
-            i <- i + 1
-            result$dump_file <- args[i]
-            i <- i + 1
+            result$dump_file <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg == "--set-unfreeze-on-demand") {
-            i <- i + 1
-            result$set_unfreeze_on_demand <- args[i]
-            i <- i + 1
-            if (i <= length(args)) {
-                result$set_unfreeze_on_demand_val <- args[i]
-                i <- i + 1
-            }
+            result$set_unfreeze_on_demand <- require_arg(args, i + 1, arg)
+            result$set_unfreeze_on_demand_val <- require_arg(args, i + 2, arg)
+            i <- i + 3
         } else if (arg == "--unfreeze-on-demand") {
             result$unfreeze_on_demand <- TRUE
             i <- i + 1
         } else if (arg == "--name") {
-            i <- i + 1
-            result$name <- args[i]
-            i <- i + 1
+            result$name <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg == "--ports") {
-            i <- i + 1
-            result$ports <- args[i]
-            i <- i + 1
+            result$ports <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg == "--domains") {
-            i <- i + 1
-            result$domains <- args[i]
-            i <- i + 1
+            result$domains <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg == "--type") {
-            i <- i + 1
-            result$type <- args[i]
-            i <- i + 1
+            result$type <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg == "--bootstrap") {
-            i <- i + 1
-            result$bootstrap <- args[i]
-            i <- i + 1
+            result$bootstrap <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg == "--bootstrap-file") {
-            i <- i + 1
-            result$bootstrap_file <- args[i]
-            i <- i + 1
+            result$bootstrap_file <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg %in% c("-v", "--vcpu")) {
-            i <- i + 1
-            if (i > length(args) || !grepl("^[0-9]+$", args[i])) {
+            if (i + 1 > length(args) || !grepl("^[0-9]+$", args[i + 1])) {
                 cat(sprintf("%sError: %s requires an integer 1-8%s\n", RED, arg, RESET), file = stderr())
                 quit(status = 1)
             }
-            val <- suppressWarnings(as.integer(args[i]))
+            val <- suppressWarnings(as.integer(args[i + 1]))
             if (is.na(val) || val < 1L || val > 8L) {
-                cat(sprintf("%sError: %s requires an integer 1-8, got: %s%s\n", RED, arg, args[i], RESET), file = stderr())
+                cat(sprintf("%sError: %s requires an integer 1-8, got: %s%s\n", RED, arg, args[i + 1], RESET), file = stderr())
                 quit(status = 1)
             }
             result$vcpu <- val
-            i <- i + 1
+            i <- i + 2
         } else if (arg == "--snapshot") {
-            i <- i + 1
-            if (result$command == "session") {
-                result$snapshot_id <- args[i]
-            } else if (result$command == "service") {
-                result$snapshot_svc <- args[i]
+            val <- require_arg(args, i + 1, arg)
+            if (!is.null(result$command) && result$command == "session") {
+                result$snapshot_id <- val
+            } else if (!is.null(result$command) && result$command == "service") {
+                result$snapshot_svc <- val
             }
-            i <- i + 1
+            i <- i + 2
         } else if (arg == "--restore") {
-            i <- i + 1
-            if (result$command == "session") {
-                result$restore_id <- args[i]
-            } else if (result$command == "service") {
-                result$restore_svc <- args[i]
+            val <- require_arg(args, i + 1, arg)
+            if (!is.null(result$command) && result$command == "session") {
+                result$restore_id <- val
+            } else if (!is.null(result$command) && result$command == "service") {
+                result$restore_svc <- val
             }
-            i <- i + 1
+            i <- i + 2
         } else if (arg == "--from") {
-            i <- i + 1
-            result$from_snapshot <- args[i]
-            i <- i + 1
+            result$from_snapshot <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg == "--snapshot-name") {
-            i <- i + 1
-            result$snapshot_name <- args[i]
-            i <- i + 1
+            result$snapshot_name <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg == "--hot") {
             result$hot <- TRUE
             i <- i + 1
         } else if (arg == "--delete") {
-            i <- i + 1
+            val <- require_arg(args, i + 1, arg)
             if (!is.null(result$command) && result$command == "image") {
-                result$image_delete <- args[i]
+                result$image_delete <- val
             } else {
-                result$delete <- args[i]
+                result$delete <- val
             }
-            i <- i + 1
+            i <- i + 2
         } else if (arg == "--lock") {
-            i <- i + 1
+            val <- require_arg(args, i + 1, arg)
             if (!is.null(result$command) && result$command == "snapshot") {
-                result$snapshot_lock <- args[i]
+                result$snapshot_lock <- val
             } else if (!is.null(result$command) && result$command == "service") {
-                result$service_lock <- args[i]
+                result$service_lock <- val
             } else {
-                result$image_lock <- args[i]
+                result$image_lock <- val
             }
-            i <- i + 1
+            i <- i + 2
         } else if (arg == "--unlock") {
-            i <- i + 1
+            val <- require_arg(args, i + 1, arg)
             if (!is.null(result$command) && result$command == "snapshot") {
-                result$snapshot_unlock <- args[i]
+                result$snapshot_unlock <- val
             } else if (!is.null(result$command) && result$command == "service") {
-                result$service_unlock <- args[i]
+                result$service_unlock <- val
             } else {
-                result$image_unlock <- args[i]
+                result$image_unlock <- val
             }
-            i <- i + 1
+            i <- i + 2
         } else if (arg == "--clone") {
-            i <- i + 1
+            val <- require_arg(args, i + 1, arg)
             if (!is.null(result$command) && result$command == "image") {
-                result$image_clone <- args[i]
+                result$image_clone <- val
             } else {
-                result$clone <- args[i]
+                result$clone <- val
             }
-            i <- i + 1
+            i <- i + 2
         } else if (arg == "--shell" || (arg == "-s" && !is.null(result$command) && result$command == "session")) {
-            i <- i + 1
-            result$shell <- args[i]
-            i <- i + 1
+            result$shell <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg == "--buy-credit") {
             result$buy_credit <- TRUE
             i <- i + 1
@@ -3988,53 +3951,35 @@ parse_args <- function() {
             result$rotate <- TRUE
             i <- i + 1
         } else if (arg == "--otp") {
-            i <- i + 1
-            result$otp <- args[i]
-            i <- i + 1
+            result$otp <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg == "--source-type") {
-            i <- i + 1
-            result$source_type <- args[i]
-            i <- i + 1
+            result$source_type <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg == "--visibility") {
-            i <- i + 1
-            result$image_visibility <- args[i]
-            i <- i + 1
-            if (i <= length(args) && !startsWith(args[i], "-")) {
-                result$visibility_mode <- args[i]
-                i <- i + 1
-            }
+            result$image_visibility <- require_arg(args, i + 1, arg)
+            result$visibility_mode <- require_arg(args, i + 2, arg)
+            i <- i + 3
         } else if (arg == "--publish") {
-            i <- i + 1
-            result$image_publish <- args[i]
-            i <- i + 1
+            result$image_publish <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg == "--spawn") {
-            i <- i + 1
-            result$image_spawn <- args[i]
-            i <- i + 1
+            result$image_spawn <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg %in% c("--owned", "--shared", "--public")) {
             result$image_filter <- substring(arg, 3)
             i <- i + 1
         } else if (arg %in% c("--grant", "--revoke", "--transfer")) {
             field <- paste0("image_", substring(arg, 3))
-            i <- i + 1
-            if (i <= length(args)) {
-                result[[field]] <- args[i]
-                i <- i + 1
-            } else {
-                result[[field]] <- ""
-            }
-            if (i <= length(args) && !startsWith(args[i], "-")) {
-                result$image_target_key <- args[i]
-                i <- i + 1
-            }
+            result[[field]] <- require_arg(args, i + 1, arg)
+            result$image_target_key <- require_arg(args, i + 2, arg)
+            i <- i + 3
         } else if (arg == "--trusted") {
-            i <- i + 1
-            result$image_trusted <- if (i <= length(args)) args[i] else ""
-            i <- i + 1
+            result$image_trusted <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (arg == "--description") {
-            i <- i + 1
-            result$description <- args[i]
-            i <- i + 1
+            result$description <- require_arg(args, i + 1, arg)
+            i <- i + 2
         } else if (!startsWith(arg, "-")) {
             result$source_file <- arg
             i <- i + 1
@@ -4062,8 +4007,14 @@ main <- function() {
     raw <- commandArgs(trailingOnly = TRUE)
     acct <- -1L
     ai <- which(raw == "--account")
-    if (length(ai) > 0 && ai[1] < length(raw)) {
-        acct <- suppressWarnings(as.integer(raw[ai[1] + 1])); if (is.na(acct)) acct <- -1L
+    if (length(ai) > 0) {
+        val <- require_arg(raw, ai[1] + 1, "--account")
+        parsed <- suppressWarnings(as.integer(val))
+        if (!grepl("^[0-9]+$", val) || is.na(parsed) || parsed < 0L) {
+            cat(paste0(RED, "Error: --account requires a non-negative integer, got: ", val, RESET, "\n"), file = stderr())
+            quit(status = 1)
+        }
+        acct <- parsed
         raw <- raw[-c(ai[1], ai[1] + 1)]
     }
     if (length(raw) > 0 && raw[1] == "paas") {

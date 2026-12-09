@@ -2752,8 +2752,18 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
             esac
         fi
         if [ "${_args[$_i]}" = "--account" ]; then
+            if (( _i + 1 >= ${#_args[@]} )); then
+                echo -e "${RED}Error: --account requires a non-negative integer${RESET}" >&2
+                exit 1
+            fi
             _i=$((_i + 1))
             ACCOUNT_INDEX="${_args[$_i]}"
+            case "$ACCOUNT_INDEX" in
+                ''|*[!0-9]*)
+                    echo -e "${RED}Error: --account requires a non-negative integer, got: $ACCOUNT_INDEX${RESET}" >&2
+                    exit 1
+                    ;;
+            esac
         elif [ "${_args[$_i]}" = "--os" ] || [ "${_args[$_i]#--os=}" != "${_args[$_i]}" ]; then
             if [ "${_args[$_i]}" = "--os" ]; then
                 if [ $((_i + 1)) -ge ${#_args[@]} ]; then

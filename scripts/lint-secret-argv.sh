@@ -5218,5 +5218,469 @@ if [ -n "$w55_java_hits" ]; then
     fail=1
 fi
 
+# Wave 56-1: U1 async CLI parity (Go/Rust/PHP async languages subcommand,
+# Go/Rust async --account parsing, and PHP async makeRequest GET-body guard).
+w56_async_hits=""
+if [ -f clients/go/async/src/un_async.go ]; then
+    w56_go_main=$(w39_brace_body clients/go/async/src/un_async.go '^func[[:space:]]+CliMain[[:space:]]*\(' | grep -vE '^[[:space:]]*//')
+    if [ -z "$w56_go_main" ]; then
+        w56_async_hits="${w56_async_hits}clients/go/async/src/un_async.go: CliMain() not found
+"
+    else
+        printf '%s\n' "$w56_go_main" | grep -qE 'case[[:space:]]+"languages"[[:space:]]*:' \
+            || w56_async_hits="${w56_async_hits}clients/go/async/src/un_async.go: CliMain missing case \"languages\": dispatch
+"
+    fi
+    grep -qE '^func[[:space:]]+runLanguages[[:space:]]*\(' clients/go/async/src/un_async.go \
+        || w56_async_hits="${w56_async_hits}clients/go/async/src/un_async.go: missing func runLanguages
+"
+    w56_go_flags=$(w39_brace_body clients/go/async/src/un_async.go '^func[[:space:]]+parseGlobalFlags[[:space:]]*\(' | grep -vE '^[[:space:]]*//')
+    if [ -z "$w56_go_flags" ]; then
+        w56_async_hits="${w56_async_hits}clients/go/async/src/un_async.go: parseGlobalFlags() not found
+"
+    else
+        printf '%s\n' "$w56_go_flags" | grep -qF '"--account"' \
+            || w56_async_hits="${w56_async_hits}clients/go/async/src/un_async.go: parseGlobalFlags missing \"--account\" parsing
+"
+    fi
+fi
+if [ -f clients/rust/async/src/lib.rs ]; then
+    w56_rs_parse=$(awk '
+        !on && /^fn[[:space:]]+parse_args[[:space:]]*\(/ { on = 1 }
+        on {
+            print
+            t = $0; o = gsub(/\{/, "", t); t = $0; c = gsub(/\}/, "", t)
+            d += o - c; if (o > 0) seen = 1
+            if ((seen && d <= 0) || ++n > 1500) exit
+        }' clients/rust/async/src/lib.rs 2>/dev/null | grep -vE '^[[:space:]]*//')
+    if [ -z "$w56_rs_parse" ]; then
+        w56_async_hits="${w56_async_hits}clients/rust/async/src/lib.rs: parse_args() not found
+"
+    else
+        printf '%s\n' "$w56_rs_parse" | grep -qF '"--account"' \
+            || w56_async_hits="${w56_async_hits}clients/rust/async/src/lib.rs: parse_args missing \"--account\" parsing
+"
+        printf '%s\n' "$w56_rs_parse" | grep -qF '"languages"' \
+            || w56_async_hits="${w56_async_hits}clients/rust/async/src/lib.rs: parse_args missing \"languages\" parsing
+"
+    fi
+    w56_rs_main="$(w39_brace_body clients/rust/async/src/lib.rs '^async[[:space:]]+fn[[:space:]]+cli_main_async[[:space:]]*\(' | grep -vE '^[[:space:]]*//')
+$(w39_brace_body clients/rust/async/src/lib.rs '^pub[[:space:]]+fn[[:space:]]+cli_main[[:space:]]*\(' | grep -vE '^[[:space:]]*//')"
+    if [ -z "$(printf '%s' "$w56_rs_main" | tr -d '[:space:]')" ]; then
+        w56_async_hits="${w56_async_hits}clients/rust/async/src/lib.rs: cli_main / cli_main_async not found
+"
+    else
+        printf '%s\n' "$w56_rs_main" | grep -qF 'Some("languages")' \
+            || w56_async_hits="${w56_async_hits}clients/rust/async/src/lib.rs: cli_main missing Some(\"languages\") dispatch
+"
+    fi
+fi
+if [ -f clients/php/async/src/UnsandboxAsync.php ]; then
+    w56_php_main=$(w39_brace_body clients/php/async/src/UnsandboxAsync.php 'function[[:space:]]+cliMain[[:space:]]*\(' | grep -vE '^[[:space:]]*(//|\*)')
+    if [ -z "$w56_php_main" ]; then
+        w56_async_hits="${w56_async_hits}clients/php/async/src/UnsandboxAsync.php: cliMain() not found
+"
+    else
+        printf '%s\n' "$w56_php_main" | grep -qE "case[[:space:]]+'languages'[[:space:]]*:" \
+            || w56_async_hits="${w56_async_hits}clients/php/async/src/UnsandboxAsync.php: cliMain missing case 'languages': dispatch
+"
+    fi
+    grep -qE 'function[[:space:]]+cliHandleLanguages[[:space:]]*\(' clients/php/async/src/UnsandboxAsync.php \
+        || w56_async_hits="${w56_async_hits}clients/php/async/src/UnsandboxAsync.php: missing cliHandleLanguages
+"
+    w56_php_req=$(w39_brace_body clients/php/async/src/UnsandboxAsync.php 'function[[:space:]]+makeRequest[[:space:]]*\(' | grep -vE '^[[:space:]]*(//|\*)')
+    if [ -z "$w56_php_req" ]; then
+        w56_async_hits="${w56_async_hits}clients/php/async/src/UnsandboxAsync.php: makeRequest() not found
+"
+    else
+        printf '%s\n' "$w56_php_req" | grep -qE '\$body.*\$method[[:space:]]*!==[[:space:]]*['\''"]GET['\''"]|\$method[[:space:]]*!==[[:space:]]*['\''"]GET['\''"].*\$body' \
+            || w56_async_hits="${w56_async_hits}clients/php/async/src/UnsandboxAsync.php: makeRequest must guard \$body with \$method !== 'GET'
+"
+    fi
+fi
+if [ -n "$w56_async_hits" ]; then
+    echo "FAIL: async CLI languages / --account / PHP GET-body regression (Wave 56-1)"
+    printf '%s' "$w56_async_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 56-2: integer-parse and --account crash guards across D, Crystal,
+# Erlang, Raku, R, Bash, and COBOL.
+w56_int_hits=""
+if [ -f clients/d/sync/src/un.d ]; then
+    w56_d_int=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                if (L[i] !~ /to!int\(args\[\+\+i\]\)/ && L[i] !~ /to!int\(envAcct\)/) continue
+                guarded = 0
+                lo = (i - 3 > 1) ? i - 3 : 1
+                hi = (i + 3 < NR) ? i + 3 : NR
+                for (j = lo; j <= hi; j++) {
+                    if (L[j] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                    if (L[j] ~ /(^|[^A-Za-z0-9_])(try|catch)([^A-Za-z0-9_]|$)/) { guarded = 1; break }
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' clients/d/sync/src/un.d 2>/dev/null)
+    [ -n "$w56_d_int" ] && w56_int_hits="${w56_int_hits}${w56_d_int}
+"
+fi
+if [ -f clients/crystal/sync/src/un.cr ]; then
+    w56_cr_int=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*#/) continue
+                if (L[i] ~ /--account/ && L[i] ~ /\.to_i32([^?]|$)/) {
+                    print FILENAME ":" i ":" L[i]
+                }
+                if (L[i] ~ /--lines/ && L[i] ~ /\.to_i([^?0-9]|$)/) {
+                    print FILENAME ":" i ":" L[i]
+                }
+                if (L[i] ~ /when[[:space:]]+"--lines"/) {
+                    for (j = i + 1; j <= i + 4 && j <= NR; j++) {
+                        if (L[j] ~ /^[[:space:]]*(when[[:space:]]|else([[:space:]]|$)|end([[:space:]]|$))/) break
+                        if (L[j] !~ /^[[:space:]]*#/ && L[j] ~ /\.to_i([^?0-9]|$)/) {
+                            print FILENAME ":" j ":" L[j]
+                        }
+                    }
+                }
+            }
+        }
+    ' clients/crystal/sync/src/un.cr 2>/dev/null)
+    [ -n "$w56_cr_int" ] && w56_int_hits="${w56_int_hits}${w56_cr_int}
+"
+fi
+if [ -f clients/erlang/sync/src/un.erl ]; then
+    w56_erl_int=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*%/) continue
+                if (L[i] !~ /Vcpu[[:space:]]*=[[:space:]]*list_to_integer\(VcpuStr\)/) continue
+                ctx = (i > 1 ? L[i - 1] " " : "") L[i]
+                if (ctx !~ /(^|[^A-Za-z0-9_])(try|catch)([^A-Za-z0-9_]|$)/) {
+                    print FILENAME ":" i ":" L[i]
+                }
+            }
+        }
+    ' clients/erlang/sync/src/un.erl 2>/dev/null)
+    [ -n "$w56_erl_int" ] && w56_int_hits="${w56_int_hits}${w56_erl_int}
+"
+fi
+if [ -f clients/raku/sync/src/un.raku ]; then
+    w56_rk_int=$(grep -nHE '@args\[\$i[[:space:]]*\+[[:space:]]*1\]\.Int' clients/raku/sync/src/un.raku 2>/dev/null \
+        | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w56_rk_int" ] && w56_int_hits="${w56_int_hits}${w56_rk_int}
+"
+fi
+if [ -f clients/r/sync/src/un.r ]; then
+    w56_r_int=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*#/) continue
+                if (L[i] !~ /result\$account_index[[:space:]]*<-[[:space:]]*as\.integer\(args\[i\]\)/) continue
+                lo = (i - 6 > 1) ? i - 6 : 1
+                hi = (i + 4 < NR) ? i + 4 : NR
+                has_bounds = 0; has_na = 0
+                for (j = lo; j <= hi; j++) {
+                    if (L[j] ~ /^[[:space:]]*#/) continue
+                    if (L[j] ~ /length\(args\)|require_arg/) has_bounds = 1
+                    if (L[j] ~ /is\.na\(|grepl\(/) has_na = 1
+                }
+                if (!has_bounds || !has_na) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' clients/r/sync/src/un.r 2>/dev/null)
+    [ -n "$w56_r_int" ] && w56_int_hits="${w56_int_hits}${w56_r_int}
+"
+fi
+if [ -f clients/bash/sync/src/un.sh ]; then
+    w56_sh_acct=$(awk '
+        !on && /if[[:space:]]+\[[[:space:]]+"\$\{_args\[\$_i\]\}"[[:space:]]*=[[:space:]]*"--account"[[:space:]]*\]/ { on = 1; d = 0; print; next }
+        on {
+            if ($0 ~ /^[[:space:]]*if([[:space:]]|$)/) d++
+            else if ($0 ~ /^[[:space:]]*fi([[:space:]]|$)/) {
+                if (d == 0) exit
+                d--
+            } else if (d == 0 && $0 ~ /^[[:space:]]*(elif|else)([[:space:]]|$)/) exit
+            print
+        }
+    ' clients/bash/sync/src/un.sh 2>/dev/null | grep -vE '^[[:space:]]*#')
+    if [ -z "$w56_sh_acct" ]; then
+        w56_int_hits="${w56_int_hits}clients/bash/sync/src/un.sh: --account pre-scan branch not found
+"
+    else
+        printf '%s\n' "$w56_sh_acct" | grep -qE '_i[[:space:]]*\+[[:space:]]*1.*#_args' \
+            || w56_int_hits="${w56_int_hits}clients/bash/sync/src/un.sh: --account missing bounds check
+"
+        printf '%s\n' "$w56_sh_acct" | grep -qE '(\[!0-9\]|\[0-9\])' \
+            || w56_int_hits="${w56_int_hits}clients/bash/sync/src/un.sh: --account missing digit validation
+"
+    fi
+fi
+if [ -f clients/cobol/sync/src/un.cob ]; then
+    w56_cob_acct=$(awk '
+        { L[NR] = $0 }
+        END {
+            para = ""
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /WHEN[[:space:]]+WS-ARG1[[:space:]]*=[[:space:]]*"--account"/) {
+                    for (j = i; j <= NR; j++) {
+                        if (j > i && L[j] ~ /^[[:space:]]*(WHEN[[:space:]]|END-EVALUATE)/) break
+                        if (L[j] ~ /^[[:space:]]*\*>/) continue
+                        print L[j]
+                        if (L[j] ~ /PERFORM[[:space:]]+[A-Z0-9-]+/) {
+                            s = L[j]
+                            sub(/.*PERFORM[[:space:]]+/, "", s)
+                            sub(/[^A-Z0-9-].*/, "", s)
+                            if (s != "VARYING" && s != "UNTIL") para = s
+                        }
+                    }
+                    break
+                }
+            }
+            if (para != "") {
+                for (i = 1; i <= NR; i++) {
+                    if (L[i] ~ "^[[:space:]]{7}" para "\\.[[:space:]]*$") {
+                        for (j = i; j <= NR; j++) {
+                            if (j > i && L[j] ~ /^[[:space:]]{7}[A-Z0-9-]+\.[[:space:]]*$/) break
+                            if (L[j] ~ /^[[:space:]]*\*>/) continue
+                            print L[j]
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    ' clients/cobol/sync/src/un.cob 2>/dev/null)
+    if [ -z "$w56_cob_acct" ]; then
+        w56_int_hits="${w56_int_hits}clients/cobol/sync/src/un.cob: WHEN WS-ARG1 = \"--account\" branch not found
+"
+    else
+        printf '%s\n' "$w56_cob_acct" | grep -qF 'ON EXCEPTION' \
+            || w56_int_hits="${w56_int_hits}clients/cobol/sync/src/un.cob: --account missing ON EXCEPTION bounds guard
+"
+        printf '%s\n' "$w56_cob_acct" | grep -qE '(NUMERIC|TEST-NUMVAL|<[[:space:]]*"0"|>[[:space:]]*"9")' \
+            || w56_int_hits="${w56_int_hits}clients/cobol/sync/src/un.cob: --account missing digit/numeric validation
+"
+    fi
+fi
+if [ -n "$w56_int_hits" ]; then
+    echo "FAIL: unguarded integer parse or --account validation regression (Wave 56-2)"
+    printf '%s' "$w56_int_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 56-3: reject unguarded CLI argv indexing outside require_arg /
+# require-arg / Get-RequiredArg helpers or explicit bounds checks across
+# V, Raku, R, Lua, Tcl, and PowerShell.
+w56_oob_hits=""
+if [ -f clients/v/sync/src/un.v ]; then
+    w56_v_h=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*\/\//) continue
+                if (L[i] !~ /args\[i\]/) continue
+                if (L[i] ~ /^[[:space:]]*(match|if|else[[:space:]]+if)[[:space:]]+.*args\[i\]/ || L[i] ~ /^[[:space:]]*a[[:space:]]*:=[[:space:]]*args\[i\]/) continue
+                if (L[i] ~ /require_arg[[:space:]]*\(/) continue
+                has_inc = 0
+                inc_lo = (i - 3 > 1) ? i - 3 : 1
+                for (k = i; k >= inc_lo; k--) {
+                    if (L[k] ~ /^[[:space:]]*\/\//) continue
+                    if (k < i && L[k] ~ /^[[:space:]]*(\x27--|\x27-[a-zA-Z]|else[[:space:]]+if|match[[:space:]]|for[[:space:]]|fn[[:space:]])/) break
+                    if (k == i) {
+                        if (L[k] ~ /(^|[^A-Za-z0-9_])i\+\+.*args\[i\]/) { has_inc = 1; break }
+                    } else if (L[k] ~ /(^|[^A-Za-z0-9_])i\+\+/) { has_inc = 1; break }
+                }
+                if (!has_inc) continue
+                guarded = 0
+                lo = (i - 10 > 1) ? i - 10 : 1
+                for (j = i; j >= lo; j--) {
+                    if (L[j] ~ /^[[:space:]]*\/\//) continue
+                    if (L[j] ~ /fn[[:space:]]+require_arg[[:space:]]*\(/ ||
+                        L[j] ~ /(^|[^A-Za-z0-9_])has_next([^A-Za-z0-9_]|$)/ ||
+                        L[j] ~ /i[[:space:]]*\+[[:space:]]*[12][[:space:]]*(<|>=)/ ||
+                        L[j] ~ /i[[:space:]]*(<|>=)[[:space:]]*args\.len/) {
+                        guarded = 1; break
+                    }
+                    if (j < i && L[j] ~ /^[[:space:]]*(\x27--|\x27-[a-zA-Z]|else[[:space:]]+if|match[[:space:]]|for[[:space:]]|fn[[:space:]])/) break
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' clients/v/sync/src/un.v 2>/dev/null)
+    [ -n "$w56_v_h" ] && w56_oob_hits="${w56_oob_hits}${w56_v_h}
+"
+fi
+if [ -f clients/raku/sync/src/un.raku ]; then
+    w56_rk_h=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*#/) continue
+                if (L[i] !~ /@args\[\$i\]/) continue
+                if (L[i] ~ /^[[:space:]]*(given|if|elsif|unless)[[:space:]]+.*@args\[\$i\]/) continue
+                has_inc = 0
+                inc_lo = (i - 2 > 1) ? i - 2 : 1
+                for (k = i; k >= inc_lo; k--) {
+                    if (L[k] ~ /^[[:space:]]*#/) continue
+                    if (k < i && L[k] ~ /^[[:space:]]*(when[[:space:]]|elsif[[:space:]]|given[[:space:]]|sub[[:space:]])/) break
+                    if (L[k] ~ /\$i\+\+/) { has_inc = 1; break }
+                }
+                if (!has_inc) continue
+                guarded = 0
+                lo = (i - 10 > 1) ? i - 10 : 1
+                for (j = i; j >= lo; j--) {
+                    if (L[j] ~ /^[[:space:]]*#/) continue
+                    if (L[j] ~ /sub[[:space:]]+require-arg[[:space:]]*\(/ ||
+                        L[j] ~ /\$i[[:space:]]*\+[[:space:]]*[12][[:space:]]*(<|>=)/ ||
+                        L[j] ~ /\$i[[:space:]]*(<|>=)[[:space:]]*@args\.elems/) {
+                        guarded = 1; break
+                    }
+                    if (j < i && L[j] ~ /^[[:space:]]*(when[[:space:]]|elsif[[:space:]]|given[[:space:]]|sub[[:space:]])/) break
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' clients/raku/sync/src/un.raku 2>/dev/null)
+    [ -n "$w56_rk_h" ] && w56_oob_hits="${w56_oob_hits}${w56_rk_h}
+"
+fi
+if [ -f clients/r/sync/src/un.r ]; then
+    w56_r_h=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*#/) continue
+                if (L[i] !~ /args\[i\]/) continue
+                if (L[i] ~ /^[[:space:]]*arg[[:space:]]*<-[[:space:]]*args\[i\]/) continue
+                has_inc = 0
+                inc_lo = (i - 3 > 1) ? i - 3 : 1
+                for (k = i; k >= inc_lo; k--) {
+                    if (L[k] ~ /^[[:space:]]*#/) continue
+                    if (k < i && L[k] ~ /^[[:space:]]*\}[[:space:]]*else/) break
+                    if (L[k] ~ /i[[:space:]]*<-[[:space:]]*i[[:space:]]*\+[[:space:]]*1/) { has_inc = 1; break }
+                }
+                if (!has_inc) continue
+                guarded = 0
+                lo = (i - 10 > 1) ? i - 10 : 1
+                for (j = i; j >= lo; j--) {
+                    if (L[j] ~ /^[[:space:]]*#/) continue
+                    if (L[j] ~ /require_arg[[:space:]]*<-[[:space:]]*function/ ||
+                        L[j] ~ /length\(args\)/) {
+                        guarded = 1; break
+                    }
+                    if (j < i && L[j] ~ /^[[:space:]]*\}[[:space:]]*else[[:space:]]+if/) break
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' clients/r/sync/src/un.r 2>/dev/null)
+    [ -n "$w56_r_h" ] && w56_oob_hits="${w56_oob_hits}${w56_r_h}
+"
+fi
+if [ -f clients/lua/sync/src/un.lua ]; then
+    w56_lua_h=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*--/) continue
+                if (L[i] !~ /args\[i\]/) continue
+                if (L[i] ~ /^[[:space:]]*(if|elseif)[[:space:]]+.*args\[i\]/) continue
+                has_inc = 0
+                inc_lo = (i - 3 > 1) ? i - 3 : 1
+                for (k = i; k >= inc_lo; k--) {
+                    if (L[k] ~ /^[[:space:]]*--/) continue
+                    if (k < i && L[k] ~ /^[[:space:]]*(elseif|if[[:space:]]+args\[i\]|function[[:space:]])/) break
+                    if (L[k] ~ /i[[:space:]]*=[[:space:]]*i[[:space:]]*\+[[:space:]]*1/) { has_inc = 1; break }
+                }
+                if (!has_inc) continue
+                guarded = 0
+                lo = (i - 10 > 1) ? i - 10 : 1
+                for (j = i; j >= lo; j--) {
+                    if (L[j] ~ /^[[:space:]]*--/) continue
+                    if (L[j] ~ /function[[:space:]]+require_arg[[:space:]]*\(/ ||
+                        L[j] ~ /i[[:space:]]*\+[[:space:]]*[12][[:space:]]*(>|<=|<|>=)[[:space:]]*#args/ ||
+                        L[j] ~ /i[[:space:]]*(>|<=|<|>=)[[:space:]]*#args/) {
+                        guarded = 1; break
+                    }
+                    if (j < i && L[j] ~ /^[[:space:]]*(elseif|if[[:space:]]+args\[i\]|function[[:space:]])/) break
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' clients/lua/sync/src/un.lua 2>/dev/null)
+    [ -n "$w56_lua_h" ] && w56_oob_hits="${w56_oob_hits}${w56_lua_h}
+"
+fi
+if [ -f clients/tcl/sync/src/un.tcl ]; then
+    w56_tcl_h=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*#/) continue
+                if (L[i] !~ /\[lindex[[:space:]]+\$(args|argv)[[:space:]]+(\$i|\[incr[[:space:]]+i\])\]/) continue
+                if (L[i] ~ /^[[:space:]]*set[[:space:]]+(arg|a)[[:space:]]+\[lindex[[:space:]]+\$(args|argv)[[:space:]]+\$i\]/) continue
+                has_inc = 0
+                inc_lo = (i - 2 > 1) ? i - 2 : 1
+                for (k = i; k >= inc_lo; k--) {
+                    if (L[k] ~ /^[[:space:]]*#/) continue
+                    if (L[k] ~ /(^|[^A-Za-z0-9_])incr[[:space:]]+i([^A-Za-z0-9_]|$)/) { has_inc = 1; break }
+                }
+                if (!has_inc) continue
+                guarded = 0
+                lo = (i - 10 > 1) ? i - 10 : 1
+                for (j = i; j >= lo; j--) {
+                    if (L[j] ~ /^[[:space:]]*#/) continue
+                    if (L[j] ~ /proc[[:space:]]+require_arg[[:space:]]/ ||
+                        L[j] ~ /\$i[[:space:]]*\+[[:space:]]*[12][[:space:]]*(>=|<)[[:space:]]*\[llength[[:space:]]+\$(args|argv)\]/ ||
+                        L[j] ~ /&&[[:space:]]*\$has([^A-Za-z0-9_]|$)/) {
+                        guarded = 1; break
+                    }
+                    if (j < i && L[j] ~ /^[[:space:]]*(--[a-z-]+|-[a-zA-Z]|[}]?[[:space:]]*elseif[[:space:]]|proc[[:space:]])/) break
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' clients/tcl/sync/src/un.tcl 2>/dev/null)
+    [ -n "$w56_tcl_h" ] && w56_oob_hits="${w56_oob_hits}${w56_tcl_h}
+"
+fi
+if [ -f clients/powershell/sync/src/un.ps1 ]; then
+    w56_ps_h=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*#/) continue
+                if (L[i] !~ /\$(CmdArgs|effectiveArgs|args)\[\$i[[:space:]]*\+[[:space:]]*[12]\]/) continue
+                guarded = 0
+                lo = (i - 10 > 1) ? i - 10 : 1
+                for (j = i; j >= lo; j--) {
+                    if (L[j] ~ /^[[:space:]]*#/) continue
+                    if (L[j] ~ /function[[:space:]]+Get-RequiredArg/ ||
+                        L[j] ~ /\(?\$i[[:space:]]*\+[[:space:]]*[12]\)?[[:space:]]*-(lt|ge)[[:space:]]*\$(CmdArgs|effectiveArgs|args)\.Count/) {
+                        guarded = 1; break
+                    }
+                    if (j < i && L[j] ~ /^[[:space:]]*("--[a-z-]+|"-[a-zA-Z]|function[[:space:]]|\{[[:space:]]*\$_[[:space:]]*-(eq|ceq))/) break
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' clients/powershell/sync/src/un.ps1 2>/dev/null)
+    [ -n "$w56_ps_h" ] && w56_oob_hits="${w56_oob_hits}${w56_ps_h}
+"
+fi
+if [ -n "$w56_oob_hits" ]; then
+    echo "FAIL: unguarded CLI argv indexing (Wave 56-3)"
+    printf '%s' "$w56_oob_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

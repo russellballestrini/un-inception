@@ -3003,8 +3003,32 @@ int main(string[] args) {
 
     // First pass: scan for --account N and -p flags
     for (size_t i = 1; i < args.length; i++) {
-        if (args[i] == "--account" && i+1 < args.length) {
-            accountIndex = to!int(args[++i]);
+        if (args[i] == "--account") {
+            if (i + 1 >= args.length) {
+                stderr.writefln("%sError: --account requires a non-negative integer%s", RED, RESET);
+                return 1;
+            }
+            string val = args[++i];
+            if (val.length == 0) {
+                stderr.writefln("%sError: --account requires a non-negative integer, got: %s%s", RED, val, RESET);
+                return 1;
+            }
+            foreach (char ch; val) {
+                if (ch < '0' || ch > '9') {
+                    stderr.writefln("%sError: --account requires a non-negative integer, got: %s%s", RED, val, RESET);
+                    return 1;
+                }
+            }
+            try {
+                accountIndex = to!int(val);
+            } catch (ConvException) {
+                stderr.writefln("%sError: --account requires a non-negative integer, got: %s%s", RED, val, RESET);
+                return 1;
+            }
+            if (accountIndex < 0) {
+                stderr.writefln("%sError: --account requires a non-negative integer, got: %s%s", RED, val, RESET);
+                return 1;
+            }
         } else if (args[i] == "-p" && i+1 < args.length) {
             explicitPublicKey = args[++i];
         }
@@ -3036,9 +3060,16 @@ int main(string[] args) {
         }
 
         // Try UNSANDBOX_ACCOUNT env var to pick a row
-        int envAccount = -1;
+        int envAccount = 0;
         string envAcct = environment.get("UNSANDBOX_ACCOUNT", "");
-        if (!envAcct.empty) envAccount = to!int(envAcct);
+        if (!envAcct.empty) {
+            try {
+                envAccount = to!int(envAcct);
+            } catch (ConvException) {
+                envAccount = 0;
+            }
+            if (envAccount < 0) envAccount = 0;
+        }
 
         if (publicKey.empty) {
             string udir = unsandboxDir();

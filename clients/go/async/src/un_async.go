@@ -3181,20 +3181,22 @@ const (
 // CLIOptions holds parsed CLI arguments
 type CLIOptions struct {
 	// Global options
-	Shell     string
-	Env       []string
-	Files     []string
-	FilePaths []string
-	Artifacts bool
-	OutputDir string
-	PublicKey string
-	SecretKey string
-	Network   string
-	OS        string // --os: "linux" or "freebsd"; empty means omit the field
-	VCPU      int
-	VCPUError string
-	Yes       bool
-	Help      bool
+	Shell        string
+	Env          []string
+	Files        []string
+	FilePaths    []string
+	Artifacts    bool
+	OutputDir    string
+	PublicKey    string
+	SecretKey    string
+	Network      string
+	OS           string // --os: "linux" or "freebsd"; empty means omit the field
+	VCPU         int
+	VCPUError    string
+	Yes          bool
+	Help         bool
+	AccountIndex int // -1 means not specified
+	AccountError string
 
 	// Command
 	Command    string
@@ -3216,6 +3218,7 @@ Usage:
   un key                            Check API key
   un key --rotate [--otp CODE]      Rotate API secret (sudo OTP)
   un key --buy-credit               Open portal to buy credit
+  un languages [--json]             List available languages
   un paas logs [options]            Fetch or stream PaaS logs
 
 Global Options:
@@ -3227,6 +3230,7 @@ Global Options:
   -o, --output DIR       Output directory for artifacts
   -p, --public-key KEY   API public key
   -k, --secret-key KEY   API secret key
+      --account N        Select account row N from accounts.csv (overrides env vars)
   -n, --network MODE     Network: zerotrust (default) or semitrusted
   --os OS                Target OS: linux (default) or freebsd (execute, session, service)
   -v, --vcpu N           vCPU count (1-8)
@@ -5447,12 +5451,15 @@ func credentialsCsvPath(opts *CLIOptions) string {
 	if opts.PublicKey != "" && opts.SecretKey != "" {
 		return ""
 	}
-	if os.Getenv("UNSANDBOX_PUBLIC_KEY") != "" && os.Getenv("UNSANDBOX_SECRET_KEY") != "" {
-		return ""
-	}
-	index := 0
-	if v, err := strconv.Atoi(os.Getenv("UNSANDBOX_ACCOUNT")); err == nil {
-		index = v
+	index := opts.AccountIndex
+	if index < 0 {
+		if os.Getenv("UNSANDBOX_PUBLIC_KEY") != "" && os.Getenv("UNSANDBOX_SECRET_KEY") != "" {
+			return ""
+		}
+		index = 0
+		if v, err := strconv.Atoi(os.Getenv("UNSANDBOX_ACCOUNT")); err == nil {
+			index = v
+		}
 	}
 	candidates := []string{}
 	if dir, err := getUnsandboxDir(); err == nil {
@@ -5644,6 +5651,39 @@ func runKeyRotate(creds *Credentials, opts *CLIOptions, otpFlag string) int {
 	return ExitSuccess
 }
 
+// runLanguages handles the languages command
+func runLanguages(creds *Credentials, args []string) int {
+	// Check for --json flag
+	jsonOutput := false
+	for _, arg := range args {
+		if arg == "--json" {
+			jsonOutput = true
+		}
+	}
+
+	result := <-GetLanguages(creds)
+	if result.Err != nil {
+		return cliErrorFrom(result.Err, ExitAPIError)
+	}
+
+	languages := result.Languages
+	if languages == nil {
+		languages = []string{}
+	}
+
+	if jsonOutput {
+		// Output as JSON array
+		jsonOut, _ := json.Marshal(languages)
+		fmt.Println(string(jsonOut))
+	} else {
+		// Output one language per line (pipe-friendly)
+		for _, lang := range languages {
+			fmt.Println(lang)
+		}
+	}
+	return ExitSuccess
+}
+
 // osMissingValue marks a --os flag given without a value (fails NormalizeOS).
 const osMissingValue = "\x00missing"
 
@@ -5667,7 +5707,7 @@ func NormalizeOS(v string) (string, error) {
 
 // parseGlobalFlags parses global CLI options
 func parseGlobalFlags(args []string) (*CLIOptions, []string) {
-	opts := &CLIOptions{}
+	opts := &CLIOptions{AccountIndex: -1}
 	remaining := []string{}
 	inSubcommand := false
 
@@ -5718,6 +5758,29 @@ func parseGlobalFlags(args []string) (*CLIOptions, []string) {
 			if i+1 < len(args) {
 				opts.SecretKey = args[i+1]
 				i++
+			}
+		case arg == "--account":
+			if i+1 >= len(args) {
+				opts.AccountError = "--account requires a non-negative integer"
+			} else {
+				raw := args[i+1]
+				v, err := strconv.Atoi(raw)
+				if err != nil || v < 0 {
+					opts.AccountError = fmt.Sprintf("invalid --account '%s' (expected non-negative integer)", raw)
+				} else {
+					opts.AccountIndex = v
+					opts.AccountError = ""
+				}
+				i++
+			}
+		case strings.HasPrefix(arg, "--account="):
+			raw := strings.TrimPrefix(arg, "--account=")
+			v, err := strconv.Atoi(raw)
+			if err != nil || v < 0 {
+				opts.AccountError = fmt.Sprintf("invalid --account '%s' (expected non-negative integer)", raw)
+			} else {
+				opts.AccountIndex = v
+				opts.AccountError = ""
 			}
 		case arg == "-n" || arg == "--network":
 			if i+1 < len(args) {
@@ -5770,7 +5833,7 @@ func parseGlobalFlags(args []string) (*CLIOptions, []string) {
 		default:
 			if len(remaining) == 0 {
 				switch arg {
-				case "session", "service", "snapshot", "image", "key":
+				case "session", "service", "snapshot", "image", "key", "languages":
 					inSubcommand = true
 				}
 			}
@@ -5816,6 +5879,10 @@ func CliMain() {
 		fmt.Fprintf(os.Stderr, "Error: %s\n", opts.VCPUError)
 		os.Exit(ExitInvalidArgs)
 	}
+	if opts.AccountError != "" {
+		fmt.Fprintf(os.Stderr, "Error: %s\n", opts.AccountError)
+		os.Exit(ExitInvalidArgs)
+	}
 
 	if opts.Help && len(remaining) == 0 {
 		printUsage()
@@ -5827,7 +5894,7 @@ func CliMain() {
 	cmdArgs := remaining
 	if len(remaining) > 0 {
 		switch remaining[0] {
-		case "session", "service", "snapshot", "image", "key":
+		case "session", "service", "snapshot", "image", "key", "languages":
 			command = remaining[0]
 			cmdArgs = remaining[1:]
 		default:
@@ -5850,14 +5917,14 @@ func CliMain() {
 		case "image":
 			printImageUsage()
 			os.Exit(ExitSuccess)
-		case "key", "execute", "":
+		case "key", "languages", "execute", "":
 			printUsage()
 			os.Exit(ExitSuccess)
 		}
 	}
 
 	// Resolve credentials
-	creds, err := ResolveCredentials(opts.PublicKey, opts.SecretKey)
+	creds, err := resolvePaasCredentials(opts.PublicKey, opts.SecretKey, opts.AccountIndex)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %s\n", err)
 		os.Exit(ExitAuthError)
@@ -5903,6 +5970,8 @@ func CliMain() {
 		} else {
 			exitCode = runKey(creds)
 		}
+	case "languages":
+		exitCode = runLanguages(creds, cmdArgs)
 	default:
 		printUsage()
 		exitCode = ExitInvalidArgs

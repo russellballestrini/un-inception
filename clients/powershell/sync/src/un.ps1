@@ -1550,6 +1550,15 @@ function Assert-PathId {
     return $Id
 }
 
+function Get-RequiredArg {
+    param($Arr, [int]$Idx, [string]$Flag)
+    if ($null -eq $Arr -or $Idx -ge $Arr.Count) {
+        [Console]::Error.WriteLine("Error: $Flag requires a value")
+        exit 1
+    }
+    return $Arr[$Idx]
+}
+
 function Invoke-Image {
     param($CmdArgs)
 
@@ -1578,42 +1587,43 @@ function Invoke-Image {
     $transferKey = $null
 
     for ($i = 0; $i -lt $CmdArgs.Count; $i++) {
-        switch ($CmdArgs[$i]) {
+        $flag = $CmdArgs[$i]
+        switch ($flag) {
             "--owned" { $listFilter = "owned" }
             "--shared" { $listFilter = "shared" }
             "--public" { $listFilter = "public" }
             "--grant" {
-                $grantId = $CmdArgs[$i + 1]
-                $grantKey = $CmdArgs[$i + 2]
+                $grantId = Get-RequiredArg $CmdArgs ($i + 1) $flag
+                $grantKey = Get-RequiredArg $CmdArgs ($i + 2) $flag
                 $i += 2
             }
             "--revoke" {
-                $revokeId = $CmdArgs[$i + 1]
-                $revokeKey = $CmdArgs[$i + 2]
+                $revokeId = Get-RequiredArg $CmdArgs ($i + 1) $flag
+                $revokeKey = Get-RequiredArg $CmdArgs ($i + 2) $flag
                 $i += 2
             }
-            "--trusted" { $trustedId = $CmdArgs[$i + 1]; $i++ }
+            "--trusted" { $trustedId = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
             "--transfer" {
-                $transferId = $CmdArgs[$i + 1]
-                $transferKey = $CmdArgs[$i + 2]
+                $transferId = Get-RequiredArg $CmdArgs ($i + 1) $flag
+                $transferKey = Get-RequiredArg $CmdArgs ($i + 2) $flag
                 $i += 2
             }
-            "--description" { $description = $CmdArgs[$i + 1]; $i++ }
-            "--info" { $infoId = $CmdArgs[$i + 1]; $i++ }
-            "--delete" { $deleteId = $CmdArgs[$i + 1]; $i++ }
-            "--lock" { $lockId = $CmdArgs[$i + 1]; $i++ }
-            "--unlock" { $unlockId = $CmdArgs[$i + 1]; $i++ }
-            "--publish" { $publishId = $CmdArgs[$i + 1]; $i++ }
-            "--source-type" { $sourceType = $CmdArgs[$i + 1]; $i++ }
+            "--description" { $description = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
+            "--info" { $infoId = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
+            "--delete" { $deleteId = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
+            "--lock" { $lockId = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
+            "--unlock" { $unlockId = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
+            "--publish" { $publishId = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
+            "--source-type" { $sourceType = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
             "--visibility" {
-                $visibilityId = $CmdArgs[$i + 1]
-                $visibilityMode = $CmdArgs[$i + 2]
+                $visibilityId = Get-RequiredArg $CmdArgs ($i + 1) $flag
+                $visibilityMode = Get-RequiredArg $CmdArgs ($i + 2) $flag
                 $i += 2
             }
-            "--spawn" { $spawnId = $CmdArgs[$i + 1]; $i++ }
-            "--clone" { $cloneId = $CmdArgs[$i + 1]; $i++ }
-            "--name" { $name = $CmdArgs[$i + 1]; $i++ }
-            "--ports" { $ports = $CmdArgs[$i + 1]; $i++ }
+            "--spawn" { $spawnId = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
+            "--clone" { $cloneId = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
+            "--name" { $name = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
+            "--ports" { $ports = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
         }
     }
 
@@ -1777,18 +1787,19 @@ function Invoke-Snapshot {
     $ports = $null
 
     for ($i = 0; $i -lt $CmdArgs.Count; $i++) {
-        switch ($CmdArgs[$i]) {
-            "--info" { $infoId = $CmdArgs[$i + 1]; $i++ }
-            "--delete" { $deleteId = $CmdArgs[$i + 1]; $i++ }
-            "--lock" { $lockId = $CmdArgs[$i + 1]; $i++ }
-            "--unlock" { $unlockId = $CmdArgs[$i + 1]; $i++ }
-            "--restore" { $restoreId = $CmdArgs[$i + 1]; $i++ }
-            "--clone" { $cloneId = $CmdArgs[$i + 1]; $i++ }
-            "--type" { $cloneType = $CmdArgs[$i + 1]; $i++ }
-            "--name" { $name = $CmdArgs[$i + 1]; $i++ }
-            "--shell" { $shell = $CmdArgs[$i + 1]; $i++ }
-            "-s" { $shell = $CmdArgs[$i + 1]; $i++ }
-            "--ports" { $ports = $CmdArgs[$i + 1]; $i++ }
+        $flag = $CmdArgs[$i]
+        switch ($flag) {
+            "--info" { $infoId = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
+            "--delete" { $deleteId = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
+            "--lock" { $lockId = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
+            "--unlock" { $unlockId = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
+            "--restore" { $restoreId = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
+            "--clone" { $cloneId = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
+            "--type" { $cloneType = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
+            "--name" { $name = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
+            "--shell" { $shell = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
+            "-s" { $shell = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
+            "--ports" { $ports = Get-RequiredArg $CmdArgs ($i + 1) $flag; $i++ }
         }
     }
 
@@ -2871,8 +2882,18 @@ Key options:
 # Pre-parse --account N from args, strip from effective arg list
 $effectiveArgs = @()
 for ($i = 0; $i -lt $args.Count; $i++) {
-    if ($args[$i] -eq "--account" -and ($i + 1) -lt $args.Count) {
-        try { $script:AccountIndex = [int]$args[$i + 1] } catch {}
+    if ($args[$i] -eq "--account") {
+        if (($i + 1) -ge $args.Count) {
+            [Console]::Error.WriteLine("Error: --account requires a non-negative integer")
+            exit 1
+        }
+        $acctVal = "$($args[$i + 1])"
+        $parsedAcct = 0
+        if ($acctVal -notmatch '^\d+$' -or -not [int]::TryParse($acctVal, [ref]$parsedAcct)) {
+            [Console]::Error.WriteLine("Error: --account requires a non-negative integer, got: $acctVal")
+            exit 1
+        }
+        $script:AccountIndex = $parsedAcct
         $i++
     } elseif ($args[$i] -eq "--os" -or "$($args[$i])".StartsWith("--os=")) {
         if ($args[$i] -eq "--os") {
@@ -2942,9 +2963,10 @@ if ($effectiveArgs[0] -eq "session") {
                 $i++
             }
             { $_ -eq "-e" -or $_ -eq "--env" } {
-                $kv = "$($effectiveArgs[$i+1])" -split "=", 2
+                $envArg = "$(Get-RequiredArg $effectiveArgs ($i + 1) $effectiveArgs[$i])"
+                $kv = $envArg -split "=", 2
                 if ($kv.Count -lt 2 -or -not $kv[0]) {
-                    [Console]::Error.WriteLine("Error: Invalid env format '$($effectiveArgs[$i+1])' (expected KEY=VAL)")
+                    [Console]::Error.WriteLine("Error: Invalid env format '$envArg' (expected KEY=VAL)")
                     exit 2
                 }
                 $envVars[$kv[0]] = $kv[1]
@@ -2970,7 +2992,7 @@ if ($effectiveArgs[0] -eq "session") {
                 }
                 $i++
             }
-            { $_ -eq "-n" -or $_ -eq "--network" } { $network = $effectiveArgs[$i+1]; $i++ }
+            { $_ -eq "-n" -or $_ -eq "--network" } { $network = Get-RequiredArg $effectiveArgs ($i + 1) $effectiveArgs[$i]; $i++ }
             { $_ -eq "-v" -or $_ -eq "--vcpu" } {
                 if (($i + 1) -ge $effectiveArgs.Count -or -not $effectiveArgs[$i+1]) {
                     [Console]::Error.WriteLine("Error: $($effectiveArgs[$i]) requires a value")
@@ -2988,7 +3010,7 @@ if ($effectiveArgs[0] -eq "session") {
                 $vcpu = $vcpuVal
                 $i++
             }
-            { $_ -eq "-s" -or $_ -eq "--shell" } { $inlineLanguage = $effectiveArgs[$i+1]; $i++ }
+            { $_ -eq "-s" -or $_ -eq "--shell" } { $inlineLanguage = Get-RequiredArg $effectiveArgs ($i + 1) $effectiveArgs[$i]; $i++ }
             default {
                 if ($effectiveArgs[$i].StartsWith("-")) {
                     Write-Error "${RED}Unknown option: $($effectiveArgs[$i])${RESET}"

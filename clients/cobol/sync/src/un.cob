@@ -122,6 +122,10 @@
        01  WS-ACCOUNT-INDEX    PIC S9(4) VALUE -1.
        01  WS-ACCOUNT-STR      PIC X(16).
        01  WS-ACCT-POS         PIC 9(4) VALUE 0.
+       01  WS-ACCT-LEN         PIC 9(4) VALUE 0.
+       01  WS-ACCT-CH          PIC X.
+       01  WS-ACCT-BAD         PIC X VALUE "N".
+       01  WS-ACCT-NUM         PIC 9(16) VALUE 0.
        01  WS-ERROR-MSG        PIC X(256).
        01  WS-API-BASE         PIC X(512).
        01  WS-CRED-SRC         PIC X(512).
@@ -368,9 +372,55 @@
                    WHEN WS-ARG1 = "-n" OR WS-ARG1 = "--network"
                        PERFORM PARSE-NETWORK-FLAG
                    WHEN WS-ARG1 = "--account"
+                       MOVE SPACES TO WS-ACCOUNT-STR
                        ACCEPT WS-ACCOUNT-STR FROM ARGUMENT-VALUE
-                       MOVE FUNCTION NUMVAL(WS-ACCOUNT-STR)
-                           TO WS-ACCOUNT-INDEX
+                           ON EXCEPTION
+                               DISPLAY "Error: --account requires a "
+                                   "non-negative integer" UPON SYSERR
+                               MOVE 1 TO RETURN-CODE
+                               STOP RUN
+                       END-ACCEPT
+                       MOVE FUNCTION TRIM(WS-ACCOUNT-STR)
+                           TO WS-ACCOUNT-STR
+                       MOVE "N" TO WS-ACCT-BAD
+                       IF WS-ACCOUNT-STR = SPACES
+                           MOVE "Y" TO WS-ACCT-BAD
+                       ELSE
+                           MOVE FUNCTION LENGTH(
+                               FUNCTION TRIM(WS-ACCOUNT-STR TRAILING))
+                               TO WS-ACCT-LEN
+                           IF WS-ACCT-LEN = 0
+                               MOVE "Y" TO WS-ACCT-BAD
+                           ELSE
+                               PERFORM VARYING WS-ACCT-POS
+                                   FROM 1 BY 1
+                                   UNTIL WS-ACCT-POS > WS-ACCT-LEN
+                                       OR WS-ACCT-BAD = "Y"
+                                   MOVE WS-ACCOUNT-STR(WS-ACCT-POS:1)
+                                       TO WS-ACCT-CH
+                                   IF WS-ACCT-CH < "0"
+                                       OR WS-ACCT-CH > "9"
+                                       MOVE "Y" TO WS-ACCT-BAD
+                                   END-IF
+                               END-PERFORM
+                           END-IF
+                       END-IF
+                       IF WS-ACCT-BAD = "Y"
+                           DISPLAY "Error: --account must be a "
+                               "non-negative integer" UPON SYSERR
+                           MOVE 1 TO RETURN-CODE
+                           STOP RUN
+                       END-IF
+                       MOVE FUNCTION NUMVAL(
+                           WS-ACCOUNT-STR(1:WS-ACCT-LEN))
+                           TO WS-ACCT-NUM
+                       IF WS-ACCT-NUM > 9999
+                           DISPLAY "Error: --account index out of range"
+                               UPON SYSERR
+                           MOVE 1 TO RETURN-CODE
+                           STOP RUN
+                       END-IF
+                       MOVE WS-ACCT-NUM TO WS-ACCOUNT-INDEX
                    WHEN WS-ARG1 = "--os" OR WS-ARG1(1:5) = "--os="
                        PERFORM PARSE-OS-FLAG
                    WHEN OTHER
@@ -3090,10 +3140,59 @@
                        END-IF
                    WHEN "--account"
                        PERFORM PAAS-NEXT-VAL
-                       IF WS-LOG-HAS = "Y"
-                           MOVE FUNCTION NUMVAL(WS-LOG-VAL)
-                               TO WS-ACCOUNT-INDEX
+                       IF WS-LOG-HAS = "N"
+                           DISPLAY "Error: --account requires a "
+                               "non-negative integer" UPON SYSERR
+                           MOVE 1 TO RETURN-CODE
+                           STOP RUN
                        END-IF
+                       IF WS-LOG-VAL(17:) NOT = SPACES
+                           DISPLAY "Error: --account must be a "
+                               "non-negative integer" UPON SYSERR
+                           MOVE 1 TO RETURN-CODE
+                           STOP RUN
+                       END-IF
+                       MOVE FUNCTION TRIM(WS-LOG-VAL(1:16))
+                           TO WS-ACCOUNT-STR
+                       MOVE "N" TO WS-ACCT-BAD
+                       IF WS-ACCOUNT-STR = SPACES
+                           MOVE "Y" TO WS-ACCT-BAD
+                       ELSE
+                           MOVE FUNCTION LENGTH(
+                               FUNCTION TRIM(WS-ACCOUNT-STR TRAILING))
+                               TO WS-ACCT-LEN
+                           IF WS-ACCT-LEN = 0
+                               MOVE "Y" TO WS-ACCT-BAD
+                           ELSE
+                               PERFORM VARYING WS-ACCT-POS
+                                   FROM 1 BY 1
+                                   UNTIL WS-ACCT-POS > WS-ACCT-LEN
+                                       OR WS-ACCT-BAD = "Y"
+                                   MOVE WS-ACCOUNT-STR(WS-ACCT-POS:1)
+                                       TO WS-ACCT-CH
+                                   IF WS-ACCT-CH < "0"
+                                       OR WS-ACCT-CH > "9"
+                                       MOVE "Y" TO WS-ACCT-BAD
+                                   END-IF
+                               END-PERFORM
+                           END-IF
+                       END-IF
+                       IF WS-ACCT-BAD = "Y"
+                           DISPLAY "Error: --account must be a "
+                               "non-negative integer" UPON SYSERR
+                           MOVE 1 TO RETURN-CODE
+                           STOP RUN
+                       END-IF
+                       MOVE FUNCTION NUMVAL(
+                           WS-ACCOUNT-STR(1:WS-ACCT-LEN))
+                           TO WS-ACCT-NUM
+                       IF WS-ACCT-NUM > 9999
+                           DISPLAY "Error: --account index out of range"
+                               UPON SYSERR
+                           MOVE 1 TO RETURN-CODE
+                           STOP RUN
+                       END-IF
+                       MOVE WS-ACCT-NUM TO WS-ACCOUNT-INDEX
                    WHEN "--json"
                        MOVE "1" TO WS-LOG-JSON
                    WHEN "-f"

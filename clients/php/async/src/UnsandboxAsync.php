@@ -2452,10 +2452,11 @@ class UnsandboxAsync {
      */
     private function makeRequest(string $method, string $path, string $publicKey, string $secretKey, ?array $data = null): PromiseInterface {
         $timestamp = time();
+        // Sign exactly the body we send: a GET sends none
         // An empty body is the object {} (json_encode([]) gives [])
-        $body = $data !== null ? ($data === [] ? '{}' : json_encode($data)) : '';
+        $body = ($data !== null && $method !== 'GET') ? ($data === [] ? '{}' : json_encode($data)) : '';
 
-        $signature = $this->signRequest($secretKey, $timestamp, $method, $path, $data !== null ? $body : null);
+        $signature = $this->signRequest($secretKey, $timestamp, $method, $path, ($data !== null && $method !== 'GET') ? $body : null);
 
         $headers = [
             'Authorization' => 'Bearer ' . self::headerValue($publicKey),
@@ -2469,7 +2470,7 @@ class UnsandboxAsync {
             'allow_redirects' => false,
         ];
 
-        if ($data !== null) {
+        if ($data !== null && $method !== 'GET') {
             $options['body'] = $body;
         }
 
@@ -3197,6 +3198,9 @@ HELP;
                     } else {
                         $this->cliHandleKey($opts);
                     }
+                    break;
+                case 'languages':
+                    $this->cliHandleLanguages(array_slice($args, 1), $opts);
                     break;
                 case '-h':
                 case '--help':
@@ -4910,6 +4914,29 @@ HELP;
     }
 
     /**
+     * Handle languages command.
+     *
+     * @param array $args Command arguments
+     * @param array $opts Global options
+     */
+    private function cliHandleLanguages(array $args, array $opts): void {
+        // Check for --json flag
+        $jsonOutput = in_array('--json', $args, true);
+
+        $languages = $this->getLanguages()->wait();
+
+        if ($jsonOutput) {
+            // Output as JSON array
+            echo json_encode($languages) . "\n";
+        } else {
+            // Output one language per line (pipe-friendly)
+            foreach ($languages as $lang) {
+                echo $lang . "\n";
+            }
+        }
+    }
+
+    /**
      * Print list of resources in tabular format.
      *
      * @param array $items Items to print
@@ -5036,6 +5063,7 @@ USAGE:
     php UnsandboxAsync.php key
     php UnsandboxAsync.php key --rotate [--otp CODE]
     php UnsandboxAsync.php key --buy-credit
+    php UnsandboxAsync.php languages [--json]
     php UnsandboxAsync.php paas logs [options]
 
 GLOBAL OPTIONS:
@@ -5062,6 +5090,7 @@ COMMANDS:
     key                     Validate API key
     key --rotate [--otp CODE]  Rotate key secret (sudo OTP; updates accounts.csv)
     key --buy-credit        Buy credit in browser
+    languages [--json]      List available languages
     paas logs               Platform logs (partner keys; -h for options)
 
 SESSION OPTIONS:

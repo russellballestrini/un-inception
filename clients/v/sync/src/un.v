@@ -3143,14 +3143,38 @@ fn extract_os_flag(argv []string) ([]string, string) {
 	return out, target_os
 }
 
+fn require_arg(args []string, i int, flag string) string {
+	if i + 1 >= args.len {
+		eprintln('${red}Error: ${flag} requires a value${reset}')
+		exit(1)
+	}
+	return args[i + 1]
+}
+
 fn main() {
 	args, target_os := extract_os_flag(os.args)
 	// First pass: scan for --account N and -p flags
 	mut account_index := -1
 	mut explicit_pub_key := ''
 	for i := 1; i < args.len; i++ {
-		if args[i] == '--account' && i + 1 < args.len {
-			account_index = args[i + 1].int()
+		if args[i] == '--account' {
+			val := require_arg(args, i, '--account')
+			if val.len == 0 {
+				eprintln('${red}Error: --account requires a non-negative integer${reset}')
+				exit(1)
+			}
+			for ch in val {
+				if ch < `0` || ch > `9` {
+					eprintln('${red}Error: --account requires a non-negative integer, got: ${val}${reset}')
+					exit(1)
+				}
+			}
+			parsed := val.int()
+			if parsed < 0 {
+				eprintln('${red}Error: --account requires a non-negative integer, got: ${val}${reset}')
+				exit(1)
+			}
+			account_index = parsed
 			i++
 		} else if args[i] == '-p' && i + 1 < args.len {
 			explicit_pub_key = args[i + 1]
@@ -3223,8 +3247,8 @@ fn main() {
 			match args[i] {
 				'--list' { list = true }
 				'--kill' {
+					kill = require_arg(args, i, '--kill')
 					i++
-					kill = args[i]
 				}
 				'--freeze' {
 					if i + 1 >= args.len || args[i + 1] == '' || args[i + 1].starts_with('-') {
@@ -3259,8 +3283,8 @@ fn main() {
 					unboost = args[i]
 				}
 				'--shell' {
+					shell = require_arg(args, i, '--shell')
 					i++
-					shell = args[i]
 				}
 				'-n', '--network' {
 					if i + 1 >= args.len {
@@ -3313,8 +3337,8 @@ fn main() {
 					i++  // already handled in first pass
 				}
 				'-f' {
+					f := require_arg(args, i, '-f')
 					i++
-					f := args[i]
 					if os.exists(f) {
 						input_files << f
 					} else {
@@ -3376,111 +3400,113 @@ fn main() {
 		for i < args.len {
 			match args[i] {
 				'--domains' {
+					domains = require_arg(args, i, '--domains')
 					i++
-					domains = args[i]
 				}
 				'env' {
 					// service env <action> <service_id>
-					if i + 2 < args.len {
-						i++
-						env_action = args[i]
-						i++
-						env_target = args[i]
+					if i + 2 >= args.len {
+						eprintln('${red}Error: service env requires <action> <service_id>${reset}')
+						exit(1)
 					}
+					env_action = args[i + 1]
+					env_target = args[i + 2]
+					i += 2
 				}
 				'--name' {
+					name = require_arg(args, i, '--name')
 					i++
-					name = args[i]
 				}
 				'--ports' {
+					ports = require_arg(args, i, '--ports')
 					i++
-					ports = args[i]
 				}
 				'--type' {
+					service_type = require_arg(args, i, '--type')
 					i++
-					service_type = args[i]
 				}
 				'--bootstrap' {
+					bootstrap = require_arg(args, i, '--bootstrap')
 					i++
-					bootstrap = args[i]
 				}
 				'--bootstrap-file' {
+					bootstrap_file = require_arg(args, i, '--bootstrap-file')
 					i++
-					bootstrap_file = args[i]
 				}
 				'--list' { list = true }
 				'--info' {
+					info = require_arg(args, i, '--info')
 					i++
-					info = args[i]
 				}
 				'--logs' {
+					logs = require_arg(args, i, '--logs')
 					i++
-					logs = args[i]
 				}
 				'--tail' {
+					tail = require_arg(args, i, '--tail')
 					i++
-					tail = args[i]
 				}
 				'--freeze' {
+					sleep = require_arg(args, i, '--freeze')
 					i++
-					sleep = args[i]
 				}
 				'--unfreeze' {
+					wake = require_arg(args, i, '--unfreeze')
 					i++
-					wake = args[i]
 				}
 				'--destroy' {
+					destroy = require_arg(args, i, '--destroy')
 					i++
-					destroy = args[i]
 				}
 				'--lock' {
+					lock_id = require_arg(args, i, '--lock')
 					i++
-					lock_id = args[i]
 				}
 				'--unlock' {
+					unlock_id = require_arg(args, i, '--unlock')
 					i++
-					unlock_id = args[i]
 				}
 				'--resize' {
+					resize = require_arg(args, i, '--resize')
 					i++
-					resize = args[i]
 				}
 				'--redeploy' {
+					redeploy = require_arg(args, i, '--redeploy')
 					i++
-					redeploy = args[i]
 				}
 				'--execute' {
+					execute = require_arg(args, i, '--execute')
 					i++
-					execute = args[i]
 				}
 				'--command' {
+					command = require_arg(args, i, '--command')
 					i++
-					command = args[i]
 				}
 				'--dump-bootstrap' {
+					dump_bootstrap = require_arg(args, i, '--dump-bootstrap')
 					i++
-					dump_bootstrap = args[i]
 				}
 				'--dump-file' {
+					dump_file = require_arg(args, i, '--dump-file')
 					i++
-					dump_file = args[i]
 				}
 				'-e', '--env' {
+					svc_envs << require_arg(args, i, args[i])
 					i++
-					svc_envs << args[i]
 				}
 				'--env-file' {
+					svc_env_file = require_arg(args, i, '--env-file')
 					i++
-					svc_env_file = args[i]
 				}
 				'--unfreeze-on-demand' { unfreeze_on_demand = true }
 				'--set-unfreeze-on-demand' {
-					i++
-					set_unfreeze_on_demand_id = args[i]
-					i++
-					if i < args.len {
-						set_unfreeze_on_demand_enabled = args[i]
+					if i + 2 >= args.len {
+						eprintln('${red}Error: --set-unfreeze-on-demand requires <id> <true|false>${reset}')
+						exit(1)
 					}
+					set_unfreeze_on_demand_id = args[i + 1]
+					set_unfreeze_on_demand_enabled = args[i + 2]
+					i += 2
 				}
 				'-n', '--network' {
 					if i + 1 >= args.len {
@@ -3531,8 +3557,8 @@ fn main() {
 					i++  // already handled in first pass
 				}
 				'-f' {
+					f := require_arg(args, i, '-f')
 					i++
-					f := args[i]
 					if os.exists(f) {
 						input_files << f
 					} else {
@@ -3682,76 +3708,77 @@ fn main() {
 					}
 				}
 				'--info' {
+					info = require_arg(args, i, '--info')
 					i++
-					info = args[i]
 				}
 				'--delete' {
+					delete = require_arg(args, i, '--delete')
 					i++
-					delete = args[i]
 				}
 				'--lock' {
+					lock_id = require_arg(args, i, '--lock')
 					i++
-					lock_id = args[i]
 				}
 				'--unlock' {
+					unlock_id = require_arg(args, i, '--unlock')
 					i++
-					unlock_id = args[i]
 				}
 				'--publish' {
+					publish = require_arg(args, i, '--publish')
 					i++
-					publish = args[i]
 				}
 				'--source-type' {
+					source_type = require_arg(args, i, '--source-type')
 					i++
-					source_type = args[i]
 				}
 				'--visibility' {
-					i++
-					visibility_id = args[i]
-					i++
-					if i < args.len {
-						visibility_mode = args[i]
+					if i + 2 >= args.len {
+						eprintln('${red}Error: --visibility requires <id> <mode>${reset}')
+						exit(1)
 					}
+					visibility_id = args[i + 1]
+					visibility_mode = args[i + 2]
+					i += 2
 				}
 				'--spawn' {
+					spawn_id = require_arg(args, i, '--spawn')
 					i++
-					spawn_id = args[i]
 				}
 				'--clone' {
+					clone = require_arg(args, i, '--clone')
 					i++
-					clone = args[i]
 				}
 				'--name' {
+					name = require_arg(args, i, '--name')
 					i++
-					name = args[i]
 				}
 				'--ports' {
+					ports = require_arg(args, i, '--ports')
 					i++
-					ports = args[i]
 				}
 				'--grant' {
+					grant = require_arg(args, i, '--grant')
 					i++
-					grant = args[i]
 				}
 				'--revoke' {
+					revoke = require_arg(args, i, '--revoke')
 					i++
-					revoke = args[i]
 				}
 				'--trusted' {
+					trusted = require_arg(args, i, '--trusted')
 					i++
-					trusted = args[i]
 				}
 				'--trusted-key' {
+					trusted_key = require_arg(args, i, '--trusted-key')
 					i++
-					trusted_key = args[i]
 				}
 				'--transfer' {
+					transfer = require_arg(args, i, '--transfer')
 					i++
-					transfer = args[i]
 				}
 				'--to-key' {
+					to_key = require_arg(args, i, '--to-key')
 					i++
-					to_key = args[i]
 				}
 				'-k' {
 					i++
@@ -3797,18 +3824,18 @@ fn main() {
 		for i < args.len {
 			match args[i] {
 				'--list', '-l' { list = true }
-				'--info' { i++; info = args[i] }
-				'--session' { i++; session = args[i] }
-				'--service' { i++; service = args[i] }
-				'--restore' { i++; restore = args[i] }
-				'--delete' { i++; delete = args[i] }
-				'--lock' { i++; lock_id = args[i] }
-				'--unlock' { i++; unlock_id = args[i] }
-				'--clone' { i++; clone = args[i] }
-				'--type', '--clone-type' { i++; clone_type = args[i] }
-				'--name' { i++; name = args[i] }
-				'--ports' { i++; ports = args[i] }
-				'--shell', '-s' { i++; shell = args[i] }
+				'--info' { info = require_arg(args, i, '--info'); i++ }
+				'--session' { session = require_arg(args, i, '--session'); i++ }
+				'--service' { service = require_arg(args, i, '--service'); i++ }
+				'--restore' { restore = require_arg(args, i, '--restore'); i++ }
+				'--delete' { delete = require_arg(args, i, '--delete'); i++ }
+				'--lock' { lock_id = require_arg(args, i, '--lock'); i++ }
+				'--unlock' { unlock_id = require_arg(args, i, '--unlock'); i++ }
+				'--clone' { clone = require_arg(args, i, '--clone'); i++ }
+				'--type', '--clone-type' { clone_type = require_arg(args, i, args[i]); i++ }
+				'--name' { name = require_arg(args, i, '--name'); i++ }
+				'--ports' { ports = require_arg(args, i, '--ports'); i++ }
+				'--shell', '-s' { shell = require_arg(args, i, args[i]); i++ }
 				'--hot' { hot = true }
 				'-k' {
 					i++
@@ -3869,8 +3896,8 @@ fn main() {
 	for i < args.len {
 		match args[i] {
 			'-e', '--env' {
+				envs << require_arg(args, i, args[i])
 				i++
-				envs << args[i]
 			}
 			'-a', '--artifacts' {
 				artifacts = true
