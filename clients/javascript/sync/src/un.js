@@ -740,7 +740,8 @@ function resolveCredentials(publicKey, secretKey, accountIndex) {
 
   // Tier 5 & 6: File-based credentials with default index (Node.js only)
   if (IS_NODE && fs && path) {
-    const defaultIndex = parseInt(process.env.UNSANDBOX_ACCOUNT || '0', 10);
+    const envAcc = process.env.UNSANDBOX_ACCOUNT;
+    const defaultIndex = (envAcc && /^\d+$/.test(envAcc)) ? parseInt(envAcc, 10) : 0;
 
     // Tier 5: ~/.unsandbox/accounts.csv
     try {
@@ -3151,8 +3152,13 @@ function parseArgs(args) {
     } else if (arg === '-k' || arg === '--secret-key') {
       result.secretKey = requireArg(args, i++, arg);
       i++;
-    } else if (arg === '--account') {
-      result.accountIndex = requireIntArg(args, i++, arg);
+    } else if (arg === '--account' || arg.startsWith('--account=')) {
+      const raw = arg === '--account' ? requireArg(args, i++, arg) : arg.slice('--account='.length);
+      if (!/^\d+$/.test(String(raw))) {
+        console.error(`Error: invalid --account '${raw}' (expected non-negative integer)`);
+        process.exit(1);
+      }
+      result.accountIndex = parseInt(raw, 10);
       i++;
     } else if (arg === '-n' || arg === '--network') {
       result.network = requireArg(args, i++, arg);
@@ -4153,7 +4159,8 @@ function credentialsCsvPath(opts) {
   if (opts.publicKey && opts.secretKey) return null;
   const hasAccount = opts.accountIndex !== undefined && opts.accountIndex >= 0;
   if (!hasAccount && process.env.UNSANDBOX_PUBLIC_KEY && process.env.UNSANDBOX_SECRET_KEY) return null;
-  const index = hasAccount ? opts.accountIndex : parseInt(process.env.UNSANDBOX_ACCOUNT || '0', 10);
+  const envAcc = process.env.UNSANDBOX_ACCOUNT;
+  const index = hasAccount ? opts.accountIndex : ((envAcc && /^\d+$/.test(envAcc)) ? parseInt(envAcc, 10) : 0);
   for (const p of [homeAccountsCsvPath(), 'accounts.csv']) {
     if (p && loadCredentialsFromCsv(p, index)) return p;
   }
@@ -4545,7 +4552,17 @@ async function paasCommand(argv) {
     const x = a[i];
     if (x === '-p' && has) pk = a[++i];
     else if (x === '-k' && has) sk = a[++i];
-    else if (x === '--account' && has) account = parseInt(a[++i], 10) || 0;
+    else if (x === '--account') {
+      if (!has) { console.error('Error: --account requires a non-negative integer'); process.exit(1); }
+      const raw = a[++i];
+      if (!/^\d+$/.test(raw)) { console.error(`Error: invalid --account '${raw}' (expected non-negative integer)`); process.exit(1); }
+      account = parseInt(raw, 10);
+    }
+    else if (x.startsWith('--account=')) {
+      const raw = x.slice('--account='.length);
+      if (!/^\d+$/.test(raw)) { console.error(`Error: invalid --account '${raw}' (expected non-negative integer)`); process.exit(1); }
+      account = parseInt(raw, 10);
+    }
     else if (x === '--source' && has) source = a[++i];
     else if (x === '--all') source = 'all';
     else if (x === '--api') source = 'api';

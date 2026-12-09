@@ -5271,9 +5271,15 @@ func runPaasLogs(args []string) int {
 		case "-k":
 			sk, _ = next()
 		case "--account":
-			if v, ok := next(); ok {
-				account, _ = strconv.Atoi(v)
+			v, ok := next()
+			if !ok {
+				return cliError("--account requires a non-negative integer", ExitInvalidArgs)
 			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				return cliError(fmt.Sprintf("invalid --account '%s' (expected non-negative integer)", v), ExitInvalidArgs)
+			}
+			account = n
 		case "--source":
 			if v, ok := next(); ok {
 				source = v
@@ -5310,7 +5316,14 @@ func runPaasLogs(args []string) int {
 			paasLogsUsage()
 			return 0
 		default:
-			if strings.HasPrefix(a, "--cursor-file=") {
+			if strings.HasPrefix(a, "--account=") {
+				v := strings.TrimPrefix(a, "--account=")
+				n, err := strconv.Atoi(v)
+				if err != nil || n < 0 {
+					return cliError(fmt.Sprintf("invalid --account '%s' (expected non-negative integer)", v), ExitInvalidArgs)
+				}
+				account = n
+			} else if strings.HasPrefix(a, "--cursor-file=") {
 				if v := strings.TrimPrefix(a, "--cursor-file="); v != "" {
 					cursorPath, cursorDefault = absCursorPath(v), false
 				}

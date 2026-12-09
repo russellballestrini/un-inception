@@ -2108,6 +2108,21 @@ proc loadCredentialsFromCsv(csvPath: string, accountIndex: int): tuple[pk: strin
   except:
     discard
 
+proc parseEnvAccount(): int =
+  let raw = getEnv("UNSANDBOX_ACCOUNT", "")
+  if raw.len == 0:
+    return 0
+  for ch in raw:
+    if ch < '0' or ch > '9':
+      return 0
+  try:
+    let parsed = parseInt(raw)
+    if parsed >= 0:
+      return parsed
+  except ValueError:
+    discard
+  return 0
+
 proc credentialsCsvPath(argPk, argSk: string, accountIndex: int): string =
   ## The accounts.csv the credentials came from, or "" (flags / env vars).
   ## Mirrors resolveCredentials' tiers.
@@ -2117,10 +2132,7 @@ proc credentialsCsvPath(argPk, argSk: string, accountIndex: int): string =
   if index < 0:
     if getEnv("UNSANDBOX_PUBLIC_KEY", "") != "" and getEnv("UNSANDBOX_SECRET_KEY", "") != "":
       return ""
-    try:
-      index = parseInt(getEnv("UNSANDBOX_ACCOUNT", "0"))
-    except ValueError:
-      index = 0
+    index = parseEnvAccount()
   for path in [getHomeDir() / ".unsandbox" / "accounts.csv", "accounts.csv"]:
     if loadCredentialsFromCsv(path, index).pk != "":
       return path
@@ -2309,7 +2321,7 @@ proc resolveCredentials(argPk: string, argSk: string, accountIndex: int): tuple[
   if envPk != "" and envSk != "":
     return (envPk, envSk)
   # Tier 4: ~/.unsandbox/accounts.csv (default row or UNSANDBOX_ACCOUNT)
-  let defaultIndex = parseInt(getEnv("UNSANDBOX_ACCOUNT", "0"))
+  let defaultIndex = parseEnvAccount()
   let homeCsv = homeDir / ".unsandbox" / "accounts.csv"
   var creds = loadCredentialsFromCsv(homeCsv, defaultIndex)
   if creds.pk != "":
@@ -2375,6 +2387,25 @@ proc parseVcpuArg(args: seq[string], i: var int): int =
     quit(1)
   return val
 
+proc parseAccountIndex(raw: string): int =
+  if raw.len == 0:
+    stderr.writeLine(RED & "Error: --account requires a non-negative integer" & RESET)
+    quit(1)
+  for ch in raw:
+    if ch < '0' or ch > '9':
+      stderr.writeLine(RED & "Error: --account requires a non-negative integer, got: " & raw & RESET)
+      quit(1)
+  var val = 0
+  try:
+    val = parseInt(raw)
+  except ValueError:
+    stderr.writeLine(RED & "Error: --account requires a non-negative integer, got: " & raw & RESET)
+    quit(1)
+  if val < 0:
+    stderr.writeLine(RED & "Error: --account requires a non-negative integer, got: " & raw & RESET)
+    quit(1)
+  return val
+
 proc requireArg(args: seq[string], i: var int, flag: string): string =
   if i + 1 >= args.len:
     stderr.writeLine(RED & "Error: " & flag & " requires a value" & RESET)
@@ -2388,25 +2419,34 @@ proc main() =
   var argSecretKey = ""
   var accountIndex = -1  # -1 means not set
 
-  # Pre-scan for --account, -p, and -k before subcommand dispatch
+  # Pre-scan for --account (stripped & validated), -p, and -k before subcommand dispatch
   let rawArgs = cliParams
+  var filteredArgs: seq[string] = @[]
   var i = 0
   while i < rawArgs.len:
-    if rawArgs[i] == "--account" and i + 1 < rawArgs.len:
-      try:
-        accountIndex = parseInt(rawArgs[i + 1])
-      except ValueError:
-        discard
+    if rawArgs[i] == "--account":
+      if i + 1 >= rawArgs.len:
+        stderr.writeLine(RED & "Error: --account requires a non-negative integer" & RESET)
+        quit(1)
+      accountIndex = parseAccountIndex(rawArgs[i + 1])
       i.inc
+    elif rawArgs[i].startsWith("--account="):
+      accountIndex = parseAccountIndex(rawArgs[i][10 .. ^1])
     elif rawArgs[i] == "-p" and i + 1 < rawArgs.len:
       argPublicKey = rawArgs[i + 1]
+      filteredArgs.add(rawArgs[i])
+      filteredArgs.add(rawArgs[i + 1])
       i.inc
     elif rawArgs[i] == "-k" and i + 1 < rawArgs.len:
       argSecretKey = rawArgs[i + 1]
+      filteredArgs.add(rawArgs[i])
+      filteredArgs.add(rawArgs[i + 1])
       i.inc
+    else:
+      filteredArgs.add(rawArgs[i])
     i.inc
 
-  let args = cliParams
+  let args = filteredArgs
 
   if args.len < 1:
     stderr.writeLine("Usage: un.nim [options] <source_file>")

@@ -3001,14 +3001,20 @@ int main(string[] args) {
     string explicitPublicKey;
     string credsCsvPath;  // accounts.csv the credentials came from ("" = flags / env)
 
-    // First pass: scan for --account N and -p flags
+    // First pass: strip --account N / --account=N from args (any position) and scan -p
+    string[] filteredArgs = args.length > 0 ? [args[0]] : [];
     for (size_t i = 1; i < args.length; i++) {
-        if (args[i] == "--account") {
-            if (i + 1 >= args.length) {
-                stderr.writefln("%sError: --account requires a non-negative integer%s", RED, RESET);
-                return 1;
+        if (args[i] == "--account" || args[i].startsWith("--account=")) {
+            string val;
+            if (args[i] == "--account") {
+                if (i + 1 >= args.length) {
+                    stderr.writefln("%sError: --account requires a non-negative integer%s", RED, RESET);
+                    return 1;
+                }
+                val = args[++i];
+            } else {
+                val = args[i][10 .. $];
             }
-            string val = args[++i];
             if (val.length == 0) {
                 stderr.writefln("%sError: --account requires a non-negative integer, got: %s%s", RED, val, RESET);
                 return 1;
@@ -3029,10 +3035,15 @@ int main(string[] args) {
                 stderr.writefln("%sError: --account requires a non-negative integer, got: %s%s", RED, val, RESET);
                 return 1;
             }
-        } else if (args[i] == "-p" && i+1 < args.length) {
+        } else if (args[i] == "-p" && i + 1 < args.length) {
+            filteredArgs ~= args[i];
             explicitPublicKey = args[++i];
+            filteredArgs ~= args[i];
+        } else {
+            filteredArgs ~= args[i];
         }
     }
+    args = filteredArgs;
 
     if (accountIndex >= 0) {
         // --account N: load from ~/.unsandbox/accounts.csv, bypassing env vars

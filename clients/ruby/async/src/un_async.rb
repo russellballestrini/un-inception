@@ -2919,7 +2919,24 @@ module UnAsync
         case x
         when '-p' then (pk = a[i += 1]) if has
         when '-k' then (sk = a[i += 1]) if has
-        when '--account' then (account = a[i += 1].to_i) if has
+        when '--account'
+          unless has
+            $stderr.puts 'Error: --account requires a non-negative integer value'
+            return 1
+          end
+          v = a[i += 1].to_s
+          unless v =~ /\A[0-9]+\z/
+            $stderr.puts "Error: invalid --account '#{v}' (expected non-negative integer)"
+            return 1
+          end
+          account = v.to_i
+        when /\A--account=(.*)\z/m
+          v = Regexp.last_match(1)
+          unless v =~ /\A[0-9]+\z/
+            $stderr.puts "Error: invalid --account '#{v}' (expected non-negative integer)"
+            return 1
+          end
+          account = v.to_i
         when '--source' then (source = a[i += 1]) if has
         when '--all' then source = 'all'
         when '--api' then source = 'api'

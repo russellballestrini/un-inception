@@ -14513,6 +14513,34 @@ static int extract_os_flag(int *argc, char *argv[]) {
     return 0;
 }
 
+// Remove the global --account N / --account=N flag from argv (any position, any subcommand)
+// and validate it before subcommand dispatch. Returns 0 on success, 1 on error.
+static int extract_account_flag(int *argc, char *argv[], int *out_index) {
+    int out = 1;
+    for (int i = 1; i < *argc; i++) {
+        const char *val;
+        if (strcmp(argv[i], "--account") == 0) {
+            if (i + 1 >= *argc) {
+                fprintf(stderr, "Error: --account requires a non-negative integer index (got '')\n");
+                return 1;
+            }
+            val = argv[++i];
+        } else if (strncmp(argv[i], "--account=", 10) == 0) {
+            val = argv[i] + 10;
+        } else {
+            argv[out++] = argv[i];
+            continue;
+        }
+        if (parse_account_index(val, out_index) != 0) {
+            fprintf(stderr, "Error: --account requires a non-negative integer index (got '%s')\n", val);
+            return 1;
+        }
+    }
+    *argc = out;
+    argv[out] = NULL;
+    return 0;
+}
+
 // Free the strings held by an InputFile / EnvVar array and reset the count.
 static void cli_free_input_files(struct InputFile *files, int *count) {
     for (int k = 0; k < *count; k++) {
@@ -14538,7 +14566,9 @@ int main(int argc, char *argv[]) {
     // Disable stdout buffering for real-time output
     setvbuf(stdout, NULL, _IONBF, 0);
 
+    int cli_account_index = -1;          // --account flag (-1 = use env or default)
     if (extract_os_flag(&argc, argv) != 0) return 1;
+    if (extract_account_flag(&argc, argv, &cli_account_index) != 0) return 1;
 
     // un --version / un -V: print the SDK version and exit (no credentials needed)
     if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
@@ -14549,7 +14579,6 @@ int main(int argc, char *argv[]) {
     const char *filename = NULL;
     const char *cli_public_key = NULL;   // -p flag
     const char *cli_secret_key = NULL;   // -k flag
-    int cli_account_index = -1;          // --account flag (-1 = use env or default)
     const char *artifact_dir = NULL;
     const char *network_mode = NULL;
     const char *shell = NULL;  // -s/--shell for language

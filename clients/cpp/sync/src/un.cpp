@@ -3720,6 +3720,22 @@ static int parse_vcpu_arg(const string& flag, const string& val) {
     }
 }
 
+static bool parse_account_index(const string& val, int& out) {
+    if (val.empty()) return false;
+    for (char c : val) {
+        if (c < '0' || c > '9') return false;
+    }
+    try {
+        size_t pos = 0;
+        int parsed = stoi(val, &pos);
+        if (pos != val.size() || parsed < 0) return false;
+        out = parsed;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 int main(int argc, char* argv[]) {
     // Global --os OS / --os=OS: strip it from argv and validate before any
     // credential lookup or request.
@@ -3754,15 +3770,38 @@ int main(int argc, char* argv[]) {
     int account_index = -1;  // -1 = not set
     string creds_csv_path;   // accounts.csv the credentials came from ("" = flags / env)
 
-    // First pass: scan for --account N and -p/-k flags before full arg parsing
+    // First pass: strip --account N / --account=N from argv (any position) and scan -p
+    vector<char*> filtered_args;
+    filtered_args.push_back(argv[0]);
     for (int i = 1; i < argc; i++) {
         string a = argv[i];
-        if (a == "--account" && i+1 < argc) {
-            account_index = atoi(argv[++i]);
-        } else if (a == "-p" && i+1 < argc) {
+        if (a == "--account") {
+            if (i + 1 >= argc) {
+                cerr << RED << "Error: --account requires a non-negative integer" << RESET << endl;
+                return 1;
+            }
+            string val = argv[++i];
+            if (!parse_account_index(val, account_index)) {
+                cerr << RED << "Error: --account requires a non-negative integer, got: " << val << RESET << endl;
+                return 1;
+            }
+        } else if (a.rfind("--account=", 0) == 0) {
+            string val = a.substr(10);
+            if (!parse_account_index(val, account_index)) {
+                cerr << RED << "Error: --account requires a non-negative integer, got: " << val << RESET << endl;
+                return 1;
+            }
+        } else if (a == "-p" && i + 1 < argc) {
+            filtered_args.push_back(argv[i]);
             public_key = argv[++i];
+            filtered_args.push_back(argv[i]);
+        } else {
+            filtered_args.push_back(argv[i]);
         }
     }
+    filtered_args.push_back(nullptr);
+    argc = (int)filtered_args.size() - 1;
+    argv = filtered_args.data();
 
     if (account_index >= 0) {
         // --account N: load from ~/.unsandbox/accounts.csv, bypassing env vars
@@ -3797,7 +3836,12 @@ int main(int argc, char* argv[]) {
         // Try UNSANDBOX_ACCOUNT env var to pick a row
         int env_account = -1;
         const char* env_acct = getenv("UNSANDBOX_ACCOUNT");
-        if (env_acct) env_account = atoi(env_acct);
+        if (env_acct) {
+            int parsed = -1;
+            if (parse_account_index(env_acct, parsed)) {
+                env_account = parsed;
+            }
+        }
 
         if (public_key.empty()) {
             // Skip our home CSV when HOME is unset/empty (never fall back to ".")

@@ -2345,6 +2345,38 @@ int UNParseVcpuCLI(NSString* flag, NSArray* args, NSUInteger* idx) {
     return (int)val;
 }
 
+static NSInteger UNParseAccountIndex(NSString* raw) {
+    const char* s;
+    size_t j;
+    size_t len;
+    NSInteger val;
+    NSInteger digit;
+
+    s = raw ? [raw UTF8String] : NULL;
+    len = s ? strlen(s) : 0;
+    if (len == 0) {
+        fprintf(stderr, "%sError: --account requires a non-negative integer%s\n",
+                [RED UTF8String], [RESET UTF8String]);
+        exit(1);
+    }
+    val = 0;
+    for (j = 0; j < len; j++) {
+        if (s[j] < '0' || s[j] > '9') {
+            fprintf(stderr, "%sError: --account requires a non-negative integer, got: %s%s\n",
+                    [RED UTF8String], s, [RESET UTF8String]);
+            exit(1);
+        }
+        digit = (NSInteger)(s[j] - '0');
+        if (val > (NSIntegerMax - digit) / 10) {
+            fprintf(stderr, "%sError: --account requires a non-negative integer, got: %s%s\n",
+                    [RED UTF8String], s, [RESET UTF8String]);
+            exit(1);
+        }
+        val = val * 10 + digit;
+    }
+    return val;
+}
+
 void cmdExecute(NSArray* args) {
     NSString* publicKey, *secretKey;
     UNGetApiKeysCLI(&publicKey, &secretKey);
@@ -4471,7 +4503,17 @@ int cmdPaasLogs(NSArray* args) {
             BOOL hasNext = i + 1 < n;
             if ([a isEqualToString:@"-p"] && hasNext) cliPk = [args objectAtIndex:++i];
             else if ([a isEqualToString:@"-k"] && hasNext) cliSk = [args objectAtIndex:++i];
-            else if ([a isEqualToString:@"--account"] && hasNext) g_accountIndex = [[args objectAtIndex:++i] integerValue];
+            else if ([a isEqualToString:@"--account"]) {
+                if (!hasNext) {
+                    fprintf(stderr, "%sError: --account requires a non-negative integer%s\n",
+                            [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                g_accountIndex = UNParseAccountIndex([args objectAtIndex:++i]);
+            }
+            else if ([a hasPrefix:@"--account="]) {
+                g_accountIndex = UNParseAccountIndex([a substringFromIndex:10]);
+            }
             else if ([a isEqualToString:@"--source"] && hasNext) source = [args objectAtIndex:++i];
             else if ([a isEqualToString:@"--all"]) source = @"all";
             else if ([a isEqualToString:@"--api"]) source = @"api";
@@ -4731,15 +4773,30 @@ static int UNMain(int argc, const char* argv[]) {
             return 1;
         }
 
-        // Pre-scan for --account N before subcommand dispatch
+        // Strip and strictly validate global --account N / --account=N before subcommand dispatch
         {
+            NSMutableArray* filteredArgs = [NSMutableArray array];
             NSUInteger i;
             for (i = 0; i < [args count]; i++) {
-                if ([[args objectAtIndex:i] isEqualToString:@"--account"] && i + 1 < [args count]) {
-                    g_accountIndex = [[args objectAtIndex:i + 1] integerValue];
-                    break;
+                NSString* a = [args objectAtIndex:i];
+                if ([a isEqualToString:@"--account"]) {
+                    if (i + 1 >= [args count]) {
+                        fprintf(stderr, "%sError: --account requires a non-negative integer%s\n",
+                                [RED UTF8String], [RESET UTF8String]);
+                        exit(1);
+                    }
+                    g_accountIndex = UNParseAccountIndex([args objectAtIndex:++i]);
+                } else if ([a hasPrefix:@"--account="]) {
+                    g_accountIndex = UNParseAccountIndex([a substringFromIndex:10]);
+                } else {
+                    [filteredArgs addObject:a];
                 }
             }
+            args = filteredArgs;
+        }
+        if ([args count] == 0) {
+            showHelp();
+            return 1;
         }
 
         NSString* firstArg = [args objectAtIndex:0];

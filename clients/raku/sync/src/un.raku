@@ -561,6 +561,13 @@ sub accounts-csv-candidates() {
     return $dir.defined ?? ($dir.add('accounts.csv'), 'accounts.csv'.IO) !! ('accounts.csv'.IO,);
 }
 
+#| Parse UNSANDBOX_ACCOUNT env var as a non-negative Int, defaulting to 0 on empty/non-numeric.
+sub parse-env-account(--> Int) {
+    my $raw = %*ENV<UNSANDBOX_ACCOUNT> // '';
+    return 0 unless $raw ~~ /^\d+$/;
+    return (try $raw.Int) // 0;
+}
+
 #| Get API credentials in priority order:
 #| 1. Function arguments
 #| 2. Environment variables
@@ -612,7 +619,7 @@ sub get-credentials(Str :$public-key, Str :$secret-key, Int :$account-index = -1
     }
 
     # Priority 4: ~/.unsandbox/accounts.csv row 0 (or UNSANDBOX_ACCOUNT env)
-    my $default-idx = (%*ENV<UNSANDBOX_ACCOUNT> // '0').Int;
+    my $default-idx = parse-env-account();
     for accounts-csv-candidates() -> $path {
         my @accts = load-accounts-from($path);
         if @accts && $default-idx < @accts.elems {
@@ -3001,7 +3008,7 @@ sub credentials-csv-path(Int $account-index) {
     my $idx = $account-index;
     if $idx < 0 {
         return Nil if (%*ENV<UNSANDBOX_PUBLIC_KEY> // '') && (%*ENV<UNSANDBOX_SECRET_KEY> // '');
-        $idx = (%*ENV<UNSANDBOX_ACCOUNT> // '0').Int;
+        $idx = parse-env-account();
     }
     for accounts-csv-candidates() -> $path {
         next if $path.l || !$path.e;

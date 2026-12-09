@@ -2603,9 +2603,17 @@ func runPaasLogs(args []string) int {
 		case "-k":
 			sk, _ = next()
 		case "--account":
-			if v, ok := next(); ok {
-				account, _ = strconv.Atoi(v)
+			v, ok := next()
+			if !ok {
+				fmt.Fprintln(os.Stderr, "Error: --account requires a non-negative integer")
+				return 1
 			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				fmt.Fprintf(os.Stderr, "Error: invalid --account '%s' (expected non-negative integer)\n", v)
+				return 1
+			}
+			account = n
 		case "--source":
 			if v, ok := next(); ok {
 				source = v
@@ -2642,7 +2650,15 @@ func runPaasLogs(args []string) int {
 			paasLogsUsage()
 			return 0
 		default:
-			if strings.HasPrefix(a, "--cursor-file=") {
+			if strings.HasPrefix(a, "--account=") {
+				v := strings.TrimPrefix(a, "--account=")
+				n, err := strconv.Atoi(v)
+				if err != nil || n < 0 {
+					fmt.Fprintf(os.Stderr, "Error: invalid --account '%s' (expected non-negative integer)\n", v)
+					return 1
+				}
+				account = n
+			} else if strings.HasPrefix(a, "--cursor-file=") {
 				if v := strings.TrimPrefix(a, "--cursor-file="); v != "" {
 					cursorPath, cursorDefault = absCursorPath(v), false
 				}
@@ -2814,6 +2830,7 @@ type CLIOptions struct {
 	Yes          bool
 	Help         bool
 	AccountIndex int // -1 means not specified
+	AccountError string
 
 	// Command
 	Command    string
@@ -5141,11 +5158,27 @@ func parseGlobalFlags(args []string) (*CLIOptions, []string) {
 				i++
 			}
 		case arg == "--account":
-			if i+1 < len(args) {
-				if v, err := strconv.Atoi(args[i+1]); err == nil {
+			if i+1 >= len(args) {
+				opts.AccountError = "--account requires a non-negative integer"
+			} else {
+				raw := args[i+1]
+				v, err := strconv.Atoi(raw)
+				if err != nil || v < 0 {
+					opts.AccountError = fmt.Sprintf("invalid --account '%s' (expected non-negative integer)", raw)
+				} else {
 					opts.AccountIndex = v
+					opts.AccountError = ""
 				}
 				i++
+			}
+		case strings.HasPrefix(arg, "--account="):
+			raw := strings.TrimPrefix(arg, "--account=")
+			v, err := strconv.Atoi(raw)
+			if err != nil || v < 0 {
+				opts.AccountError = fmt.Sprintf("invalid --account '%s' (expected non-negative integer)", raw)
+			} else {
+				opts.AccountIndex = v
+				opts.AccountError = ""
 			}
 		case arg == "-n" || arg == "--network":
 			if i+1 < len(args) {
@@ -5241,6 +5274,10 @@ func CliMain() {
 	}
 	if opts.VCPUError != "" {
 		fmt.Fprintf(os.Stderr, "Error: %s\n", opts.VCPUError)
+		os.Exit(ExitInvalidArgs)
+	}
+	if opts.AccountError != "" {
+		fmt.Fprintf(os.Stderr, "Error: %s\n", opts.AccountError)
 		os.Exit(ExitInvalidArgs)
 	}
 

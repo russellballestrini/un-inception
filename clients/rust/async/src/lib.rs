@@ -4048,7 +4048,21 @@ async fn cmd_paas_logs(args: &[String]) -> i32 {
         match args[i].as_str() {
             "-p" => { if let Some(v) = next(&mut i) { pk = Some(v); } }
             "-k" => { if let Some(v) = next(&mut i) { sk = Some(v); } }
-            "--account" => { if let Some(v) = next(&mut i) { account = v.parse().ok(); } }
+            "--account" => {
+                match next(&mut i) {
+                    Some(v) => match v.parse::<usize>() {
+                        Ok(n) => account = Some(n),
+                        Err(_) => {
+                            eprintln!("Error: invalid --account '{}' (expected non-negative integer)", v);
+                            return EXIT_INVALID_ARGS;
+                        }
+                    },
+                    None => {
+                        eprintln!("Error: --account requires a non-negative integer");
+                        return EXIT_INVALID_ARGS;
+                    }
+                }
+            }
             "--source" => { if let Some(v) = next(&mut i) { source = v; } }
             "--all" => source = "all".into(),
             "--api" => source = "api".into(),
@@ -4067,7 +4081,15 @@ async fn cmd_paas_logs(args: &[String]) -> i32 {
             "--cursor-file" => { if let Some(v) = next(&mut i) { if !v.is_empty() { cursor_file = Some(v); } } }
             "-h" | "--help" => help = true,
             other => {
-                if let Some(v) = other.strip_prefix("--cursor-file=") {
+                if let Some(v) = other.strip_prefix("--account=") {
+                    match v.parse::<usize>() {
+                        Ok(n) => account = Some(n),
+                        Err(_) => {
+                            eprintln!("Error: invalid --account '{}' (expected non-negative integer)", v);
+                            return EXIT_INVALID_ARGS;
+                        }
+                    }
+                } else if let Some(v) = other.strip_prefix("--cursor-file=") {
                     if !v.is_empty() { cursor_file = Some(v.to_string()); }
                 }
             }

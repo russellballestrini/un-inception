@@ -2609,6 +2609,16 @@ fn cmdKeyRotate(allocator: std.mem.Allocator, public_key: []const u8, secret_key
     return 0;
 }
 
+fn parseAccountIndex(val: []const u8) ?i64 {
+    if (val.len == 0) return null;
+    for (val) |c| {
+        if (c < '0' or c > '9') return null;
+    }
+    const parsed = std.fmt.parseInt(i64, val, 10) catch return null;
+    if (parsed < 0) return null;
+    return parsed;
+}
+
 pub fn main() !u8 {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
@@ -2620,7 +2630,53 @@ pub fn main() !u8 {
     // Global --os OS / --os=OS: validated before credentials or any request
     const args_buf = try allocator.alloc([:0]u8, raw_args.len);
     defer allocator.free(args_buf);
-    const args = extractOsFlag(raw_args, args_buf) orelse return 1;
+    const os_args = extractOsFlag(raw_args, args_buf) orelse return 1;
+
+    // Pre-scan for --account N / --account=N (stripped from args), -p, and -k before subcommand dispatch
+    var account_index: i64 = -1;
+    var arg_pk: []const u8 = "";
+    var arg_sk: []const u8 = "";
+    var filtered_len: usize = if (os_args.len > 0) 1 else 0;
+    {
+        var scan_i: usize = 1;
+        while (scan_i < os_args.len) : (scan_i += 1) {
+            if (mem.eql(u8, os_args[scan_i], "--account")) {
+                if (scan_i + 1 >= os_args.len) {
+                    std.debug.print("{s}Error: --account requires a non-negative integer{s}\n", .{ RED, RESET });
+                    return 1;
+                }
+                scan_i += 1;
+                account_index = parseAccountIndex(os_args[scan_i]) orelse {
+                    std.debug.print("{s}Error: --account requires a non-negative integer, got: {s}{s}\n", .{ RED, os_args[scan_i], RESET });
+                    return 1;
+                };
+            } else if (mem.startsWith(u8, os_args[scan_i], "--account=")) {
+                const val = os_args[scan_i][10..];
+                account_index = parseAccountIndex(val) orelse {
+                    std.debug.print("{s}Error: --account requires a non-negative integer, got: {s}{s}\n", .{ RED, val, RESET });
+                    return 1;
+                };
+            } else if (mem.eql(u8, os_args[scan_i], "-p") and scan_i + 1 < os_args.len) {
+                os_args[filtered_len] = os_args[scan_i];
+                filtered_len += 1;
+                scan_i += 1;
+                arg_pk = os_args[scan_i];
+                os_args[filtered_len] = os_args[scan_i];
+                filtered_len += 1;
+            } else if (mem.eql(u8, os_args[scan_i], "-k") and scan_i + 1 < os_args.len) {
+                os_args[filtered_len] = os_args[scan_i];
+                filtered_len += 1;
+                scan_i += 1;
+                arg_sk = os_args[scan_i];
+                os_args[filtered_len] = os_args[scan_i];
+                filtered_len += 1;
+            } else {
+                os_args[filtered_len] = os_args[scan_i];
+                filtered_len += 1;
+            }
+        }
+    }
+    const args = os_args[0..filtered_len];
 
     if (args.len < 2) {
         std.debug.print("Usage: {s} [options] <source_file>\n", .{args[0]});
@@ -2668,26 +2724,6 @@ pub fn main() !u8 {
         std.debug.print("  --account N         Use row N from accounts.csv (bypasses env vars)\n", .{});
         std.debug.print("  --os OS             Target OS: linux (default) or freebsd (execute, session, service)\n", .{});
         return 1;
-    }
-
-    // Pre-scan for --account N, -p, and -k before subcommand dispatch
-    var account_index: i64 = -1;
-    var arg_pk: []const u8 = "";
-    var arg_sk: []const u8 = "";
-    {
-        var scan_i: usize = 1;
-        while (scan_i < args.len) : (scan_i += 1) {
-            if (mem.eql(u8, args[scan_i], "--account") and scan_i + 1 < args.len) {
-                scan_i += 1;
-                account_index = std.fmt.parseInt(i64, args[scan_i], 10) catch -1;
-            } else if (mem.eql(u8, args[scan_i], "-p") and scan_i + 1 < args.len) {
-                scan_i += 1;
-                arg_pk = args[scan_i];
-            } else if (mem.eql(u8, args[scan_i], "-k") and scan_i + 1 < args.len) {
-                scan_i += 1;
-                arg_sk = args[scan_i];
-            }
-        }
     }
 
     const creds = try resolveCredentials(allocator, arg_pk, arg_sk, account_index);

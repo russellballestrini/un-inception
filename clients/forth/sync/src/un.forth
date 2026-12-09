@@ -171,6 +171,11 @@ variable arg-shift
     arg-shift @ + arg
 ;
 
+\ Shifted arg count - applies arg-shift to handler arg bounds checks
+: sargc ( -- n )
+    argc @ arg-shift @ -
+;
+
 \ Target OS for --os OS / --os=OS (empty = not given, our API default linux)
 create target-os 8 allot
 variable target-os-len
@@ -1587,11 +1592,11 @@ variable rot-len
 
 : handle-key ( -- )
     \ --rotate anywhere after key -> secret rotation
-    argc @ arg-shift @ - 2 ?do
+    sargc 2 ?do
         i sarg s\" --rotate" compare 0= if key-rotate then
     loop
 
-    argc @ 3 < if
+    sargc 3 < if
         0 validate-key
         last-rc @ (bye)
     then
@@ -1658,7 +1663,7 @@ variable rot-len
 
 \ Handle session subcommand
 : handle-session ( -- )
-    argc @ 3 < if
+    sargc 3 < if
         s\" Error: Use --list or --kill ID" type cr
         1 (bye)
     then
@@ -1675,7 +1680,7 @@ variable rot-len
 
     2dup s\" --kill" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --kill requires session ID" type cr
             1 (bye)
         then
@@ -1685,7 +1690,7 @@ variable rot-len
 
     2dup s\" --freeze" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --freeze requires session ID" type cr
             1 (bye)
         then
@@ -1695,7 +1700,7 @@ variable rot-len
 
     2dup s\" --unfreeze" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --unfreeze requires session ID" type cr
             1 (bye)
         then
@@ -1705,15 +1710,15 @@ variable rot-len
 
     2dup s\" --boost" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --boost requires session ID" type cr
             1 (bye)
         then
         3 sarg
-        argc @ 5 >= if
+        sargc 5 >= if
             4 sarg 2dup s\" --vcpu" compare 0= >r 2dup s\" -v" compare 0= r> or if
                 2drop
-                argc @ 6 < if
+                sargc 6 < if
                     s\" Error: --vcpu requires a value" type cr
                     1 (bye)
                 then
@@ -1730,7 +1735,7 @@ variable rot-len
 
     2dup s\" --unboost" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --unboost requires session ID" type cr
             1 (bye)
         then
@@ -1740,7 +1745,7 @@ variable rot-len
 
     2dup s\" --snapshot" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --snapshot requires session ID" type cr
             1 (bye)
         then
@@ -1789,7 +1794,7 @@ variable rot-len
 
 \ Handle service subcommand
 : handle-service ( -- )
-    argc @ 3 < if
+    sargc 3 < if
         s\" Error: Use --name (create), --list, --info, --logs, --freeze, --unfreeze, --destroy, --lock, or --unlock" type cr
         1 (bye)
     then
@@ -1821,7 +1826,7 @@ variable rot-len
 
     2dup s\" --info" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --info requires service ID" type cr
             1 (bye)
         then
@@ -1831,7 +1836,7 @@ variable rot-len
 
     2dup s\" --logs" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --logs requires service ID" type cr
             1 (bye)
         then
@@ -1841,7 +1846,7 @@ variable rot-len
 
     2dup s\" --freeze" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --freeze requires service ID" type cr
             1 (bye)
         then
@@ -1851,7 +1856,7 @@ variable rot-len
 
     2dup s\" --unfreeze" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --unfreeze requires service ID" type cr
             1 (bye)
         then
@@ -1861,7 +1866,7 @@ variable rot-len
 
     2dup s\" --destroy" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --destroy requires service ID" type cr
             1 (bye)
         then
@@ -1871,7 +1876,7 @@ variable rot-len
 
     2dup s\" --lock" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --lock requires service ID" type cr
             1 (bye)
         then
@@ -1881,7 +1886,7 @@ variable rot-len
 
     2dup s\" --unlock" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --unlock requires service ID" type cr
             1 (bye)
         then
@@ -1891,7 +1896,7 @@ variable rot-len
 
     2dup s\" --redeploy" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --redeploy requires service ID" type cr
             1 (bye)
         then
@@ -1901,7 +1906,7 @@ variable rot-len
 
     2dup s\" --execute" compare 0= if
         2drop
-        argc @ 5 < if
+        sargc 5 < if
             s\" Error: --execute requires service ID and command" type cr
             1 (bye)
         then
@@ -1911,7 +1916,7 @@ variable rot-len
 
     2dup s\" --snapshot" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --snapshot requires service ID" type cr
             1 (bye)
         then
@@ -1921,7 +1926,7 @@ variable rot-len
 
     2dup s\" --auto-unfreeze" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --auto-unfreeze requires service ID" type cr
             1 (bye)
         then
@@ -1931,7 +1936,7 @@ variable rot-len
 
     2dup s\" --no-auto-unfreeze" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --no-auto-unfreeze requires service ID" type cr
             1 (bye)
         then
@@ -1941,18 +1946,18 @@ variable rot-len
 
     2dup s\" --resize" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --resize requires service ID" type cr
             1 (bye)
         then
         \ Look for --vcpu or -v in remaining args
-        argc @ 5 < if
+        sargc 5 < if
             s\" Error: --resize requires --vcpu N" type cr
             1 (bye)
         then
         4 sarg 2dup s\" --vcpu" compare 0= if
             2drop
-            argc @ 6 < if
+            sargc 6 < if
                 s\" Error: --vcpu requires a value" type cr
                 1 (bye)
             then
@@ -1961,7 +1966,7 @@ variable rot-len
         then
         2dup s\" -v" compare 0= if
             2drop
-            argc @ 6 < if
+            sargc 6 < if
                 s\" Error: -v requires a value" type cr
                 1 (bye)
             then
@@ -1975,16 +1980,16 @@ variable rot-len
 
     2dup s\" --dump-bootstrap" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --dump-bootstrap requires service ID" type cr
             1 (bye)
         then
         3 sarg
         \ Check for --dump-file
-        argc @ 5 >= if
+        sargc 5 >= if
             4 sarg 2dup s\" --dump-file" compare 0= if
                 2drop
-                argc @ 6 < if
+                sargc 6 < if
                     s\" Error: --dump-file requires filename" type cr
                     1 (bye)
                 then
@@ -2002,13 +2007,13 @@ variable rot-len
     \ Handle env subcommand: service env <action> <service_id> [options]
     2dup s\" env" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Usage: un.forth service env <status|set|export|delete> <service_id> [options]" type cr
             1 (bye)
         then
         3 sarg 2dup s\" status" compare 0= if
             2drop
-            argc @ 5 < if
+            sargc 5 < if
                 s\" Error: status requires service ID" type cr
                 1 (bye)
             then
@@ -2017,7 +2022,7 @@ variable rot-len
         then
         2dup s\" set" compare 0= if
             2drop
-            argc @ 5 < if
+            sargc 5 < if
                 s\" Error: set requires service ID" type cr
                 1 (bye)
             then
@@ -2026,7 +2031,7 @@ variable rot-len
         then
         2dup s\" export" compare 0= if
             2drop
-            argc @ 5 < if
+            sargc 5 < if
                 s\" Error: export requires service ID" type cr
                 1 (bye)
             then
@@ -2035,7 +2040,7 @@ variable rot-len
         then
         2dup s\" delete" compare 0= if
             2drop
-            argc @ 5 < if
+            sargc 5 < if
                 s\" Error: delete requires service ID" type cr
                 1 (bye)
             then
@@ -2107,7 +2112,7 @@ variable rot-len
 
 \ Handle languages subcommand
 : handle-languages ( -- )
-    argc @ 3 < if
+    sargc 3 < if
         0 languages-list
         last-rc @ (bye)
     then
@@ -2729,7 +2734,7 @@ variable rot-len
 
 \ Handle snapshot subcommand
 : handle-snapshot ( -- )
-    argc @ 3 < if
+    sargc 3 < if
         snapshot-list
         last-rc @ (bye)
     then
@@ -2746,7 +2751,7 @@ variable rot-len
 
     2dup s\" --info" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --info requires snapshot ID" type cr
             1 (bye)
         then
@@ -2756,7 +2761,7 @@ variable rot-len
 
     2dup s\" --restore" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --restore requires snapshot ID" type cr
             1 (bye)
         then
@@ -2766,7 +2771,7 @@ variable rot-len
 
     2dup s\" --delete" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --delete requires snapshot ID" type cr
             1 (bye)
         then
@@ -2776,7 +2781,7 @@ variable rot-len
 
     2dup s\" --lock" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --lock requires snapshot ID" type cr
             1 (bye)
         then
@@ -2786,7 +2791,7 @@ variable rot-len
 
     2dup s\" --unlock" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --unlock requires snapshot ID" type cr
             1 (bye)
         then
@@ -2796,7 +2801,7 @@ variable rot-len
 
     2dup s\" --clone" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --clone requires snapshot ID" type cr
             1 (bye)
         then
@@ -2811,7 +2816,7 @@ variable rot-len
 
 \ Handle image subcommand
 : handle-image ( -- )
-    argc @ 3 < if
+    sargc 3 < if
         s\" Error: Use --list, --owned, --shared, --public, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, --clone ID, --grant ID KEY, --revoke ID KEY, --trusted ID, or --transfer ID KEY" type cr
         1 (bye)
     then
@@ -2843,7 +2848,7 @@ variable rot-len
 
     2dup s\" --grant" compare 0= if
         2drop
-        argc @ 5 < if
+        sargc 5 < if
             s\" Error: --grant requires image ID and API key" type cr
             1 (bye)
         then
@@ -2853,7 +2858,7 @@ variable rot-len
 
     2dup s\" --revoke" compare 0= if
         2drop
-        argc @ 5 < if
+        sargc 5 < if
             s\" Error: --revoke requires image ID and API key" type cr
             1 (bye)
         then
@@ -2863,7 +2868,7 @@ variable rot-len
 
     2dup s\" --trusted" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --trusted requires image ID" type cr
             1 (bye)
         then
@@ -2873,7 +2878,7 @@ variable rot-len
 
     2dup s\" --transfer" compare 0= if
         2drop
-        argc @ 5 < if
+        sargc 5 < if
             s\" Error: --transfer requires image ID and API key" type cr
             1 (bye)
         then
@@ -2883,7 +2888,7 @@ variable rot-len
 
     2dup s\" --info" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --info requires image ID" type cr
             1 (bye)
         then
@@ -2893,7 +2898,7 @@ variable rot-len
 
     2dup s\" --delete" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --delete requires image ID" type cr
             1 (bye)
         then
@@ -2903,7 +2908,7 @@ variable rot-len
 
     2dup s\" --lock" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --lock requires image ID" type cr
             1 (bye)
         then
@@ -2913,7 +2918,7 @@ variable rot-len
 
     2dup s\" --unlock" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --unlock requires image ID" type cr
             1 (bye)
         then
@@ -2923,7 +2928,7 @@ variable rot-len
 
     2dup s\" --publish" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --publish requires source ID" type cr
             1 (bye)
         then
@@ -2933,7 +2938,7 @@ variable rot-len
 
     2dup s\" --visibility" compare 0= if
         2drop
-        argc @ 5 < if
+        sargc 5 < if
             s\" Error: --visibility requires image ID and mode" type cr
             1 (bye)
         then
@@ -2943,7 +2948,7 @@ variable rot-len
 
     2dup s\" --spawn" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --spawn requires image ID" type cr
             1 (bye)
         then
@@ -2953,7 +2958,7 @@ variable rot-len
 
     2dup s\" --clone" compare 0= if
         2drop
-        argc @ 4 < if
+        sargc 4 < if
             s\" Error: --clone requires image ID" type cr
             1 (bye)
         then
@@ -2978,7 +2983,7 @@ variable rot-len
     script-begin >r
     s\" #!/bin/bash" r@ write-line throw
     s\" set --" r@ write-file throw
-    argc @ 3 ?do
+    sargc 3 ?do
         \ r@ is our loop index here: address our script buffer directly
         s\"  " script-fid write-file throw
         i sarg script-fid write-sh-quoted
@@ -3116,7 +3121,7 @@ variable rot-len
 
 \ Handle paas subcommand: paas logs [options]
 : handle-paas ( -- )
-    argc @ 3 < if
+    sargc 3 < if
         paas-usage
         1 (bye)
     then
@@ -3221,7 +3226,7 @@ variable rot-len
         then then then then then
     0= until
 
-    argc @ 2 < if
+    sargc 2 < if
         s\" Error: missing source file or subcommand" type cr
         1 (bye)
     then

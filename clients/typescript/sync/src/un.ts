@@ -499,7 +499,8 @@ function getApiKeys(argsPublicKey: string | null, argsSecretKey: string | null, 
 
   // Tier 4: ~/.unsandbox/accounts.csv row 0 (or UNSANDBOX_ACCOUNT env var)
   const homeDir = getHomeDir();
-  const accountIndex = process.env.UNSANDBOX_ACCOUNT ? parseInt(process.env.UNSANDBOX_ACCOUNT) : 0;
+  const envAcc = process.env.UNSANDBOX_ACCOUNT;
+  const accountIndex = (envAcc && /^\d+$/.test(envAcc)) ? parseInt(envAcc, 10) : 0;
   const fromHome = homeDir ? loadAccountsCSV(path.join(homeDir, '.unsandbox', 'accounts.csv'), accountIndex) : null;
   if (fromHome) return { publicKey: fromHome.pk, secretKey: fromHome.sk };
 
@@ -1887,8 +1888,9 @@ async function cmdKey(args: Args): Promise<void> {
 function credentialsCsvPath(args: Args): string | null {
   if (args.publicKey && args.apiKey) return null;
   if (args.account === null && process.env.UNSANDBOX_PUBLIC_KEY && process.env.UNSANDBOX_SECRET_KEY) return null;
+  const envAcc = process.env.UNSANDBOX_ACCOUNT;
   const index = args.account !== null ? args.account
-    : (process.env.UNSANDBOX_ACCOUNT ? parseInt(process.env.UNSANDBOX_ACCOUNT) : 0);
+    : ((envAcc && /^\d+$/.test(envAcc)) ? parseInt(envAcc, 10) : 0);
   const homeDir = getHomeDir();
   const candidates = homeDir ? [path.join(homeDir, '.unsandbox', 'accounts.csv'), './accounts.csv'] : ['./accounts.csv'];
   for (const p of candidates) {
@@ -2477,7 +2479,17 @@ async function cmdPaas(argv: string[], pre: { pk: string | null; sk: string | nu
     const has = i + 1 < a.length;
     if (arg === '-p' && has) pk = a[++i];
     else if (arg === '-k' && has) sk = a[++i];
-    else if (arg === '--account' && has) { const n = parseInt(a[++i], 10); account = Number.isFinite(n) ? n : 0; }
+    else if (arg === '--account') {
+      if (!has) { console.error('Error: --account requires a non-negative integer'); process.exit(1); }
+      const raw = a[++i];
+      if (!/^\d+$/.test(raw)) { console.error(`Error: invalid --account '${raw}' (expected non-negative integer)`); process.exit(1); }
+      account = parseInt(raw, 10);
+    }
+    else if (arg.startsWith('--account=')) {
+      const raw = arg.slice('--account='.length);
+      if (!/^\d+$/.test(raw)) { console.error(`Error: invalid --account '${raw}' (expected non-negative integer)`); process.exit(1); }
+      account = parseInt(raw, 10);
+    }
     else if (arg === '--source' && has) source = a[++i];
     else if (arg === '--all') source = 'all';
     else if (arg === '--api') source = 'api';
@@ -2695,8 +2707,13 @@ function parseArgs(argv: string[]): Args {
     } else if (arg === '-p') {
       args.publicKey = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--account') {
-      args.account = requireIntArg(argv, i++, arg);
+    } else if (arg === '--account' || arg.startsWith('--account=')) {
+      const raw = arg === '--account' ? requireArg(argv, i++, arg) : arg.slice('--account='.length);
+      if (!/^\d+$/.test(String(raw))) {
+        console.error(`Error: invalid --account '${raw}' (expected non-negative integer)`);
+        process.exit(1);
+      }
+      args.account = parseInt(raw, 10);
       i++;
     } else if (arg === '-s' || arg === '--shell') {
       args.shell = requireArg(argv, i++, arg);
@@ -2914,11 +2931,34 @@ async function main(): Promise<void> {
     const pre = { pk: null as string | null, sk: null as string | null, account: null as number | null };
     let i = 2;
     const av = process.argv;
-    while (i + 1 < av.length && (av[i] === '-p' || av[i] === '-k' || av[i] === '--account')) {
-      if (av[i] === '-p') pre.pk = av[i + 1];
-      else if (av[i] === '-k') pre.sk = av[i + 1];
-      else { const n = parseInt(av[i + 1], 10); pre.account = Number.isFinite(n) ? n : 0; }
-      i += 2;
+    while (i < av.length) {
+      if ((av[i] === '-p' || av[i] === '-k') && i + 1 < av.length) {
+        if (av[i] === '-p') pre.pk = av[i + 1];
+        else pre.sk = av[i + 1];
+        i += 2;
+      } else if (av[i] === '--account') {
+        if (i + 1 >= av.length) {
+          console.error('Error: --account requires a non-negative integer');
+          process.exit(1);
+        }
+        const raw = av[i + 1];
+        if (!/^\d+$/.test(raw)) {
+          console.error(`Error: invalid --account '${raw}' (expected non-negative integer)`);
+          process.exit(1);
+        }
+        pre.account = parseInt(raw, 10);
+        i += 2;
+      } else if (av[i].startsWith('--account=')) {
+        const raw = av[i].slice('--account='.length);
+        if (!/^\d+$/.test(raw)) {
+          console.error(`Error: invalid --account '${raw}' (expected non-negative integer)`);
+          process.exit(1);
+        }
+        pre.account = parseInt(raw, 10);
+        i += 1;
+      } else {
+        break;
+      }
     }
     if (av[i] === 'paas') {
       process.exit(await cmdPaas(av.slice(i + 1), pre));

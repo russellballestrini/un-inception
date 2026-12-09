@@ -4010,7 +4010,24 @@ fn cmd_paas_logs(args: &[String]) -> i32 {
         match args[i].as_str() {
             "-p" => { if let Some(v) = next(&mut i) { pk = Some(v); } }
             "-k" => { if let Some(v) = next(&mut i) { sk = Some(v); } }
-            "--account" => { if let Some(v) = next(&mut i) { account = v.parse().ok(); } }
+            "--account" => {
+                match next(&mut i) {
+                    Some(v) => match v.parse::<usize>() {
+                        Ok(n) => account = Some(n),
+                        Err(_) => {
+                            eprintln!(
+                                "Error: invalid --account '{}' (expected non-negative integer)",
+                                v
+                            );
+                            return 1;
+                        }
+                    },
+                    None => {
+                        eprintln!("Error: --account requires a non-negative integer");
+                        return 1;
+                    }
+                }
+            }
             "--source" => { if let Some(v) = next(&mut i) { source = v; } }
             "--all" => source = "all".into(),
             "--api" => source = "api".into(),
@@ -4025,7 +4042,18 @@ fn cmd_paas_logs(args: &[String]) -> i32 {
             "--cursor-file" => { if let Some(v) = next(&mut i) { if !v.is_empty() { cursor_file = Some(v); } } }
             "-h" | "--help" => help = true,
             other => {
-                if let Some(v) = other.strip_prefix("--cursor-file=") {
+                if let Some(v) = other.strip_prefix("--account=") {
+                    match v.parse::<usize>() {
+                        Ok(n) => account = Some(n),
+                        Err(_) => {
+                            eprintln!(
+                                "Error: invalid --account '{}' (expected non-negative integer)",
+                                v
+                            );
+                            return 1;
+                        }
+                    }
+                } else if let Some(v) = other.strip_prefix("--cursor-file=") {
                     if !v.is_empty() { cursor_file = Some(v.to_string()); }
                 }
             }
@@ -4273,6 +4301,7 @@ struct CliOptions {
     public_key: Option<String>,    // -p, --public-key
     secret_key: Option<String>,    // -k, --secret-key
     account_index: Option<usize>,  // --account N
+    account_error: Option<String>, // --account error to report
     network: Option<String>,       // -n, --network
     vcpu: Option<u32>,             // -v, --vcpu
     yes: bool,                     // -y, --yes
@@ -4578,11 +4607,41 @@ fn parse_args(args: &[String]) -> CliOptions {
             }
             "--account" => {
                 if i + 1 < args.len() {
-                    opts.account_index = args[i + 1].parse().ok();
+                    let raw = &args[i + 1];
+                    match raw.parse::<usize>() {
+                        Ok(n) => {
+                            opts.account_index = Some(n);
+                            opts.account_error = None;
+                        }
+                        Err(_) => {
+                            opts.account_error = Some(format!(
+                                "invalid --account '{}' (expected non-negative integer)",
+                                raw
+                            ));
+                        }
+                    }
                     i += 2;
                 } else {
+                    opts.account_error =
+                        Some("--account requires a non-negative integer".to_string());
                     i += 1;
                 }
+            }
+            s if s.starts_with("--account=") => {
+                let raw = &s["--account=".len()..];
+                match raw.parse::<usize>() {
+                    Ok(n) => {
+                        opts.account_index = Some(n);
+                        opts.account_error = None;
+                    }
+                    Err(_) => {
+                        opts.account_error = Some(format!(
+                            "invalid --account '{}' (expected non-negative integer)",
+                            raw
+                        ));
+                    }
+                }
+                i += 1;
             }
             "-n" | "--network" => {
                 if i + 1 < args.len() {
@@ -6787,6 +6846,11 @@ pub fn cli_main() -> i32 {
     }
 
     if let Some(ref err) = opts.vcpu_error {
+        eprintln!("Error: {}", err);
+        return EXIT_INVALID_ARGS;
+    }
+
+    if let Some(ref err) = opts.account_error {
         eprintln!("Error: {}", err);
         return EXIT_INVALID_ARGS;
     }

@@ -1182,7 +1182,11 @@ fn cmd_execute(source_file string, envs []string, artifacts bool, out_dir string
 	if network != '' {
 		json += ',"network_mode":"${escape_json(network)}"'
 	}
-	if vcpu > 0 {
+	if vcpu != 0 {
+		if vcpu < 1 || vcpu > 8 {
+			eprintln('${red}Error: --vcpu must be between 1 and 8${reset}')
+			exit(1)
+		}
 		json += ',"vcpu":${vcpu}'
 	}
 	if target_os != '' {
@@ -1535,7 +1539,11 @@ fn cmd_session(list bool, kill string, freeze string, unfreeze string, boost str
 	if network != '' {
 		json += ',"network_mode":"${escape_json(network)}"'
 	}
-	if vcpu > 0 {
+	if vcpu != 0 {
+		if vcpu < 1 || vcpu > 8 {
+			eprintln('${red}Error: --vcpu must be between 1 and 8${reset}')
+			exit(1)
+		}
 		json += ',"vcpu":${vcpu}'
 	}
 	if target_os != '' {
@@ -3151,14 +3159,47 @@ fn require_arg(args []string, i int, flag string) string {
 	return args[i + 1]
 }
 
+fn parse_vcpu_arg(raw string) int {
+	if raw.len == 0 {
+		eprintln('${red}Error: --vcpu must be an integer between 1 and 8${reset}')
+		exit(1)
+	}
+	for ch in raw {
+		if ch < `0` || ch > `9` {
+			eprintln('${red}Error: --vcpu must be an integer between 1 and 8, got: ${raw}${reset}')
+			exit(1)
+		}
+	}
+	trimmed := raw.trim_left('0')
+	if trimmed.len == 0 || trimmed.len > 1 {
+		eprintln('${red}Error: --vcpu must be between 1 and 8, got: ${raw}${reset}')
+		exit(1)
+	}
+	v := trimmed.int()
+	if v < 1 || v > 8 {
+		eprintln('${red}Error: --vcpu must be between 1 and 8, got: ${raw}${reset}')
+		exit(1)
+	}
+	return v
+}
+
 fn main() {
-	args, target_os := extract_os_flag(os.args)
-	// First pass: scan for --account N and -p flags
+	raw_args, target_os := extract_os_flag(os.args)
+	mut args := raw_args.clone()
+	// First pass: strip --account N / --account=N and scan for -p flag
 	mut account_index := -1
 	mut explicit_pub_key := ''
+	mut filtered_args := []string{}
+	if args.len > 0 {
+		filtered_args << args[0]
+	}
 	for i := 1; i < args.len; i++ {
-		if args[i] == '--account' {
-			val := require_arg(args, i, '--account')
+		if args[i] == '--account' || args[i].starts_with('--account=') {
+			val := if args[i] == '--account' {
+				require_arg(args, i, '--account')
+			} else {
+				args[i][10..]
+			}
 			if val.len == 0 {
 				eprintln('${red}Error: --account requires a non-negative integer${reset}')
 				exit(1)
@@ -3175,12 +3216,19 @@ fn main() {
 				exit(1)
 			}
 			account_index = parsed
-			i++
+			if args[i] == '--account' {
+				i++
+			}
 		} else if args[i] == '-p' && i + 1 < args.len {
 			explicit_pub_key = args[i + 1]
+			filtered_args << args[i]
+			filtered_args << args[i + 1]
 			i++
+		} else {
+			filtered_args << args[i]
 		}
 	}
+	args = filtered_args
 
 	if args.len < 2 {
 		eprintln('Usage: ${args[0]} [options] <source_file>')
@@ -3295,12 +3343,8 @@ fn main() {
 					network = args[i]
 				}
 				'-v', '--vcpu' {
-					if i + 1 >= args.len {
-						eprintln('${red}Error: --vcpu requires a value${reset}')
-						exit(1)
-					}
+					vcpu = parse_vcpu_arg(require_arg(args, i, args[i]))
 					i++
-					vcpu = args[i].int()
 				}
 				'--tmux' { tmux = true }
 				'--screen' { screen = true }
@@ -3517,12 +3561,8 @@ fn main() {
 					network = args[i]
 				}
 				'-v', '--vcpu' {
-					if i + 1 >= args.len {
-						eprintln('${red}Error: --vcpu requires a value${reset}')
-						exit(1)
-					}
+					vcpu = parse_vcpu_arg(require_arg(args, i, args[i]))
 					i++
-					vcpu = args[i].int()
 				}
 				'--snapshot' {
 					if i + 1 >= args.len {
@@ -3920,12 +3960,8 @@ fn main() {
 				network = args[i]
 			}
 			'-v', '--vcpu' {
-				if i + 1 >= args.len {
-					eprintln('${red}Error: --vcpu requires a value${reset}')
-					exit(1)
-				}
+				vcpu = parse_vcpu_arg(require_arg(args, i, args[i]))
 				i++
-				vcpu = args[i].int()
 			}
 			'-k' {
 				i++

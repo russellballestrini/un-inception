@@ -3505,20 +3505,52 @@ END {
         exit 0
     }
 
-    # Pre-scan ARGV for global flags: --account N, -p KEY, -k KEY
+    # Pre-scan ARGV for global flags: --account N / --account=N (stripped), -p KEY, -k KEY
+    _new_argc = 1
     for (_gi = 1; _gi < ARGC; _gi++) {
-        if (ARGV[_gi] == "--account" && _gi + 1 < ARGC) {
-            GLOBAL_ACCOUNT_INDEX = ARGV[_gi + 1] + 0
-            _gi++
+        if (ARGV[_gi] == "--account" || substr(ARGV[_gi], 1, 10) == "--account=") {
+            if (ARGV[_gi] == "--account") {
+                if (_gi + 1 >= ARGC) {
+                    print RED "Error: --account requires a non-negative integer" RESET > "/dev/stderr"
+                    exit 1
+                }
+                _acct_raw = ARGV[_gi + 1]
+                _gi++
+            } else {
+                _acct_raw = substr(ARGV[_gi], 11)
+            }
+            if (_acct_raw !~ /^[0-9]+$/) {
+                print RED "Error: --account requires a non-negative integer, got: " _acct_raw RESET > "/dev/stderr"
+                exit 1
+            }
+            GLOBAL_ACCOUNT_INDEX = int(_acct_raw)
         } else if (ARGV[_gi] == "-p" && _gi + 1 < ARGC) {
             GLOBAL_PUBLIC_KEY = ARGV[_gi + 1]
+            ARGV[_new_argc++] = ARGV[_gi]
+            ARGV[_new_argc++] = ARGV[_gi + 1]
             _gi++
         } else if (ARGV[_gi] == "-k" && _gi + 1 < ARGC) {
             GLOBAL_SECRET_KEY = ARGV[_gi + 1]
+            ARGV[_new_argc++] = ARGV[_gi]
+            ARGV[_new_argc++] = ARGV[_gi + 1]
             _gi++
+        } else {
+            ARGV[_new_argc++] = ARGV[_gi]
         }
     }
+    for (_gi = _new_argc; _gi < ARGC; _gi++) delete ARGV[_gi]
+    ARGC = _new_argc
     FLAG_CREDS = (GLOBAL_PUBLIC_KEY != "" && GLOBAL_SECRET_KEY != "")
+
+    if (ARGC < 2) {
+        show_help()
+        exit 0
+    }
+
+    if (ARGV[1] == "--help" || ARGV[1] == "-h") {
+        show_help()
+        exit 0
+    }
 
     if (ARGV[1] == "session") {
         if (ARGC >= 3 && ARGV[2] == "--list") {

@@ -1739,7 +1739,19 @@ def paas_logs_parse(argv : Array(String)) : PaasLogsOpts
     case argv[i]
     when "-p"             then (v = nxt.call) && (o.public_key = v)
     when "-k"             then (v = nxt.call) && (o.secret_key = v)
-    when "--account"      then (v = nxt.call) && (o.account = v.to_i32? || 0)
+    when "--account"
+      v = nxt.call
+      unless v
+        STDERR.puts "#{RED}Error: --account requires a non-negative integer#{RESET}"
+        exit 1
+      end
+      parsed = v.matches?(/\A[0-9]+\z/) ? v.to_i32? : nil
+      if parsed
+        o.account = parsed
+      else
+        STDERR.puts "#{RED}Error: --account must be a non-negative integer#{RESET}"
+        exit 1
+      end
     when "--source"       then (v = nxt.call) && (o.source = v)
     when "--all"          then o.source = "all"
     when "--api"          then o.source = "api"
@@ -1754,7 +1766,18 @@ def paas_logs_parse(argv : Array(String)) : PaasLogsOpts
     when "--cursor-file"  then (v = nxt.call) && (o.cursor_file = v)
     when "-h", "--help"   then o.help = true
     else
-      o.cursor_file = argv[i]["--cursor-file=".size..] if argv[i].starts_with?("--cursor-file=")
+      if argv[i].starts_with?("--account=")
+        v = argv[i]["--account=".size..]
+        parsed = v.matches?(/\A[0-9]+\z/) ? v.to_i32? : nil
+        if parsed
+          o.account = parsed
+        else
+          STDERR.puts "#{RED}Error: --account must be a non-negative integer#{RESET}"
+          exit 1
+        end
+      elsif argv[i].starts_with?("--cursor-file=")
+        o.cursor_file = argv[i]["--cursor-file=".size..]
+      end
     end
     i += 1
   end

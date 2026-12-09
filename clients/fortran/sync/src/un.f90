@@ -1353,17 +1353,6 @@ program unsandbox_cli
         stop 1
     end if
 
-    ! Pre-scan all arguments for --account N
-    do i = 1, nargs - 1
-        call get_arg(i, arg)
-        if (trim(arg) == '--account') then
-            call get_arg(i + 1, arg)
-            read(arg, *, iostat=stat) account_index
-            if (stat /= 0) account_index = -1
-            exit
-        end if
-    end do
-
     ! Check for subcommands
     call get_arg(1, arg, status=stat)
     if (trim(arg) == '-h' .or. trim(arg) == '--help') then
@@ -1413,8 +1402,35 @@ contains
         if (rc /= 0) call exit(rc)
     end subroutine run_cli
 
-    ! Remove --os OS / --os=OS from the arguments (any position) and validate
-    ! it: linux or freebsd, case-insensitive. Anything else exits non-zero.
+    ! Parse a non-negative integer account index strictly (all ASCII digits).
+    subroutine parse_account_index(raw, idx)
+        character(len=*), intent(in) :: raw
+        integer, intent(out) :: idx
+        character(len=:), allocatable :: s
+        integer :: j, c, ios, n
+
+        s = trim(raw)
+        n = len(s)
+        if (n == 0) then
+            write(0, '(A)') 'Error: --account requires a non-negative integer'
+            stop 1
+        end if
+        do j = 1, n
+            c = iachar(s(j:j))
+            if (c < iachar('0') .or. c > iachar('9')) then
+                write(0, '(A,A)') 'Error: --account requires a non-negative integer, got: ', s
+                stop 1
+            end if
+        end do
+        read(s, *, iostat=ios) idx
+        if (ios /= 0 .or. idx < 0) then
+            write(0, '(A,A)') 'Error: --account requires a non-negative integer, got: ', s
+            stop 1
+        end if
+    end subroutine parse_account_index
+
+    ! Remove --os OS / --os=OS and --account N / --account=N from arguments
+    ! (any position) and validate them strictly before dispatch.
     subroutine extract_os_flag()
         character(len=4096) :: a, val
         integer :: k, n, ios
@@ -1432,21 +1448,37 @@ contains
                     stop 1
                 end if
                 call get_command_argument(k + 1, val)
-                k = k + 1
+                call normalize_os(trim(val), target_os, ios)
+                if (ios /= 0) then
+                    write(0, '(A,A,A)') 'Error: invalid --os ''', trim(val), ''' (expected linux or freebsd)'
+                    stop 1
+                end if
+                k = k + 2
             else if (len_trim(a) >= 5 .and. a(1:5) == '--os=') then
                 val = a(6:)
+                call normalize_os(trim(val), target_os, ios)
+                if (ios /= 0) then
+                    write(0, '(A,A,A)') 'Error: invalid --os ''', trim(val), ''' (expected linux or freebsd)'
+                    stop 1
+                end if
+                k = k + 1
+            else if (trim(a) == '--account') then
+                if (k + 1 > n) then
+                    write(0, '(A)') 'Error: --account requires a non-negative integer'
+                    stop 1
+                end if
+                call get_command_argument(k + 1, val)
+                call parse_account_index(val, account_index)
+                k = k + 2
+            else if (len_trim(a) >= 10 .and. a(1:10) == '--account=') then
+                val = a(11:)
+                call parse_account_index(val, account_index)
+                k = k + 1
             else
                 cli_argc = cli_argc + 1
                 cli_args(cli_argc) = a
                 k = k + 1
-                cycle
             end if
-            call normalize_os(trim(val), target_os, ios)
-            if (ios /= 0) then
-                write(0, '(A,A,A)') 'Error: invalid --os ''', trim(val), ''' (expected linux or freebsd)'
-                stop 1
-            end if
-            k = k + 1
         end do
     end subroutine extract_os_flag
 
@@ -3446,14 +3478,21 @@ contains
                     case ('-k')
                         opt_sk = val
                     case ('--account')
-                        read(val, *, iostat=stat) acct
-                        if (stat /= 0) acct = 0
+                        call parse_account_index(val, acct)
                     end select
                     i = i + 1
+                else if (trim(arg) == '--account') then
+                    write(0, '(A)') 'Error: --account requires a non-negative integer'
+                    stop 1
                 end if
             case default
                 ! --cursor-file=PATH (empty value keeps our default cursor);
                 ! bare positional source (paas logs api); unknown flags ignored
+                if (len_trim(arg) >= 10) then
+                    if (arg(1:10) == '--account=') then
+                        call parse_account_index(arg(11:), acct)
+                    end if
+                end if
                 if (len_trim(arg) > 14) then
                     if (arg(1:14) == '--cursor-file=') cursor = arg(15:)
                 end if

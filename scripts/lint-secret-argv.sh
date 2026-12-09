@@ -5682,5 +5682,673 @@ if [ -n "$w56_oob_hits" ]; then
     fail=1
 fi
 
+# Wave 57-1: Forth sargc OOB gate. Require `: sargc` definition and reject raw
+# `argc @` inside shifted subcommand handlers (after L1590, excluding
+# `argc @ arg-shift @ -` or explicit unshifted pre-scan in `: main`).
+w57_forth_hits=""
+if [ -f "$forth_src" ]; then
+    grep -qE '^[[:space:]]*:[[:space:]]+sargc([[:space:]]|$)' "$forth_src" 2>/dev/null \
+        || w57_forth_hits="${w57_forth_hits}${forth_src}: missing ': sargc' definition
+"
+    w57_f_raw=$(awk '
+        /^[[:space:]]*:[[:space:]]+[^[:space:]]+/ { word = $2 }
+        /^[[:space:]]*\\/ { next }
+        NR >= 1590 && word != "main" && word != "print-usage" {
+            if ($0 ~ /(^|[^A-Za-z0-9_-])argc[[:space:]]+@([^A-Za-z0-9_-]|$)/ &&
+                $0 !~ /argc[[:space:]]+@[[:space:]]+arg-shift[[:space:]]+@[[:space:]]+-/) {
+                print FILENAME ":" NR ":" $0
+            }
+        }
+    ' "$forth_src" 2>/dev/null)
+    [ -n "$w57_f_raw" ] && w57_forth_hits="${w57_forth_hits}${w57_f_raw}
+"
+fi
+if [ -n "$w57_forth_hits" ]; then
+    echo "FAIL: Forth sargc OOB gate (Wave 57-1)"
+    printf '%s' "$w57_forth_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 57-2: Global --account pre-dispatch strip & strictness gate across C,
+# C++, D, Zig, V, Fortran, AWK, Objective-C, and Nim.
+w57_acct_strip_hits=""
+if [ -f "$c_src" ]; then
+    w57_c_os=$(w39_brace_body "$c_src" '^static int extract_os_flag\(' | grep -vE '^[[:space:]]*(//|\*)')
+    w57_c_pre=$(awk '
+        !on && /^int[[:space:]]+main[[:space:]]*\(/ { on = 1 }
+        on {
+            if (/strcmp\([[:space:]]*argv\[1\],[[:space:]]*"key"[[:space:]]*\)/) exit
+            print
+        }
+    ' "$c_src" 2>/dev/null | grep -vE '^[[:space:]]*(//|\*)')
+    if ! printf '%s\n' "$w57_c_os" | grep -qF '"--account"' \
+        && ! printf '%s\n' "$w57_c_pre" | grep -qE '(extract|strip|consume)_account|extract_global|"--account"'; then
+        w57_acct_strip_hits="${w57_acct_strip_hits}${c_src}: main() does not strip --account before subcommand dispatch
+"
+    fi
+    w57_c_atoi=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                if (L[i] !~ /"--account"/) continue
+                hi = (i + 6 < NR) ? i + 6 : NR
+                for (j = i; j <= hi; j++) {
+                    if (j > i && L[j] ~ /^[[:space:]]*\}?[[:space:]]*else([[:space:]]|$)/ && L[j] !~ /--account/) break
+                    if (L[j] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                    if (L[j] ~ /(^|[^A-Za-z0-9_])atoi[[:space:]]*\(/) {
+                        print FILENAME ":" j ":" L[j]
+                        break
+                    }
+                }
+            }
+        }
+    ' "$c_src" 2>/dev/null)
+    [ -n "$w57_c_atoi" ] && w57_acct_strip_hits="${w57_acct_strip_hits}${w57_c_atoi}
+"
+fi
+cpp_src=clients/cpp/sync/src/un.cpp
+if [ -f "$cpp_src" ]; then
+    w57_cpp_ok=$(awk '
+        /^[[:space:]]*(static[[:space:]]+)?[A-Za-z0-9_:<>*&[:space:]]*(extract|strip)[A-Za-z0-9_]*[Aa]ccount[A-Za-z0-9_]*[[:space:]]*\(/ {
+            has_helper = 1
+        }
+        !in_main && /^int[[:space:]]+main[[:space:]]*\(/ { in_main = 1 }
+        in_main {
+            if (/^[[:space:]]*\/\//) next
+            if (/if[[:space:]]*\([[:space:]]*argc[[:space:]]*<[[:space:]]*2[[:space:]]*\)/ ||
+                /argv\[1\][[:space:]]*==[[:space:]]*string\("session"\)/ ||
+                /string[[:space:]]+cmd[[:space:]]*=[[:space:]]*argv\[1\]/) {
+                exit
+            }
+            if (/(extract|strip)[A-Za-z0-9_]*[Aa]ccount[A-Za-z0-9_]*[[:space:]]*\(/) called_helper = 1
+            if (/for[[:space:]]*\(/ || /while[[:space:]]*\(/) { in_loop = 1; d = 0; seen = 0; has_acct = 0; mut = 0 }
+            if (in_loop) {
+                if (/"--account"/) has_acct = 1
+                if (/push_back\(|argv\[[^]]+\][[:space:]]*=|argc[[:space:]]*=|erase\(/) mut = 1
+                t = $0; o = gsub(/\{/, "", t); t = $0; c = gsub(/\}/, "", t)
+                d += o - c; if (o > 0) seen = 1
+                if (seen && d <= 0) {
+                    if (has_acct && mut) stripped_loop = 1
+                    in_loop = 0
+                }
+            }
+        }
+        END { print (stripped_loop || (has_helper && called_helper)) ? "ok" : "miss" }
+    ' "$cpp_src" 2>/dev/null)
+    [ "$w57_cpp_ok" = "ok" ] || w57_acct_strip_hits="${w57_acct_strip_hits}${cpp_src}: main() does not strip --account before subcommand dispatch
+"
+    w57_cpp_atoi=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                if (L[i] !~ /"--account"/) continue
+                hi = (i + 6 < NR) ? i + 6 : NR
+                for (j = i; j <= hi; j++) {
+                    if (j > i && L[j] ~ /^[[:space:]]*\}?[[:space:]]*else([[:space:]]|$)/ && L[j] !~ /--account/) break
+                    if (L[j] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                    if (L[j] ~ /(^|[^A-Za-z0-9_])atoi[[:space:]]*\(/) {
+                        print FILENAME ":" j ":" L[j]
+                        break
+                    }
+                }
+            }
+        }
+    ' "$cpp_src" 2>/dev/null)
+    [ -n "$w57_cpp_atoi" ] && w57_acct_strip_hits="${w57_acct_strip_hits}${w57_cpp_atoi}
+"
+fi
+d_src=clients/d/sync/src/un.d
+if [ -f "$d_src" ]; then
+    w57_d_os=$(w39_brace_body "$d_src" 'extractOsFlag[[:space:]]*\(' | grep -vE '^[[:space:]]*(//|\*)')
+    w57_d_ok="miss"
+    if printf '%s\n' "$w57_d_os" | grep -qF '"--account"'; then
+        w57_d_ok="ok"
+    else
+        w57_d_ok=$(awk '
+            !in_main && /^int[[:space:]]+main[[:space:]]*\(/ { in_main = 1 }
+            in_main {
+                if (/^[[:space:]]*\/\//) next
+                if (/args\[1\][[:space:]]*==[[:space:]]*"(session|service|key|image|snapshot|languages|paas)"/) exit
+                if (/(extract|strip)[A-Za-z0-9_]*[Aa]ccount[A-Za-z0-9_]*[[:space:]]*\(/) ok = 1
+                if (/"--account"/) seen_acct = 1
+                if (seen_acct && /args[[:space:]]*=[[:space:]]*[^=]|args\.length[[:space:]]*=/) ok = 1
+            }
+            END { print ok ? "ok" : "miss" }
+        ' "$d_src" 2>/dev/null)
+    fi
+    [ "$w57_d_ok" = "ok" ] || w57_acct_strip_hits="${w57_acct_strip_hits}${d_src}: main() does not strip --account before subcommand dispatch
+"
+fi
+zig_src=clients/zig/sync/src/un.zig
+if [ -f "$zig_src" ]; then
+    w57_zig_os=$(w39_brace_body "$zig_src" '^pub[[:space:]]+fn[[:space:]]+extractOsFlag[[:space:]]*\(' | grep -vE '^[[:space:]]*//')
+    w57_zig_ok="miss"
+    if printf '%s\n' "$w57_zig_os" | grep -qF '"--account"'; then
+        w57_zig_ok="ok"
+    else
+        w57_zig_ok=$(awk '
+            !in_main && /^pub[[:space:]]+fn[[:space:]]+main[[:space:]]*\(/ { in_main = 1 }
+            in_main {
+                if (/^[[:space:]]*\/\//) next
+                if (/mem\.eql\(u8,[[:space:]]*args\[1\],[[:space:]]*"(session|service|key|image|snapshot|languages|paas)"\)/) exit
+                if (/(extract|strip)[A-Za-z0-9_]*[Aa]ccount[A-Za-z0-9_]*[[:space:]]*\(/) ok = 1
+                if (/"--account"/) seen_acct = 1
+                if (seen_acct && /(out|kept|buf|filtered|clean|acct_args)\[[^]]+\][[:space:]]*=|args[[:space:]]*=[[:space:]]*[^=]/) ok = 1
+            }
+            END { print ok ? "ok" : "miss" }
+        ' "$zig_src" 2>/dev/null)
+    fi
+    [ "$w57_zig_ok" = "ok" ] || w57_acct_strip_hits="${w57_acct_strip_hits}${zig_src}: main() does not strip --account before subcommand dispatch
+"
+    w57_zig_c1=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*\/\//) continue
+                if (L[i] !~ /"--account"/) continue
+                hi = (i + 6 < NR) ? i + 6 : NR
+                for (j = i; j <= hi; j++) {
+                    if (j > i && L[j] ~ /^[[:space:]]*\}?[[:space:]]*else([[:space:]]|$)/ && L[j] !~ /--account/) break
+                    if (L[j] ~ /^[[:space:]]*\/\//) continue
+                    if (L[j] ~ /catch[[:space:]]+-1([^0-9]|$)/) {
+                        print FILENAME ":" j ":" L[j]
+                        break
+                    }
+                }
+            }
+        }
+    ' "$zig_src" 2>/dev/null)
+    [ -n "$w57_zig_c1" ] && w57_acct_strip_hits="${w57_acct_strip_hits}${w57_zig_c1}
+"
+fi
+v_src=clients/v/sync/src/un.v
+if [ -f "$v_src" ]; then
+    w57_v_os=$(w39_brace_body "$v_src" '^fn[[:space:]]+extract_os_flag[[:space:]]*\(' | grep -vE '^[[:space:]]*//')
+    w57_v_ok="miss"
+    if printf '%s\n' "$w57_v_os" | grep -qF "'--account'"; then
+        w57_v_ok="ok"
+    else
+        w57_v_ok=$(awk '
+            !in_main && /^fn[[:space:]]+main[[:space:]]*\(/ { in_main = 1 }
+            in_main {
+                if (/^[[:space:]]*\/\//) next
+                if (/args\[1\][[:space:]]*==[[:space:]]*'\''(session|service|key|image|snapshot|languages|paas)'\''/) exit
+                if (/(extract|strip)[a-z0-9_]*account[a-z0-9_]*[[:space:]]*\(/) ok = 1
+                if (/'\''--account'\''/) seen_acct = 1
+                if (seen_acct && /args[[:space:]]*:?=[[:space:]]*[^=]/) ok = 1
+            }
+            END { print ok ? "ok" : "miss" }
+        ' "$v_src" 2>/dev/null)
+    fi
+    [ "$w57_v_ok" = "ok" ] || w57_acct_strip_hits="${w57_acct_strip_hits}${v_src}: main() does not strip --account before subcommand dispatch
+"
+fi
+if [ -f "$f90_src" ]; then
+    w57_f90_ok=$(awk '
+        /^[[:space:]]*subroutine[[:space:]]+(extract_os_flag|(extract|strip)[a-z0-9_]*account[a-z0-9_]*)/ { in_sub = 1; has_acct = 0; has_cli = 0 }
+        in_sub {
+            if (/^[[:space:]]*!/) next
+            if (/'\''--account'\''|"\-\-account"/) has_acct = 1
+            if (/cli_argc|cli_args/) has_cli = 1
+            if (/^[[:space:]]*end[[:space:]]+subroutine/) {
+                if (has_acct && has_cli) ok = 1
+                in_sub = 0
+            }
+        }
+        END { print ok ? "ok" : "miss" }
+    ' "$f90_src" 2>/dev/null)
+    [ "$w57_f90_ok" = "ok" ] || w57_acct_strip_hits="${w57_acct_strip_hits}${f90_src}: does not strip --account into cli_args/cli_argc before subcommand dispatch
+"
+    w57_f90_bad=$(grep -nHE 'if[[:space:]]*\([[:space:]]*stat[[:space:]]*/=[[:space:]]*0[[:space:]]*\)[[:space:]]*(account_index[[:space:]]*=[[:space:]]*-1|acct[[:space:]]*=[[:space:]]*0)' \
+        "$f90_src" 2>/dev/null | grep -vE '^[[:space:]]*!' || true)
+    [ -n "$w57_f90_bad" ] && w57_acct_strip_hits="${w57_acct_strip_hits}${w57_f90_bad}
+"
+fi
+if [ -f "$awk_src" ]; then
+    w57_awk_ok=$(awk '
+        !in_end && /^END[[:space:]]*\{/ { in_end = 1 }
+        in_end {
+            if (/^[[:space:]]*#/) next
+            if (/if[[:space:]]*\([[:space:]]*ARGV\[1\][[:space:]]*==[[:space:]]*"session"[[:space:]]*\)/) exit
+            if (/"--account"/) seen_acct = 1
+            if (seen_acct && /shift_argv\(|ARGC[[:space:]]*(--|=)|delete[[:space:]]+ARGV|ARGV\[[^]]+\][[:space:]]*=[[:space:]]*ARGV\[/) ok = 1
+        }
+        END { print ok ? "ok" : "miss" }
+    ' "$awk_src" 2>/dev/null)
+    [ "$w57_awk_ok" = "ok" ] || w57_acct_strip_hits="${w57_acct_strip_hits}${awk_src}: END does not strip --account from ARGV/ARGC before subcommand dispatch
+"
+    w57_awk_plus0=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*#/) continue
+                if (L[i] !~ /GLOBAL_ACCOUNT_INDEX[[:space:]]*=.*\+[[:space:]]*0([^0-9]|$)/) continue
+                if (L[i] ~ /ARGV\[[^]]*\][[:space:]]*\+[[:space:]]*0/) {
+                    print FILENAME ":" i ":" L[i]
+                    continue
+                }
+                guarded = 0
+                lo = (i - 10 > 1) ? i - 10 : 1
+                for (j = lo; j <= i; j++) {
+                    if (L[j] ~ /^[[:space:]]*#/) continue
+                    if (L[j] ~ /\[0-9\]/) { guarded = 1; break }
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' "$awk_src" 2>/dev/null)
+    [ -n "$w57_awk_plus0" ] && w57_acct_strip_hits="${w57_acct_strip_hits}${w57_awk_plus0}
+"
+fi
+if [ -f "$m_src" ]; then
+    w57_m_ok=$(awk '
+        !in_main && /^(static[[:space:]]+)?int[[:space:]]+(UNMain|main)[[:space:]]*\(/ { in_main = 1 }
+        in_main {
+            if (/^[[:space:]]*\/\//) next
+            if (/firstArg[[:space:]]*=[[:space:]]*\[args[[:space:]]+objectAtIndex:0\]/) exit
+            if (/@"--account"/) seen_acct = 1
+            if (seen_acct && /(removeObjectsInRange:|removeObjectAtIndex:|args[[:space:]]*=[[:space:]]*[^=]|(extract|strip)[A-Za-z0-9_]*Account)/) ok = 1
+        }
+        END { print ok ? "ok" : "miss" }
+    ' "$m_src" 2>/dev/null)
+    [ "$w57_m_ok" = "ok" ] || w57_acct_strip_hits="${w57_acct_strip_hits}${m_src}: main() does not strip --account before subcommand dispatch
+"
+    w57_m_iv=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                if (L[i] ~ /g_accountIndex[[:space:]]*=.*integerValue/) {
+                    print FILENAME ":" i ":" L[i]
+                    continue
+                }
+                if (L[i] !~ /@"--account"/) continue
+                hi = (i + 6 < NR) ? i + 6 : NR
+                for (j = i; j <= hi; j++) {
+                    if (j > i && L[j] ~ /^[[:space:]]*\}?[[:space:]]*else([[:space:]]|$)/ && L[j] !~ /--account/) break
+                    if (L[j] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                    if (L[j] ~ /integerValue/) {
+                        print FILENAME ":" j ":" L[j]
+                        break
+                    }
+                }
+            }
+        }
+    ' "$m_src" 2>/dev/null)
+    [ -n "$w57_m_iv" ] && w57_acct_strip_hits="${w57_acct_strip_hits}${w57_m_iv}
+"
+fi
+nim_src=clients/nim/sync/src/un.nim
+if [ -f "$nim_src" ]; then
+    w57_nim_ok=$(awk '
+        /^proc[[:space:]]+(extractOsFlag|(extract|strip)[A-Za-z0-9_]*Account[A-Za-z0-9_]*)\(/ { in_fn = 1; has_acct = 0; next }
+        in_fn && /^[^[:space:]#]/ { if (has_acct) ok = 1; in_fn = 0 }
+        in_fn && !/^[[:space:]]*#/ && /"--account"/ { has_acct = 1 }
+        !in_main && /^proc[[:space:]]+main\(/ { in_main = 1 }
+        in_main {
+            if (/^[[:space:]]*#/) next
+            if (/if[[:space:]]+args\.len[[:space:]]*<[[:space:]]*1/) exit
+            if (/(extract|strip)[A-Za-z0-9_]*Account[A-Za-z0-9_]*\(/) ok = 1
+            if (/"--account"/) seen_acct = 1
+            if (seen_acct && /\.add\(/) ok = 1
+        }
+        END { print ok ? "ok" : "miss" }
+    ' "$nim_src" 2>/dev/null)
+    [ "$w57_nim_ok" = "ok" ] || w57_acct_strip_hits="${w57_acct_strip_hits}${nim_src}: main() does not strip --account before subcommand dispatch
+"
+    w57_nim_disc=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*#/) continue
+                if (L[i] !~ /"--account"/) continue
+                hi = (i + 10 < NR) ? i + 10 : NR
+                for (j = i; j <= hi; j++) {
+                    if (j > i && L[j] ~ /^[[:space:]]*(elif|else:|of[[:space:]])/ && L[j] !~ /--account/) break
+                    if (L[j] ~ /^[[:space:]]*#/) continue
+                    if (L[j] ~ /except[[:space:]]+ValueError:[[:space:]]*discard/) {
+                        print FILENAME ":" j ":" L[j]
+                        break
+                    }
+                    if (L[j] ~ /except[[:space:]]+ValueError:/ && j + 1 <= NR && L[j + 1] ~ /^[[:space:]]*discard([[:space:]]|$)/) {
+                        print FILENAME ":" j ":" L[j] " " L[j + 1]
+                        break
+                    }
+                }
+            }
+        }
+    ' "$nim_src" 2>/dev/null)
+    [ -n "$w57_nim_disc" ] && w57_acct_strip_hits="${w57_acct_strip_hits}${w57_nim_disc}
+"
+fi
+if [ -n "$w57_acct_strip_hits" ]; then
+    echo "FAIL: global --account pre-dispatch strip or strictness regression (Wave 57-2)"
+    printf '%s' "$w57_acct_strip_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 57-3: V --vcpu 1..8 strictness gate. Reject raw vcpu = args[i].int() /
+# vcpu = require_arg(...).int() and verify parse_vcpu_arg (1..8 validation) is
+# invoked across session, service, and execute.
+w57_v_vcpu_hits=""
+if [ -f "$v_src" ]; then
+    w57_v_raw=$(grep -nHE 'vcpu[[:space:]]*=[[:space:]]*(args\[[^]]*\]|require_arg\([^)]*\))\.int\(\)' \
+        "$v_src" 2>/dev/null | grep -vE '^[[:space:]]*//' || true)
+    [ -n "$w57_v_raw" ] && w57_v_vcpu_hits="${w57_v_vcpu_hits}${w57_v_raw}
+"
+    w57_v_fn=$(w39_brace_body "$v_src" '^fn[[:space:]]+parse_vcpu_arg[[:space:]]*\(' | grep -vE '^[[:space:]]*//')
+    if [ -z "$w57_v_fn" ]; then
+        w57_v_vcpu_hits="${w57_v_vcpu_hits}${v_src}: missing fn parse_vcpu_arg() definition
+"
+    elif ! (printf '%s\n' "$w57_v_fn" | grep -qE '<[[:space:]]*1' && printf '%s\n' "$w57_v_fn" | grep -qE '>[[:space:]]*8'); then
+        w57_v_vcpu_hits="${w57_v_vcpu_hits}${v_src}: parse_vcpu_arg() missing 1..8 range validation
+"
+    fi
+    w57_v_calls=$(grep -E 'parse_vcpu_arg[[:space:]]*\(' "$v_src" 2>/dev/null \
+        | grep -vE '^[[:space:]]*(//|fn[[:space:]]+parse_vcpu_arg)' | wc -l | tr -d '[:space:]')
+    if [ "${w57_v_calls:-0}" -lt 3 ]; then
+        w57_v_vcpu_hits="${w57_v_vcpu_hits}${v_src}: parse_vcpu_arg() invoked ${w57_v_calls:-0} times (need >= 3 across session/service/execute)
+"
+    fi
+fi
+if [ -n "$w57_v_vcpu_hits" ]; then
+    echo "FAIL: V --vcpu 1..8 strictness regression (Wave 57-3)"
+    printf '%s' "$w57_v_vcpu_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 57-4: UNSANDBOX_ACCOUNT crash & NaN gate + Groovy RFC 3986 gate.
+w57_env_hits=""
+if [ -f "$gr_src" ]; then
+    w57_gr_acct=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                if (L[i] !~ /UNSANDBOX_ACCOUNT.*\.toInteger\(\)/) continue
+                guarded = 0
+                lo = (i - 3 > 1) ? i - 3 : 1
+                hi = (i + 2 < NR) ? i + 2 : NR
+                for (j = lo; j <= hi; j++) {
+                    if (L[j] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                    if (L[j] ~ /(^|[^A-Za-z0-9_])try([^A-Za-z0-9_]|$)|==~|\.matches\(/) { guarded = 1; break }
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' "$gr_src" 2>/dev/null)
+    [ -n "$w57_gr_acct" ] && w57_env_hits="${w57_env_hits}${w57_gr_acct}
+"
+    w57_gr_url=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                if (L[i] !~ /URLEncoder\.encode\(/) continue
+                ctx = L[i] (i + 1 <= NR ? " " L[i + 1] : "")
+                if (ctx !~ /\.replace\([[:space:]]*['\''"]\+['\''"],[[:space:]]*['\''"]%20['\''"][[:space:]]*\)/) {
+                    print FILENAME ":" i ":" L[i]
+                }
+            }
+        }
+    ' "$gr_src" 2>/dev/null)
+    [ -n "$w57_gr_url" ] && w57_env_hits="${w57_env_hits}${w57_gr_url}
+"
+fi
+if [ -f "$nim_src" ]; then
+    w57_nim_env=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*#/) continue
+                if (L[i] !~ /parseInt\([[:space:]]*getEnv\([[:space:]]*"UNSANDBOX_ACCOUNT"/) continue
+                guarded = 0
+                lo = (i - 3 > 1) ? i - 3 : 1
+                hi = (i + 3 < NR) ? i + 3 : NR
+                for (j = lo; j <= hi; j++) {
+                    if (L[j] ~ /^[[:space:]]*#/) continue
+                    if (L[j] ~ /(^|[^A-Za-z0-9_])(try:|except)([^A-Za-z0-9_]|$)/) { guarded = 1; break }
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' "$nim_src" 2>/dev/null)
+    [ -n "$w57_nim_env" ] && w57_env_hits="${w57_env_hits}${w57_nim_env}
+"
+fi
+if [ -f clients/raku/sync/src/un.raku ]; then
+    w57_rk_env=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*#/) continue
+                if (L[i] !~ /\(%[*]?ENV<UNSANDBOX_ACCOUNT>[[:space:]]*\/\/[[:space:]]*['\''"]0['\''"]\)\.Int/) continue
+                guarded = 0
+                lo = (i - 3 > 1) ? i - 3 : 1
+                hi = (i + 2 < NR) ? i + 2 : NR
+                for (j = lo; j <= hi; j++) {
+                    if (L[j] ~ /^[[:space:]]*#/) continue
+                    if (L[j] ~ /(^|[^A-Za-z0-9_])try([^A-Za-z0-9_]|$)|~~/) { guarded = 1; break }
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' clients/raku/sync/src/un.raku 2>/dev/null)
+    [ -n "$w57_rk_env" ] && w57_env_hits="${w57_env_hits}${w57_rk_env}
+"
+fi
+for jstsf in clients/javascript/sync/src/un.js clients/javascript/async/src/un_async.js clients/typescript/sync/src/un.ts; do
+    [ -f "$jstsf" ] || continue
+    w57_js_env=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                if (L[i] !~ /parseInt\([^)]*process\.env\.UNSANDBOX_ACCOUNT/) continue
+                guarded = 0
+                lo = (i - 4 > 1) ? i - 4 : 1
+                hi = (i + 2 < NR) ? i + 2 : NR
+                for (j = lo; j <= hi; j++) {
+                    if (L[j] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                    if (L[j] ~ /\/\^(\\d|\[0-9\])\+\$\//) { guarded = 1; break }
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' "$jstsf" 2>/dev/null)
+    [ -n "$w57_js_env" ] && w57_env_hits="${w57_env_hits}${w57_js_env}
+"
+done
+if [ -n "$w57_env_hits" ]; then
+    echo "FAIL: UNSANDBOX_ACCOUNT crash/NaN or Groovy RFC 3986 URLEncoder regression (Wave 57-4)"
+    printf '%s' "$w57_env_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 57-5: Sync/Async + paas logs --account strictness gate across Go, Rust,
+# Swift, PHP, JS, TS, Ruby, and Crystal.
+w57_strict_hits=""
+for gf in clients/go/sync/src/un.go clients/go/async/src/un_async.go; do
+    [ -f "$gf" ] || continue
+    w57_go_h=$(grep -nHE 'account,[[:space:]]*_[[:space:]]*=[[:space:]]*strconv\.Atoi' "$gf" 2>/dev/null \
+        | grep -vE '^[[:space:]]*//' || true)
+    [ -n "$w57_go_h" ] && w57_strict_hits="${w57_strict_hits}${w57_go_h}
+"
+done
+for rsf in clients/rust/sync/src/lib.rs clients/rust/async/src/lib.rs; do
+    [ -f "$rsf" ] || continue
+    w57_rs_h=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*\/\//) continue
+                if (L[i] !~ /"--account"/) continue
+                hi = (i + 5 < NR) ? i + 5 : NR
+                for (j = i; j <= hi; j++) {
+                    if (L[j] ~ /^[[:space:]]*\/\//) continue
+                    if (L[j] ~ /\.parse(::<\w+>)?\(\)\.ok\(\)/) {
+                        print FILENAME ":" j ":" L[j]
+                        break
+                    }
+                }
+            }
+        }
+    ' "$rsf" 2>/dev/null)
+    [ -n "$w57_rs_h" ] && w57_strict_hits="${w57_strict_hits}${w57_rs_h}
+"
+done
+if [ -f clients/swift/sync/src/un.swift ]; then
+    w57_sw_h=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*\/\//) continue
+                if (L[i] !~ /case[[:space:]]+"--account"/) continue
+                hi = (i + 5 < NR) ? i + 5 : NR
+                for (j = i; j <= hi; j++) {
+                    if (j > i && L[j] ~ /^[[:space:]]*(case[[:space:]]|default:)/) break
+                    if (L[j] ~ /^[[:space:]]*\/\//) continue
+                    if (L[j] ~ /(accountIndex|o\.account)[[:space:]]*=[[:space:]]*Int\(/) {
+                        print FILENAME ":" j ":" L[j]
+                        break
+                    }
+                }
+            }
+        }
+    ' clients/swift/sync/src/un.swift 2>/dev/null)
+    [ -n "$w57_sw_h" ] && w57_strict_hits="${w57_strict_hits}${w57_sw_h}
+"
+fi
+for pf in clients/php/sync/src/un.php clients/php/async/src/UnsandboxAsync.php; do
+    [ -f "$pf" ] || continue
+    w57_php_h=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                if (L[i] !~ /'\''--account'\''/) continue
+                hi = (i + 12 < NR) ? i + 12 : NR
+                for (j = i; j <= hi; j++) {
+                    if (j > i && L[j] ~ /elseif[[:space:]]*\(/ && L[j] !~ /--account/) break
+                    if (L[j] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                    if (L[j] ~ /\(int\)[[:space:]]*(\$(argv|a)\[|substr\()/) {
+                        print FILENAME ":" j ":" L[j]
+                        break
+                    }
+                    if (L[j] ~ /\(int\)/) {
+                        guarded = 0
+                        lo = (j - 10 > 1) ? j - 10 : 1
+                        for (k = lo; k <= j; k++) {
+                            if (L[k] ~ /preg_match|ctype_digit/) { guarded = 1; break }
+                        }
+                        if (!guarded) {
+                            print FILENAME ":" j ":" L[j]
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    ' "$pf" 2>/dev/null)
+    [ -n "$w57_php_h" ] && w57_strict_hits="${w57_strict_hits}${w57_php_h}
+"
+done
+for jstsf in clients/javascript/sync/src/un.js clients/javascript/async/src/un_async.js clients/typescript/sync/src/un.ts; do
+    [ -f "$jstsf" ] || continue
+    w57_js_h=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                if (L[i] !~ /'\''--account'\''/) continue
+                hi = (i + 5 < NR) ? i + 5 : NR
+                for (j = i; j <= hi; j++) {
+                    if (L[j] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                    if (L[j] ~ /parseInt\([^)]*\)[[:space:]]*\|\|[[:space:]]*0([^0-9]|$)/ ||
+                        L[j] ~ /Number\.isFinite\([^)]*\)[[:space:]]*\?[[:space:]]*[^:]+:[[:space:]]*0([^0-9]|$)/) {
+                        print FILENAME ":" j ":" L[j]
+                        break
+                    }
+                }
+            }
+        }
+    ' "$jstsf" 2>/dev/null)
+    [ -n "$w57_js_h" ] && w57_strict_hits="${w57_strict_hits}${w57_js_h}
+"
+done
+for rbf in clients/ruby/sync/src/un.rb clients/ruby/async/src/un_async.rb; do
+    [ -f "$rbf" ] || continue
+    w57_rb_h=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*#/) continue
+                if (L[i] !~ /--account/) continue
+                if (L[i] !~ /(when[[:space:]]|arg[[:space:]]*==|start_with\?\()/) continue
+                hi = (i + 12 < NR) ? i + 12 : NR
+                for (j = i; j <= hi; j++) {
+                    if (j > i && L[j] ~ /^[[:space:]]*(when[[:space:]]|elsif[[:space:]]|else([[:space:]]|$))/) {
+                        if (L[j] !~ /--account/) break
+                    }
+                    if (L[j] ~ /^[[:space:]]*#/) continue
+                    if (L[j] ~ /\.to_i([^A-Za-z0-9_]|$)/) {
+                        guarded = 0
+                        lo = (j - 8 > 1) ? j - 8 : 1
+                        for (k = lo; k <= j; k++) {
+                            if (L[k] ~ /\/\\A(\[0-9\]|\\d)\+\\z\//) { guarded = 1; break }
+                        }
+                        if (!guarded) {
+                            print FILENAME ":" j ":" L[j]
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    ' "$rbf" 2>/dev/null)
+    [ -n "$w57_rb_h" ] && w57_strict_hits="${w57_strict_hits}${w57_rb_h}
+"
+done
+if [ -f clients/crystal/sync/src/un.cr ]; then
+    w57_cr_h=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*#/) continue
+                if (L[i] !~ /"--account/) continue
+                hi = (i + 12 < NR) ? i + 12 : NR
+                for (j = i; j <= hi; j++) {
+                    if (j > i && L[j] ~ /^[[:space:]]*(when[[:space:]]|elsif[[:space:]]|else([[:space:]]|$))/ && L[j] !~ /--account/) break
+                    if (L[j] ~ /^[[:space:]]*#/) continue
+                    if (L[j] ~ /\.to_i(32)?\?[[:space:]]*\|\|[[:space:]]*0([^0-9]|$)/) {
+                        print FILENAME ":" j ":" L[j]
+                        break
+                    }
+                    if (L[j] ~ /\.to_i32\?/) {
+                        guarded = 0
+                        lo = (j - 4 > 1) ? j - 4 : 1
+                        for (k = lo; k <= j; k++) {
+                            if (L[k] ~ /matches\?\(\/\\A(\[0-9\]|\\d)\+\\z\/\)/) { guarded = 1; break }
+                        }
+                        if (!guarded) {
+                            print FILENAME ":" j ":" L[j]
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    ' clients/crystal/sync/src/un.cr 2>/dev/null)
+    [ -n "$w57_cr_h" ] && w57_strict_hits="${w57_strict_hits}${w57_cr_h}
+"
+fi
+if [ -n "$w57_strict_hits" ]; then
+    echo "FAIL: sync/async or paas logs --account silent coercion regression (Wave 57-5)"
+    printf '%s' "$w57_strict_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

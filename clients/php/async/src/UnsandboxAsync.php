@@ -2991,8 +2991,21 @@ HELP;
                 $pk = $a[++$i];
             } elseif ($x === '-k' && $has) {
                 $sk = $a[++$i];
-            } elseif ($x === '--account' && $has) {
-                $account = (int)$a[++$i];
+            } elseif ($x === '--account' || strncmp($x, '--account=', 10) === 0) {
+                if ($x === '--account') {
+                    if (!$has) {
+                        fwrite(STDERR, "Error: --account requires a non-negative integer\n");
+                        exit(1);
+                    }
+                    $raw = $a[++$i];
+                } else {
+                    $raw = substr($x, 10);
+                }
+                if (!preg_match('/^\d+$/', $raw)) {
+                    fwrite(STDERR, "Error: invalid --account '{$raw}' (expected non-negative integer)\n");
+                    exit(1);
+                }
+                $account = (int)$raw;
             } elseif ($x === '--source' && $has) {
                 $source = $a[++$i];
             } elseif ($x === '--all') {
@@ -3328,12 +3341,19 @@ HELP;
             } elseif ($arg === '--account' || strpos($arg, '--account=') === 0) {
                 if ($arg === '--account') {
                     $i++;
-                    if (isset($argv[$i])) {
-                        $opts['account'] = (int)$argv[$i];
+                    if (!isset($argv[$i])) {
+                        $this->cliError('--account requires a non-negative integer');
+                        exit(1);
                     }
+                    $raw = $argv[$i];
                 } else {
-                    $opts['account'] = (int)substr($arg, strlen('--account='));
+                    $raw = substr($arg, strlen('--account='));
                 }
+                if (!preg_match('/^\d+$/', $raw)) {
+                    $this->cliError("invalid --account '{$raw}' (expected non-negative integer)");
+                    exit(1);
+                }
+                $opts['account'] = (int)$raw;
             } elseif ($arg === '--rotate') {
                 $opts['rotate'] = true;
             } elseif ($arg === '--buy-credit') {

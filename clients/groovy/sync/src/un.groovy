@@ -411,6 +411,16 @@ def loadAccountsFromCsv(File path) {
     return validAccounts
 }
 
+int parseEnvAccountIndex() {
+    def raw = System.getenv('UNSANDBOX_ACCOUNT')
+    if (!raw || !(raw ==~ /^\d+$/)) return 0
+    try {
+        return raw.toInteger()
+    } catch (NumberFormatException ignored) {
+        return 0
+    }
+}
+
 def getCredentials(String publicKey = null, String secretKey = null, int accountIndex = -1) {
     // Priority 1: Function arguments
     if (publicKey && secretKey) {
@@ -440,7 +450,7 @@ def getCredentials(String publicKey = null, String secretKey = null, int account
     }
 
     // Priority 4: ~/.unsandbox/accounts.csv row 0 (or UNSANDBOX_ACCOUNT env)
-    def defaultIdx = (System.getenv('UNSANDBOX_ACCOUNT') ?: '0').toInteger()
+    def defaultIdx = parseEnvAccountIndex()
     def searchPaths = [
         new File((System.getenv('HOME') ?: System.getProperty('user.home')), '.unsandbox/accounts.csv'),
         new File('accounts.csv')
@@ -1058,7 +1068,7 @@ def run(String code, Map options = [:]) {
     def endpoint = "/run?ttl=${ttl}&network_mode=${networkMode}"
 
     if (options.env) {
-        endpoint += "&env=${URLEncoder.encode(JsonOutput.toJson(options.env), 'UTF-8')}"
+        endpoint += "&env=${URLEncoder.encode(JsonOutput.toJson(options.env), 'UTF-8').replace('+', '%20')}"
     }
 
     return apiRequest(endpoint, 'POST', code, publicKey, secretKey, DEFAULT_TIMEOUT, 'text/plain')
@@ -1083,7 +1093,7 @@ def runAsync(String code, Map options = [:]) {
     def endpoint = "/run/async?ttl=${ttl}&network_mode=${networkMode}"
 
     if (options.env) {
-        endpoint += "&env=${URLEncoder.encode(JsonOutput.toJson(options.env), 'UTF-8')}"
+        endpoint += "&env=${URLEncoder.encode(JsonOutput.toJson(options.env), 'UTF-8').replace('+', '%20')}"
     }
 
     return apiRequest(endpoint, 'POST', code, publicKey, secretKey, DEFAULT_TIMEOUT, 'text/plain')
@@ -2260,6 +2270,16 @@ class Client {
         return accounts
     }
 
+    private static int parseEnvAccountIndex() {
+        def raw = System.getenv('UNSANDBOX_ACCOUNT')
+        if (!raw || !(raw ==~ /^\d+$/)) return 0
+        try {
+            return raw.toInteger()
+        } catch (NumberFormatException ignored) {
+            return 0
+        }
+    }
+
     private static getCredentialsStatic(String publicKey, String secretKey, int accountIndex) {
         // Priority 1: explicit arguments
         if (publicKey && secretKey) {
@@ -2289,7 +2309,7 @@ class Client {
         }
 
         // Priority 4: ~/.unsandbox/accounts.csv row 0 (or UNSANDBOX_ACCOUNT env)
-        def defaultIdx = (System.getenv('UNSANDBOX_ACCOUNT') ?: '0').toInteger()
+        def defaultIdx = parseEnvAccountIndex()
         def searchPaths = [
             new File((System.getenv('HOME') ?: System.getProperty('user.home')), '.unsandbox/accounts.csv'),
             new File('accounts.csv')
@@ -2983,7 +3003,7 @@ def credentialsCsvPath(args) {
         if (System.getenv('UNSANDBOX_PUBLIC_KEY') && System.getenv('UNSANDBOX_SECRET_KEY')) {
             return null
         }
-        index = (System.getenv('UNSANDBOX_ACCOUNT') ?: '0').toInteger()
+        index = parseEnvAccountIndex()
     }
     def searchPaths = [
         new File((System.getenv('HOME') ?: System.getProperty('user.home')), '.unsandbox/accounts.csv'),

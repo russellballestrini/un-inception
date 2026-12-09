@@ -2246,7 +2246,23 @@ class CLIArgs {
                 if i < args.count { secretKey = args[i] }
             case "--account":
                 i += 1
-                if i < args.count { accountIndex = Int(args[i]) }
+                guard i < args.count else {
+                    fputs("Error: --account requires a non-negative integer\n", stderr)
+                    exit(1)
+                }
+                let raw = args[i]
+                guard !raw.isEmpty, raw.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }), let n = Int(raw), n >= 0 else {
+                    fputs("Error: invalid --account '\(raw)' (expected non-negative integer)\n", stderr)
+                    exit(1)
+                }
+                accountIndex = n
+            case _ where arg.hasPrefix("--account="):
+                let raw = String(arg.dropFirst("--account=".count))
+                guard !raw.isEmpty, raw.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }), let n = Int(raw), n >= 0 else {
+                    fputs("Error: invalid --account '\(raw)' (expected non-negative integer)\n", stderr)
+                    exit(1)
+                }
+                accountIndex = n
             case "--buy-credit":
                 buyCredit = true
             case "--rotate":
@@ -2971,7 +2987,16 @@ func parsePaasLogsArgs(_ a: [String]) -> PaasLogsOptions {
         switch a[i] {
         case "-p": if let v = next() { o.publicKey = v }
         case "-k": if let v = next() { o.secretKey = v }
-        case "--account": if let v = next() { o.account = Int(v) }
+        case "--account":
+            guard let raw = next() else {
+                fputs("Error: --account requires a non-negative integer\n", stderr)
+                exit(1)
+            }
+            guard !raw.isEmpty, raw.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }), let n = Int(raw), n >= 0 else {
+                fputs("Error: invalid --account '\(raw)' (expected non-negative integer)\n", stderr)
+                exit(1)
+            }
+            o.account = n
         case "--source": if let v = next() { o.source = v }
         case "--all": o.source = "all"
         case "--api": o.source = "api"
@@ -2986,7 +3011,16 @@ func parsePaasLogsArgs(_ a: [String]) -> PaasLogsOptions {
         case "--cursor-file": if let v = next() { o.cursorFile = v }
         case "-h", "--help": o.help = true
         default:
-            if a[i].hasPrefix("--cursor-file=") { o.cursorFile = String(a[i].dropFirst("--cursor-file=".count)) }
+            if a[i].hasPrefix("--account=") {
+                let raw = String(a[i].dropFirst("--account=".count))
+                guard !raw.isEmpty, raw.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }), let n = Int(raw), n >= 0 else {
+                    fputs("Error: invalid --account '\(raw)' (expected non-negative integer)\n", stderr)
+                    exit(1)
+                }
+                o.account = n
+            } else if a[i].hasPrefix("--cursor-file=") {
+                o.cursorFile = String(a[i].dropFirst("--cursor-file=".count))
+            }
         }
         i += 1
     }
