@@ -2085,9 +2085,9 @@ module UnAsync
       dir
     end
 
-    # Atomically write sensitive file contents with 0600 permissions using an
+    # Atomically write sensitive file contents with private permissions using an
     # unpredictable temp filename opened with O_CREAT|O_EXCL|O_NOFOLLOW.
-    def write_file_atomic_0600(path, content)
+    def write_file_atomic_0600(path, content, mode: 0o600)
       raise Errno::ELOOP, "Refusing to follow symlink: #{path}" if File.symlink?(path)
 
       dir = File.dirname(path)
@@ -2096,11 +2096,13 @@ module UnAsync
       flags = File::WRONLY | File::CREAT | File::EXCL
       flags |= File::NOFOLLOW if defined?(File::NOFOLLOW)
       begin
-        File.open(tmp, flags, 0o600) do |f|
-          f.chmod(0o600)
+        File.open(tmp, flags, mode) do |f|
+          f.chmod(mode)
           f.write(content)
           f.flush
         end
+        raise Errno::ELOOP, "Refusing to follow symlink: #{path}" if File.symlink?(path)
+
         File.rename(tmp, path)
       rescue StandardError
         File.delete(tmp) if File.exist?(tmp)
@@ -3610,6 +3612,12 @@ module UnAsync
       parser.on('--execute ID', 'Run command in service') do |v|
         service_opts[:execute] = v
       end
+      parser.on('--dump-bootstrap ID', 'Dump bootstrap script from service') do |v|
+        service_opts[:dump_bootstrap] = v
+      end
+      parser.on('--dump-file FILE', 'Output file for --dump-bootstrap') do |v|
+        service_opts[:dump_file] = v
+      end
       parser.on('--snapshot ID', 'Create snapshot') do |v|
         service_opts[:snapshot] = v
       end
@@ -3631,6 +3639,11 @@ module UnAsync
 
       # Get command argument for execute
       service_opts[:execute_cmd] = ARGV.join(' ') if service_opts[:execute] && !ARGV.empty?
+
+      # Optional positional output file for --dump-bootstrap
+      if service_opts[:dump_bootstrap] && !ARGV.empty? && !service_opts.key?(:dump_file)
+        service_opts[:dump_file] = ARGV[0] unless ARGV[0].start_with?('-')
+      end
 
       creds = { public_key: options[:public_key], secret_key: options[:secret_key] }
 
@@ -3696,6 +3709,47 @@ module UnAsync
         rc = result['exit_code'].to_i
         rc = 1 if rc.zero? && %w[failed timeout cancelled].include?(result['status'])
         exit(rc.between?(1, 255) ? rc : 1) if rc != 0
+      elsif service_opts[:dump_bootstrap]
+        service_id = service_opts[:dump_bootstrap]
+        if service_id.empty? || service_id.start_with?('-')
+          $stderr.puts 'Error: --dump-bootstrap requires a service ID'
+          exit(EXIT_INVALID_ARGS)
+        end
+        validate_path_segment(service_id, 'service_id')
+        if service_opts.key?(:dump_file) && service_opts[:dump_file].to_s.empty?
+          $stderr.puts 'Error: --dump-file requires a file path'
+          exit(EXIT_INVALID_ARGS)
+        end
+        dump_file = service_opts[:dump_file]
+        $stderr.puts "Fetching bootstrap script from #{service_id}..."
+        exec_result = execute_in_service(service_id, 'cat /tmp/bootstrap.sh', **creds).value
+        nested = exec_result.is_a?(Hash) && exec_result['result'].is_a?(Hash) ? exec_result['result'] : {}
+        bootstrap = exec_result.is_a?(Hash) ? exec_result['stdout'] : nil
+        bootstrap = nested['stdout'] if bootstrap.nil?
+        status = (exec_result.is_a?(Hash) ? exec_result['status'] : nil) || nested['status']
+        raw_rc = exec_result.is_a?(Hash) && !exec_result['exit_code'].nil? ? exec_result['exit_code'] : nested['exit_code']
+        rc = begin
+          raw_rc.nil? ? 0 : Integer(raw_rc)
+        rescue ArgumentError, TypeError
+          1
+        end
+        failed = %w[failed timeout cancelled].include?(status) || rc != 0
+        if bootstrap.is_a?(String) && !bootstrap.empty? && !failed
+          if dump_file
+            begin
+              write_file_atomic_0600(dump_file, bootstrap, mode: 0o700)
+            rescue StandardError => e
+              $stderr.puts "Error: Could not write to #{dump_file}: #{e.message}"
+              exit(EXIT_ERROR)
+            end
+            puts "Bootstrap saved to #{dump_file}"
+          else
+            $stdout.write(bootstrap)
+          end
+        else
+          $stderr.puts 'Error: Failed to fetch bootstrap (service not running or no bootstrap file)'
+          exit(EXIT_ERROR)
+        end
       elsif service_opts[:snapshot]
         snapshot_id = service_snapshot(
           service_opts[:snapshot],
@@ -3833,6 +3887,8 @@ module UnAsync
           --resize ID            Resize (with --vcpu)
           --redeploy ID          Re-run bootstrap
           --execute ID 'cmd'     Run command in service
+          --dump-bootstrap ID [FILE]  Dump bootstrap script from service
+          --dump-file FILE       Output file for --dump-bootstrap
           --snapshot ID          Create snapshot
           --snapshot-name NAME   Name for snapshot
           --hot                  Live snapshot (no freeze)

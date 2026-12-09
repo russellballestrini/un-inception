@@ -545,16 +545,21 @@ def _validate_base_url(url: str, name: str = "base URL") -> str:
     return stripped
 
 
-def _write_private_atomic(target: Path, content: str) -> None:
-    """Atomically write content to target via an exclusive 0600 random temp file."""
+def _write_private_atomic(target: Path, content: str, mode: int = 0o600) -> None:
+    """Atomically write content to target via an exclusive private random temp file."""
+    if target.is_symlink():
+        raise OSError(f"Refusing to write to symlink: {target}")
     tmp = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, mode)
     try:
         with os.fdopen(fd, "w") as f:
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
-        os.chmod(tmp, 0o600)
+        os.chmod(tmp, mode)
+        if target.is_symlink():
+            raise OSError(f"Refusing to write to symlink: {target}")
         os.replace(tmp, target)
     except Exception:
         try:
@@ -3942,8 +3947,12 @@ Examples:
                                help="Re-run bootstrap")
     service_group.add_argument("--execute", nargs=2, metavar=("ID", "CMD"),
                                help="Run command in service")
+    service_group.add_argument("--dump-bootstrap", nargs="+", metavar="ID",
+                               help="Dump bootstrap script from service (optional output file)")
     service_group.add_argument("--snapshot", metavar="ID",
                                help="Create snapshot of service")
+    service_parser.add_argument("--dump-file", metavar="FILE",
+                                help="Output file for --dump-bootstrap")
     service_parser.add_argument("--name", metavar="NAME",
                                 help="Service name (creates new)")
     service_parser.add_argument("--os", type=str.lower, choices=OS_CHOICES, metavar="OS",
@@ -4566,6 +4575,56 @@ def _handle_service_command(args, public_key: str, secret_key: str):
         if rc != 0:
             sys.stdout.flush()
             sys.exit(rc if 0 < rc < 256 else 1)
+    elif args.dump_bootstrap:
+        if len(args.dump_bootstrap) > 2:
+            print("Error: --dump-bootstrap takes ID and optional FILE", file=sys.stderr)
+            sys.exit(2)
+        service_id = args.dump_bootstrap[0]
+        if not service_id:
+            print("Error: --dump-bootstrap requires a service ID", file=sys.stderr)
+            sys.exit(1)
+        _validate_path_segment(service_id, "service_id")
+        dump_file = args.dump_bootstrap[1] if len(args.dump_bootstrap) == 2 else None
+        if args.dump_file is not None:
+            if not args.dump_file:
+                print("Error: --dump-file requires a file path", file=sys.stderr)
+                sys.exit(1)
+            dump_file = args.dump_file
+        print(f"Fetching bootstrap script from {service_id}...", file=sys.stderr)
+        exec_result = execute_in_service(
+            service_id, "cat /tmp/bootstrap.sh", public_key=public_key, secret_key=secret_key
+        )
+        if exec_result.get("job_id") and (
+            exec_result.get("stdout") is None
+            or exec_result.get("status") in ("pending", "running", "queued")
+        ) and exec_result.get("status") not in ("completed", "failed", "timeout", "cancelled"):
+            exec_result = wait_for_job(exec_result["job_id"], public_key, secret_key)
+        nested = exec_result.get("result") if isinstance(exec_result.get("result"), dict) else {}
+        bootstrap = exec_result.get("stdout")
+        if bootstrap is None:
+            bootstrap = nested.get("stdout")
+        status = exec_result.get("status") or nested.get("status")
+        raw_rc = exec_result.get("exit_code")
+        if raw_rc is None:
+            raw_rc = nested.get("exit_code", 0)
+        try:
+            rc = int(raw_rc or 0)
+        except (TypeError, ValueError):
+            rc = 1
+        failed = (status in ("failed", "timeout", "cancelled")) or (rc != 0)
+        if isinstance(bootstrap, str) and bootstrap and not failed:
+            if dump_file:
+                try:
+                    _write_private_atomic(Path(dump_file), bootstrap, mode=0o700)
+                except OSError as exc:
+                    print(f"Error: Could not write to {dump_file}: {exc}", file=sys.stderr)
+                    sys.exit(1)
+                print(f"Bootstrap saved to {dump_file}")
+            else:
+                print(bootstrap, end="")
+        else:
+            print("Error: Failed to fetch bootstrap (service not running or no bootstrap file)", file=sys.stderr)
+            sys.exit(1)
     elif args.snapshot:
         snapshot_id = service_snapshot(
             args.snapshot, public_key, secret_key,

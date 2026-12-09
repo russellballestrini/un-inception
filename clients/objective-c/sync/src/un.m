@@ -2816,6 +2816,8 @@ void cmdService(NSArray* args) {
     BOOL hot = NO;
     NSString* executeId = nil;
     NSString* executeCmd = nil;
+    NSString* dumpBootstrapId = nil;
+    NSString* dumpFile = nil;
     NSString* name = nil;
     NSString* ports = nil;
     NSString* domains = nil;
@@ -2910,6 +2912,31 @@ void cmdService(NSArray* args) {
                 }
                 executeId = [args objectAtIndex:++i];
                 executeCmd = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--dump-bootstrap"]) {
+                if (i + 1 >= [args count] || [[args objectAtIndex:i + 1] length] == 0) {
+                    fprintf(stderr, "%sError: --dump-bootstrap requires ID%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                dumpBootstrapId = [args objectAtIndex:++i];
+                if (i + 1 < [args count] && ![[args objectAtIndex:i + 1] hasPrefix:@"-"]) {
+                    NSString* posFile = [args objectAtIndex:++i];
+                    if (!dumpFile) {
+                        dumpFile = posFile;
+                    }
+                }
+            } else if ([arg isEqualToString:@"--dump-file"]) {
+                if (i + 1 >= [args count] || [[args objectAtIndex:i + 1] length] == 0) {
+                    fprintf(stderr, "%sError: --dump-file requires FILE%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                dumpFile = [args objectAtIndex:++i];
+            } else if ([arg hasPrefix:@"--dump-file="]) {
+                NSString* val = [arg substringFromIndex:[@"--dump-file=" length]];
+                if ([val length] == 0) {
+                    fprintf(stderr, "%sError: --dump-file requires FILE%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                dumpFile = val;
             } else if ([arg isEqualToString:@"--name"] && i + 1 < [args count]) {
                 name = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--ports"] && i + 1 < [args count]) {
@@ -3219,6 +3246,91 @@ void cmdService(NSArray* args) {
             }
             if (exitCode != 0 && (exitCode < 1 || exitCode > 255)) exitCode = 1;
             exit(exitCode);
+        }
+    }
+
+    if (dumpBootstrapId) {
+        UNRequirePathId(dumpBootstrapId);
+        fprintf(stderr, "Fetching bootstrap script from %s...\n", [dumpBootstrapId UTF8String]);
+        NSString* endpoint = [NSString stringWithFormat:@"/services/%@/execute", dumpBootstrapId];
+        NSDictionary* payload = [NSDictionary dictionaryWithObjectsAndKeys:@"cat /tmp/bootstrap.sh", @"command", nil];
+        NSDictionary* execResult = apiRequestCLI(endpoint, @"POST", payload, publicKey, secretKey);
+        id jobIdObj = [execResult objectForKey:@"job_id"];
+        id statusObj = [execResult objectForKey:@"status"];
+        NSString* initialStatus = [statusObj isKindOfClass:[NSString class]] ? (NSString*)statusObj : nil;
+        BOOL nonTerminal = [initialStatus isEqualToString:@"pending"] ||
+                           [initialStatus isEqualToString:@"running"] ||
+                           [initialStatus isEqualToString:@"queued"];
+        id stdoutObj = [execResult objectForKey:@"stdout"];
+        BOOL noStdout = (stdoutObj == nil || stdoutObj == [NSNull null]);
+        if ([jobIdObj isKindOfClass:[NSString class]] && (noStdout || nonTerminal)) {
+            NSString* jobId = (NSString*)jobIdObj;
+            NSSet* terminalStates = [NSSet setWithArray:[NSArray arrayWithObjects:@"completed", @"failed", @"timeout", @"cancelled", nil]];
+            NSDate* started = [NSDate date];
+            int pollCount = 0;
+            if (UNPathIdError(jobId)) {
+                fprintf(stderr, "%sError: invalid job_id from API%s\n", [RED UTF8String], [RESET UTF8String]);
+                exit(1);
+            }
+            while (1) {
+                NSDictionary* job;
+                id st;
+                if ([[NSDate date] timeIntervalSinceDate:started] >= 600.0) {
+                    fprintf(stderr, "%sError: job %s did not finish within 600s%s\n", [RED UTF8String], [jobId UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                usleep(UN_POLL_DELAYS[MIN(pollCount, UN_POLL_DELAYS_COUNT - 1)] * 1000);
+                pollCount++;
+                job = apiRequestCLI([NSString stringWithFormat:@"/jobs/%@", jobId], @"GET", nil, publicKey, secretKey);
+                st = [job objectForKey:@"status"];
+                if ([st isKindOfClass:[NSString class]] && [terminalStates containsObject:st]) {
+                    execResult = job;
+                    break;
+                }
+            }
+        }
+        /* Merge nested "result" object up to top level while keeping top-level status */
+        if (([execResult objectForKey:@"stdout"] == nil || [execResult objectForKey:@"stdout"] == [NSNull null]) &&
+            [[execResult objectForKey:@"result"] isKindOfClass:[NSDictionary class]]) {
+            NSMutableDictionary* merged = [NSMutableDictionary dictionaryWithDictionary:execResult];
+            [merged addEntriesFromDictionary:(NSDictionary*)[execResult objectForKey:@"result"]];
+            id topStatus = [execResult objectForKey:@"status"];
+            if (topStatus) [merged setObject:topStatus forKey:@"status"];
+            execResult = merged;
+        }
+        {
+            id outVal = [execResult objectForKey:@"stdout"];
+            NSString* bootstrapText = [outVal isKindOfClass:[NSString class]] ? (NSString*)outVal : nil;
+            int exitCode = 0;
+            id ecVal = [execResult objectForKey:@"exit_code"];
+            if ([ecVal respondsToSelector:@selector(intValue)]) {
+                exitCode = [ecVal intValue];
+            }
+            id finalSt = [execResult objectForKey:@"status"];
+            BOOL failed = [finalSt isKindOfClass:[NSString class]] &&
+                          ([(NSString*)finalSt isEqualToString:@"failed"] ||
+                           [(NSString*)finalSt isEqualToString:@"timeout"] ||
+                           [(NSString*)finalSt isEqualToString:@"cancelled"]);
+            if (bootstrapText && [bootstrapText length] > 0 && !failed && exitCode == 0) {
+                if (dumpFile && [dumpFile length] > 0) {
+                    NSData* data = [bootstrapText dataUsingEncoding:NSUTF8StringEncoding];
+                    if (UNWritePrivateAtomicData(dumpFile, data, 0700)) {
+                        printf("Bootstrap saved to %s\n", [dumpFile UTF8String]);
+                        return;
+                    } else {
+                        fprintf(stderr, "%sError: Could not write to %s: write failed%s\n",
+                                [RED UTF8String], [dumpFile UTF8String], [RESET UTF8String]);
+                        exit(1);
+                    }
+                } else {
+                    printf("%s", [bootstrapText UTF8String]);
+                    return;
+                }
+            } else {
+                fprintf(stderr, "%sError: Failed to fetch bootstrap (service not running or no bootstrap file)%s\n",
+                        [RED UTF8String], [RESET UTF8String]);
+                exit(1);
+            }
         }
     }
 
@@ -4693,7 +4805,9 @@ void showHelp(void) {
     printf("  --unlock ID     Unlock service\n");
     printf("  --name NAME     Create service with name\n");
     printf("  --ports PORTS   Comma-separated ports\n");
-    printf("  --bootstrap CMD Bootstrap command\n\n");
+    printf("  --bootstrap CMD Bootstrap command\n");
+    printf("  --dump-bootstrap ID [FILE]  Dump bootstrap script\n");
+    printf("  --dump-file FILE            File to save bootstrap (with --dump-bootstrap)\n\n");
     printf("Image options:\n");
     printf("  --list, -l          List all images\n");
     printf("  --owned             List only images you own\n");

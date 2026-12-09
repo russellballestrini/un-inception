@@ -1540,7 +1540,15 @@ sub cmd_session {
     }
 
     if ($options->{execute}) {
-        my $result = Un::session_execute($options->{execute}, $options->{command});
+        unless (defined $options->{command_str} && $options->{command_str} ne '') {
+            print STDERR "${RED}Error: --command is required with --execute${RESET}\n";
+            exit 1;
+        }
+        my $result = Un::session_execute($options->{execute}, $options->{command_str});
+        unless ($result) {
+            print STDERR "${RED}Error: " . Un::last_error() . "${RESET}\n";
+            exit 1;
+        }
         print $result->{stdout} if $result->{stdout};
         print STDERR $result->{stderr} if $result->{stderr};
         return;
@@ -1670,7 +1678,11 @@ sub cmd_service {
     }
 
     if ($options->{execute}) {
-        my $result = Un::service_execute($options->{execute}, $options->{command});
+        unless (defined $options->{command_str} && $options->{command_str} ne '') {
+            print STDERR "${RED}Error: --command is required with --execute${RESET}\n";
+            exit 1;
+        }
+        my $result = Un::service_execute($options->{execute}, $options->{command_str});
         unless ($result) {
             print STDERR "${RED}Error: " . Un::last_error() . "${RESET}\n";
             exit 1;
@@ -1681,6 +1693,48 @@ sub cmd_service {
         $rc = 1 unless $rc =~ /^-?\d+$/;
         $rc = 1 if $rc == 0 && ($result->{status} // '') =~ /^(failed|timeout|cancelled)$/;
         exit($rc > 0 && $rc < 256 ? $rc : 1) if $rc != 0;
+        return;
+    }
+
+    if ($options->{dump_bootstrap}) {
+        my $svc_id = $options->{dump_bootstrap};
+        unless (Un::_seg($svc_id)) {
+            print STDERR "${RED}Error: " . Un::last_error() . "${RESET}\n";
+            exit 1;
+        }
+        print STDERR "Fetching bootstrap script from $svc_id...\n";
+        my $exec_result = Un::service_execute($svc_id, 'cat /tmp/bootstrap.sh');
+        unless ($exec_result && ref($exec_result) eq 'HASH') {
+            print STDERR "${RED}Error: Failed to fetch bootstrap (service not running or no bootstrap file)${RESET}\n";
+            exit 1;
+        }
+        if (ref($exec_result->{result}) eq 'HASH') {
+            my $nested = $exec_result->{result};
+            $exec_result->{stdout} = $nested->{stdout} unless defined $exec_result->{stdout};
+            $exec_result->{stderr} = $nested->{stderr} unless defined $exec_result->{stderr};
+            $exec_result->{exit_code} = $nested->{exit_code} unless defined $exec_result->{exit_code};
+        }
+        my $status = $exec_result->{status} // '';
+        my $rc = $exec_result->{exit_code} // 0;
+        $rc = 1 unless $rc =~ /^-?\d+$/;
+        my $bootstrap = $exec_result->{stdout};
+        if ($status =~ /^(failed|timeout|cancelled)$/ || $rc != 0
+            || !defined($bootstrap) || ref($bootstrap) || $bootstrap eq '') {
+            print STDERR "${RED}Error: Failed to fetch bootstrap (service not running or no bootstrap file)${RESET}\n";
+            exit 1;
+        }
+        my $dump_file = $options->{dump_file} // $options->{dump_bootstrap_file};
+        if (defined $dump_file && $dump_file ne '') {
+            Un::set_error('');
+            unless (Un::write_private_atomic($dump_file, $bootstrap, 0700)) {
+                my $err = Un::last_error() || "$!" || 'write failed';
+                print STDERR "${RED}Error: Could not write to $dump_file: $err${RESET}\n";
+                exit 1;
+            }
+            print "Bootstrap saved to $dump_file\n";
+            return;
+        }
+        print $bootstrap;
         return;
     }
 
@@ -2341,6 +2395,8 @@ Session options:
   --boost ID        Boost session (with -v)
   --unboost ID      Unboost session
   --execute ID      Execute command (with --command)
+  --dump-bootstrap ID [FILE]  Dump bootstrap script from service
+  --dump-file FILE            Output file path for --dump-bootstrap
   --snapshot ID     Create snapshot
   --shell SHELL     Shell/REPL (default: bash)
   --tmux            Enable tmux persistence
@@ -2363,6 +2419,8 @@ Service options:
   --resize ID       Resize (with -v)
   --redeploy ID     Redeploy service
   --execute ID      Execute command (with --command)
+  --dump-bootstrap ID [FILE]  Dump bootstrap script from service
+  --dump-file FILE            Output file path for --dump-bootstrap
   --snapshot ID     Create snapshot
 
 Service env commands:
@@ -2506,6 +2564,23 @@ sub main {
             $options{lines} = $require_arg->($arg);
         } elsif ($arg eq '--execute') {
             $options{execute} = $require_arg->($arg);
+        } elsif ($arg eq '--dump-bootstrap') {
+            my $id = $require_arg->($arg);
+            if ($id eq '') {
+                print STDERR "${RED}Error: --dump-bootstrap requires a service ID${RESET}\n";
+                exit 1;
+            }
+            $options{dump_bootstrap} = $id;
+            if ($i + 1 < @ARGV && defined $ARGV[$i + 1] && $ARGV[$i + 1] ne '' && $ARGV[$i + 1] !~ /^-/) {
+                $options{dump_bootstrap_file} = $ARGV[++$i];
+            }
+        } elsif ($arg eq '--dump-file') {
+            my $df = $require_arg->($arg);
+            if ($df eq '') {
+                print STDERR "${RED}Error: --dump-file requires a file path${RESET}\n";
+                exit 1;
+            }
+            $options{dump_file} = $df;
         } elsif ($arg eq '--command') {
             $options{command_str} = $require_arg->($arg);
         } elsif ($arg eq '--name') {
@@ -2639,7 +2714,6 @@ sub main {
                 cmd_service_env($options{env_action}, $options{env_target},
                     $options{env}, $options{env_file});
             } else {
-                $options{command} = $options{command_str} if $options{command_str};
                 cmd_service(\%options);
             }
         } elsif ($options{command} eq 'snapshot') {

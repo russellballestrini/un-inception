@@ -561,7 +561,7 @@ function saveArtifacts(artifacts, outDir) {
   return failures;
 }
 
-function writePrivateAtomic(targetPath, content) {
+function writePrivateAtomic(targetPath, content, mode = 0o600) {
   // Refuse to replace a symlink (dangling ones included) at our target path
   let st = null;
   try { st = fs.lstatSync(targetPath); } catch (err) { if (err.code !== 'ENOENT') throw err; }
@@ -571,9 +571,9 @@ function writePrivateAtomic(targetPath, content) {
   try {
     // 'wx' semantics (O_CREAT|O_EXCL) plus O_NOFOLLOW where the platform has it
     const c = fs.constants;
-    const fd = fs.openSync(tmp, c.O_WRONLY | c.O_CREAT | c.O_EXCL | (c.O_NOFOLLOW || 0), 0o600);
+    const fd = fs.openSync(tmp, c.O_WRONLY | c.O_CREAT | c.O_EXCL | (c.O_NOFOLLOW || 0), mode);
     try { fs.writeSync(fd, content); } finally { fs.closeSync(fd); }
-    fs.chmodSync(tmp, 0o600);
+    fs.chmodSync(tmp, mode);
     fs.renameSync(tmp, targetPath);
   } catch (err) {
     try { fs.unlinkSync(tmp); } catch (_) { /* ignore cleanup error */ }
@@ -1079,13 +1079,14 @@ async function getJob(jobId, publicKey, secretKey) {
  *   jobId: Job ID from executeAsync()
  *   publicKey: Optional API key
  *   secretKey: Optional API secret
- *   timeout: Optional maximum wait time in seconds (null = wait indefinitely)
+ *   timeout: Optional maximum wait time in seconds (default 600)
  *
  * Returns: Promise<Object> (final job result when status is terminal)
  * Throws: TimeoutError if timeout is exceeded before job completes
  */
-async function waitForJob(jobId, publicKey, secretKey, timeout = null) {
+async function waitForJob(jobId, publicKey, secretKey, timeout = 600) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  if (!Number.isFinite(timeout) || timeout <= 0) timeout = 600;
   let pollCount = 0;
   let rateLimited = 0; // consecutive HTTP 429 responses
   const startTime = Date.now();
@@ -1135,7 +1136,12 @@ async function waitForJob(jobId, publicKey, secretKey, timeout = null) {
     if (['completed', 'failed', 'timeout', 'cancelled'].includes(status)) {
       // Merge a nested "result" object up to top level when "stdout" is absent
       if (response.stdout === undefined && response.result && typeof response.result === 'object') {
-        return { ...response, ...response.result };
+        return {
+          ...response,
+          ...response.result,
+          status: response.status,
+          job_id: response.job_id !== undefined ? response.job_id : jobId,
+        };
       }
       return response;
     }
@@ -2783,6 +2789,8 @@ SERVICE COMMANDS:
   node un_async.js service --lock <id>         Prevent deletion
   node un_async.js service --unlock <id>       Allow deletion
   node un_async.js service --execute <id> <cmd> Run command in service
+  node un_async.js service --dump-bootstrap <id> [file]
+                                               Dump bootstrap script (--dump-file)
   node un_async.js service --redeploy <id>     Re-run bootstrap
   node un_async.js service --snapshot <id>     Create snapshot
 
@@ -2910,6 +2918,8 @@ function parseArgs(args) {
     redeploy: null,
     execute: null,
     executeCmd: null,
+    dumpBootstrap: null,
+    dumpFile: null,
     // Snapshot options
     delete: null,
     clone: null,
@@ -3132,6 +3142,29 @@ function parseArgs(args) {
       if (i + 1 < args.length && !args[i + 1].startsWith('-')) {
         result.executeCmd = args[++i];
       }
+      i++;
+    } else if (arg === '--dump-bootstrap') {
+      const id = requireArg(args, i++, arg);
+      if (!id || id.startsWith('-')) {
+        console.error('Error: --dump-bootstrap requires a service ID');
+        process.exit(2);
+      }
+      result.dumpBootstrap = id;
+      if (i + 1 < args.length && args[i + 1] && !args[i + 1].startsWith('-')) {
+        if (!result.dumpFile) {
+          result.dumpFile = args[++i];
+        } else {
+          i++;
+        }
+      }
+      i++;
+    } else if (arg === '--dump-file') {
+      const file = requireArg(args, i++, arg);
+      if (!file) {
+        console.error('Error: --dump-file requires a file path');
+        process.exit(2);
+      }
+      result.dumpFile = file;
       i++;
     } else if (arg === '--delete') {
       result.delete = requireArg(args, i++, arg);
@@ -3570,6 +3603,45 @@ async function handleService(opts) {
       process.exit(svcExit);
     }
     return;
+  }
+
+  // Dump bootstrap script from service
+  if (opts.dumpBootstrap) {
+    try {
+      validatePathSegment(opts.dumpBootstrap, 'serviceId');
+    } catch (err) {
+      console.error(`Error: ${err.message}`);
+      process.exit(2);
+    }
+    console.error(`Fetching bootstrap script from ${opts.dumpBootstrap}...`);
+    const execResult = await executeInService(opts.dumpBootstrap, 'cat /tmp/bootstrap.sh', 30000, pk, sk);
+    const nested = execResult && execResult.result && typeof execResult.result === 'object' ? execResult.result : null;
+    const bootstrap = (typeof execResult.stdout === 'string' && execResult.stdout.length > 0)
+      ? execResult.stdout
+      : (nested && typeof nested.stdout === 'string' ? nested.stdout : '');
+    const rawCode = execResult.exit_code !== undefined
+      ? execResult.exit_code
+      : (nested && nested.exit_code !== undefined ? nested.exit_code : 0);
+    const exitCode = Number(rawCode);
+    const jobFailed = ['failed', 'timeout', 'cancelled', 'error'].includes(execResult.status) ||
+      (Number.isFinite(exitCode) && exitCode !== 0);
+    if (!jobFailed && bootstrap) {
+      const dumpFile = opts.dumpFile;
+      if (dumpFile) {
+        try {
+          writePrivateAtomic(dumpFile, bootstrap, 0o700);
+        } catch (err) {
+          console.error(`Error: Could not write to ${dumpFile}: ${err.message}`);
+          process.exit(1);
+        }
+        console.log(`Bootstrap saved to ${dumpFile}`);
+      } else {
+        process.stdout.write(bootstrap);
+      }
+      return;
+    }
+    console.error('Error: Failed to fetch bootstrap (service not running or no bootstrap file)');
+    process.exit(1);
   }
 
   // Snapshot service

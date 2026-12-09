@@ -1003,9 +1003,12 @@ end
 
 -- Write content to path as a private (0600) file, atomically: refuse a symlink
 -- (or directory) at path, mktemp an unguessable 0600 file in the same
--- directory, write it, then mv -f over path. The temp is removed on failure.
+-- directory, write it, chmod to mode (default 600, 700 for executables), then
+-- mv -f over path. The temp is removed on failure.
 -- Returns true on success, false otherwise.
-local function write_private_file(path, content)
+local function write_private_file(path, content, mode)
+    mode = mode or "600"
+    if not tostring(mode):match("^[0-7]+$") then return false end
     local dir = path:match("^(.*)/[^/]*$") or "."
     if dir == "" then dir = "/" end
     local qp = shell_quote(path)
@@ -1021,6 +1024,10 @@ local function write_private_file(path, content)
     local wok = f:write(content)
     local cok = f:close()
     if not wok or not cok then os.remove(tmp); return false end
+    if tostring(mode) ~= "600" then
+        local cr = os.execute("chmod " .. shell_quote(tostring(mode)) .. " " .. shell_quote(tmp))
+        if cr ~= true and cr ~= 0 then os.remove(tmp); return false end
+    end
     local r = os.execute("mv -f " .. shell_quote(tmp) .. " " .. qp)
     if r == true or r == 0 then return true end
     os.remove(tmp)
@@ -2527,6 +2534,8 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         local action = nil
         local target = nil
         local exec_cmd = nil
+        local dump_bootstrap_file = nil
+        local dump_file = nil
         local create = {}
         local env_map = {}
         local has_env = false
@@ -2633,6 +2642,27 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 target = args[i + 1]
                 exec_cmd = args[i + 2]
                 i = i + 2
+            elseif args[i] == "--dump-bootstrap" then
+                local id = require_arg(args, i + 1, "--dump-bootstrap")
+                if id == "" then
+                    io.stderr:write(RED .. "Error: --dump-bootstrap requires a service ID" .. RESET .. "\n")
+                    os.exit(1)
+                end
+                action = "dump-bootstrap"
+                target = id
+                i = i + 1
+                if i + 1 <= #args and args[i + 1] and args[i + 1] ~= "" and args[i + 1]:sub(1, 1) ~= "-" then
+                    dump_bootstrap_file = args[i + 1]
+                    i = i + 1
+                end
+            elseif args[i] == "--dump-file" then
+                local df = require_arg(args, i + 1, "--dump-file")
+                if df == "" then
+                    io.stderr:write(RED .. "Error: --dump-file requires a file path" .. RESET .. "\n")
+                    os.exit(1)
+                end
+                dump_file = df
+                i = i + 1
             elseif args[i] == "--resize" then
                 action = "resize"
                 target = require_arg(args, i + 1, "--resize")
@@ -2821,6 +2851,47 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             end
             local final_code = (rc == 0) and 0 or ((rc >= 1 and rc <= 255) and rc or 1)
             os.exit(final_code)
+        elseif action == "dump-bootstrap" then
+            if not Un.path_id(target, "service id") then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "invalid service ID") .. RESET .. "\n")
+                os.exit(1)
+            end
+            io.stderr:write("Fetching bootstrap script from " .. target .. "...\n")
+            local exec_result = Un.service_execute(target, "cat /tmp/bootstrap.sh")
+            if type(exec_result) ~= "table" then
+                io.stderr:write(RED .. "Error: Failed to fetch bootstrap (service not running or no bootstrap file)" .. RESET .. "\n")
+                os.exit(1)
+            end
+            if type(exec_result.result) == "table" then
+                local nested = exec_result.result
+                if exec_result.stdout == nil and nested.stdout ~= nil then exec_result.stdout = nested.stdout end
+                if exec_result.stderr == nil and nested.stderr ~= nil then exec_result.stderr = nested.stderr end
+                if exec_result.exit_code == nil and nested.exit_code ~= nil then exec_result.exit_code = nested.exit_code end
+            end
+            local status = exec_result.status
+            local rc = tonumber(exec_result.exit_code)
+            if rc == nil then
+                rc = 0
+            elseif rc ~= math.floor(rc) then
+                rc = 1
+            end
+            local bootstrap = type(exec_result.stdout) == "string" and exec_result.stdout or nil
+            if status == "failed" or status == "timeout" or status == "cancelled" or rc ~= 0 or not bootstrap or bootstrap == "" then
+                io.stderr:write(RED .. "Error: Failed to fetch bootstrap (service not running or no bootstrap file)" .. RESET .. "\n")
+                os.exit(1)
+            end
+            local out_file = dump_file or dump_bootstrap_file
+            if out_file then
+                if not write_private_file(out_file, bootstrap, "700") then
+                    io.stderr:write(RED .. "Error: Could not write to " .. out_file .. ": permission denied or symlink refused" .. RESET .. "\n")
+                    os.exit(1)
+                end
+                print("Bootstrap saved to " .. out_file)
+                os.exit(0)
+            else
+                io.write(bootstrap)
+                os.exit(0)
+            end
         elseif action == "resize" then
             local vcpu = create.vcpu
             if not vcpu then
@@ -2856,7 +2927,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             print(GREEN .. "Service created" .. RESET)
             print(json.encode(result))
         else
-            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--lock ID|--unlock ID|--redeploy ID [--bootstrap CMD|--bootstrap-file F] [-f FILE]|--freeze ID|--unfreeze ID|--logs ID|--execute ID CMD|--resize ID -v N|--snapshot ID [--snapshot-name N] [--hot]|--name NAME [--ports P] [--domains D] [--type T] [-e KEY=VAL] [--env-file F] [-f FILE] [--bootstrap CMD|--bootstrap-file F]")
+            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--lock ID|--unlock ID|--redeploy ID [--bootstrap CMD|--bootstrap-file F] [-f FILE]|--freeze ID|--unfreeze ID|--logs ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--resize ID -v N|--snapshot ID [--snapshot-name N] [--hot]|--name NAME [--ports P] [--domains D] [--type T] [-e KEY=VAL] [--env-file F] [-f FILE] [--bootstrap CMD|--bootstrap-file F]")
             os.exit(1)
         end
     elseif cmd == "snapshot" then
@@ -3239,6 +3310,10 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         print("  -a, --artifacts   Return compiled artifacts (execute)")
         print("  -o, --output DIR  Save artifacts to DIR (implies -a)")
         print("  --account N   Use account N from accounts.csv")
+        print("")
+        print("Service options:")
+        print("  --dump-bootstrap ID [FILE]  Dump bootstrap script from service")
+        print("  --dump-file FILE            Output file path for --dump-bootstrap")
         print("")
         print("Image options:")
         print("  --list               List all images")

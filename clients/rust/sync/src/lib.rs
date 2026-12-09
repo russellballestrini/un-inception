@@ -901,6 +901,8 @@ struct ExecuteResponse {
     exit_code: i32,
     #[serde(default, alias = "total_time_ms")]
     execution_time_ms: u64,
+    #[serde(default, deserialize_with = "lenient_job_result")]
+    result: Option<JobResultPayload>,
 }
 
 /// GET /jobs body: our API returns a bare JSON array; a `{"jobs": [...]}`
@@ -1689,16 +1691,32 @@ fn execute_code_with_extras(
 
 /// Convert a raw `/execute` response into an [`ExecuteResult`].
 fn execute_response_into_result(response: ExecuteResponse) -> ExecuteResult {
+    let inner = response.result.unwrap_or_default();
+    let pick = |top: String, nested: String| if top.is_empty() { nested } else { top };
+    let stdout = pick(response.stdout, inner.stdout);
+    let stderr = pick(response.stderr, inner.stderr);
     let output = if !response.output.is_empty() {
         response.output
-    } else if !response.stderr.is_empty() {
-        format!("{}{}", response.stdout, response.stderr)
+    } else if !inner.output.is_empty() {
+        inner.output
+    } else if !stderr.is_empty() {
+        format!("{}{}", stdout, stderr)
     } else {
-        response.stdout
+        stdout
+    };
+    let exit_code = if response.exit_code != 0 {
+        response.exit_code
+    } else {
+        inner.exit_code
+    };
+    let execution_time_ms = if response.execution_time_ms != 0 {
+        response.execution_time_ms
+    } else {
+        inner.execution_time_ms
     };
     let status = if !response.status.is_empty() {
         response.status
-    } else if response.exit_code == 0 {
+    } else if exit_code == 0 {
         "completed".to_string()
     } else {
         "failed".to_string()
@@ -1708,8 +1726,8 @@ fn execute_response_into_result(response: ExecuteResponse) -> ExecuteResult {
         job_id: response.job_id,
         status,
         output,
-        exit_code: response.exit_code,
-        execution_time_ms: response.execution_time_ms,
+        exit_code,
+        execution_time_ms,
     }
 }
 
@@ -4348,6 +4366,9 @@ struct CliOptions {
     service_redeploy: Option<String>,
     service_execute: Option<String>,
     service_execute_cmd: Option<String>,
+    service_dump_bootstrap: Option<String>,
+    service_dump_file: Option<String>,
+    service_parse_error: Option<String>,
     service_snapshot: Option<String>,
 
     // Snapshot options
@@ -4454,6 +4475,7 @@ SERVICE COMMANDS:
     un service --lock ID                       Prevent deletion
     un service --unlock ID                     Allow deletion
     un service --execute ID 'cmd'              Run command
+    un service --dump-bootstrap ID [FILE]      Dump bootstrap script (--dump-file FILE)
     un service --redeploy ID [-f FILE]          Re-run bootstrap
     un service --snapshot ID                   Create snapshot
     un service env status ID                   Show vault status
@@ -4938,6 +4960,36 @@ fn parse_args(args: &[String]) -> CliOptions {
                         i += 2;
                     }
                 } else {
+                    i += 1;
+                }
+            }
+            "--dump-bootstrap" => {
+                if i + 1 < args.len() && !args[i + 1].is_empty() && !args[i + 1].starts_with('-') {
+                    opts.service_dump_bootstrap = Some(args[i + 1].clone());
+                    if i + 2 < args.len()
+                        && !args[i + 2].is_empty()
+                        && !args[i + 2].starts_with('-')
+                    {
+                        if opts.service_dump_file.is_none() {
+                            opts.service_dump_file = Some(args[i + 2].clone());
+                        }
+                        i += 3;
+                    } else {
+                        i += 2;
+                    }
+                } else {
+                    opts.service_parse_error =
+                        Some("--dump-bootstrap requires a service ID".to_string());
+                    i += 1;
+                }
+            }
+            "--dump-file" => {
+                if i + 1 < args.len() && !args[i + 1].is_empty() {
+                    opts.service_dump_file = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    opts.service_parse_error =
+                        Some("--dump-file requires a file path".to_string());
                     i += 1;
                 }
             }
@@ -5648,6 +5700,45 @@ fn cmd_service(opts: &CliOptions) -> i32 {
                     code if (1..=255).contains(&code) => code,
                     _ => EXIT_ERROR,
                 };
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                return EXIT_API_ERROR;
+            }
+        }
+    }
+
+    if let Some(ref id) = opts.service_dump_bootstrap {
+        if let Err(e) = validate_path_segment(id, "service_id") {
+            eprintln!("Error: {}", e);
+            return EXIT_INVALID_ARGS;
+        }
+        eprintln!("Fetching bootstrap script from {}...", id);
+        match execute_in_service(id, "cat /tmp/bootstrap.sh", &creds) {
+            Ok(exec_result) => {
+                let job_failed = matches!(
+                    exec_result.status.as_str(),
+                    "failed" | "timeout" | "cancelled" | "error"
+                );
+                if !job_failed && exec_result.exit_code == 0 && !exec_result.output.is_empty() {
+                    if let Some(ref dump_file) = opts.service_dump_file {
+                        let target = PathBuf::from(dump_file);
+                        if let Err(e) =
+                            write_private_atomic_mode(&target, exec_result.output.as_bytes(), 0o700)
+                        {
+                            eprintln!("Error: Could not write to {}: {}", dump_file, e);
+                            return EXIT_ERROR;
+                        }
+                        println!("Bootstrap saved to {}", dump_file);
+                    } else {
+                        print!("{}", exec_result.output);
+                    }
+                    return EXIT_SUCCESS;
+                }
+                eprintln!(
+                    "Error: Failed to fetch bootstrap (service not running or no bootstrap file)"
+                );
+                return EXIT_ERROR;
             }
             Err(e) => {
                 eprintln!("Error: {}", e);
@@ -6595,10 +6686,20 @@ fn open_private_exclusive(path: &PathBuf) -> io::Result<fs::File> {
 
 /// Atomically write content to target via an exclusive 0600 random temp file
 /// in our same directory + rename. Refuses a symlink (or non-file) at target.
-fn write_private_atomic(target: &PathBuf, content: &[u8]) -> io::Result<()> {
+fn write_private_atomic(target: &Path, content: &[u8]) -> io::Result<()> {
+    write_private_atomic_mode(target, content, 0o600)
+}
+
+/// Atomically write content to target via an exclusive random temp file
+/// in our same directory + rename with the requested Unix mode (e.g. 0o600 or 0o700).
+/// Refuses a symlink (or non-file) at target.
+fn write_private_atomic_mode(target: &Path, content: &[u8], mode: u32) -> io::Result<()> {
     match fs::symlink_metadata(target) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing to replace a symlink or non-regular file"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to replace a symlink or non-regular file",
+            ));
         }
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -6613,25 +6714,19 @@ fn write_private_atomic(target: &PathBuf, content: &[u8]) -> io::Result<()> {
         let mut f = open_private_exclusive(&tmp)?;
         f.write_all(content)?;
         f.sync_all()?;
-        set_private(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
         fs::rename(&tmp, target)
     })();
     if res.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     res
-}
-
-/// chmod 0600 (unix; no-op elsewhere)
-fn set_private(path: &PathBuf) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
 }
 
 /// POST /keys/self/rotate-secret with body {} (fresh signature each call).
@@ -6893,6 +6988,11 @@ pub fn cli_main() -> i32 {
     }
 
     if let Some(ref err) = opts.account_error {
+        eprintln!("Error: {}", err);
+        return EXIT_INVALID_ARGS;
+    }
+
+    if let Some(ref err) = opts.service_parse_error {
         eprintln!("Error: {}", err);
         return EXIT_INVALID_ARGS;
     }

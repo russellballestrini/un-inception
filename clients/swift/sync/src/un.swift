@@ -2056,6 +2056,8 @@ func printHelp() {
         --resize ID           Resize service (with --vcpu)
         --redeploy ID         Re-run bootstrap
         --execute ID CMD      Run command in service
+        --dump-bootstrap ID [FILE]  Dump bootstrap script
+        --dump-file FILE      File to save bootstrap (with --dump-bootstrap)
         --snapshot ID         Create snapshot of service
         --name NAME           Service name (creates new)
         --ports PORTS         Comma-separated ports
@@ -2159,6 +2161,8 @@ class CLIArgs {
     var resize: String?
     var redeploy: String?
     var execute: (String, String)?
+    var dumpBootstrap: String?
+    var dumpFile: String?
     var name: String?
     var ports: String?
     var domains: String?
@@ -2362,6 +2366,33 @@ class CLIArgs {
                     execute = (args[i], args[i + 1])
                     i += 1
                 }
+            case "--dump-bootstrap":
+                i += 1
+                if i >= args.count || args[i].isEmpty {
+                    fputs("Error: --dump-bootstrap requires an ID\n", stderr)
+                    exit(1)
+                }
+                dumpBootstrap = args[i]
+                if i + 1 < args.count && !args[i + 1].hasPrefix("-") {
+                    i += 1
+                    if dumpFile == nil {
+                        dumpFile = args[i]
+                    }
+                }
+            case "--dump-file":
+                i += 1
+                if i >= args.count || args[i].isEmpty {
+                    fputs("Error: --dump-file requires a file path\n", stderr)
+                    exit(1)
+                }
+                dumpFile = args[i]
+            case _ where arg.hasPrefix("--dump-file="):
+                let val = String(arg.dropFirst("--dump-file=".count))
+                if val.isEmpty {
+                    fputs("Error: --dump-file requires a file path\n", stderr)
+                    exit(1)
+                }
+                dumpFile = val
             case "--name":
                 i += 1
                 if i < args.count { name = args[i] }
@@ -2709,6 +2740,41 @@ func handleServiceCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
         let rc = (result["exit_code"] as? Int) ?? Int((result["exit_code"] as? Double) ?? 0)
         let svcExit = clampExitCode(rc, status: result["status"] as? String)
         if svcExit != 0 { exit(svcExit) }
+    } else if let dumpId = args.dumpBootstrap {
+        _ = try validatePathSegment(dumpId, name: "serviceId")
+        fputs("Fetching bootstrap script from \(dumpId)...\n", stderr)
+        let execResult = try executeInService(dumpId, command: "cat /tmp/bootstrap.sh", publicKey: pk, secretKey: sk)
+        let nested = execResult["result"] as? [String: Any]
+        let bootstrap = (execResult["stdout"] as? String) ?? (nested?["stdout"] as? String) ?? ""
+        let status = (execResult["status"] as? String) ?? (nested?["status"] as? String)
+        let exitRaw = execResult["exit_code"] ?? nested?["exit_code"]
+        let exitCode: Int
+        if let n = exitRaw as? Int {
+            exitCode = n
+        } else if let d = exitRaw as? Double {
+            exitCode = Int(d)
+        } else if let s = exitRaw as? String, let n = Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            exitCode = n
+        } else {
+            exitCode = 0
+        }
+        let failed = (status == "failed" || status == "timeout" || status == "cancelled")
+        if !bootstrap.isEmpty && !failed && exitCode == 0 {
+            if let dumpFile = args.dumpFile, !dumpFile.isEmpty {
+                if writePrivateFile(dumpFile, bootstrap, mode: 0o700) {
+                    print("Bootstrap saved to \(dumpFile)")
+                } else {
+                    let reason = isSymlinkPath(dumpFile) ? "refusing to follow symlink" : "write failed"
+                    fputs("Error: Could not write to \(dumpFile): \(reason)\n", stderr)
+                    exit(1)
+                }
+            } else {
+                print(bootstrap, terminator: "")
+            }
+        } else {
+            fputs("Error: Failed to fetch bootstrap (service not running or no bootstrap file)\n", stderr)
+            exit(1)
+        }
     } else if let snapshotId = args.snapshot {
         let snapId = try serviceSnapshot(snapshotId, name: args.snapshotName, hot: args.hot, publicKey: pk, secretKey: sk)
         print("Snapshot created: \(snapId)")
@@ -3350,23 +3416,23 @@ func readPrivateFile(_ path: String, maxBytes: Int = 1 << 20) -> String? {
     return String(decoding: bytes, as: UTF8.self)
 }
 
-/// Atomically write data to path with mode 0600 using a random temp file opened with
-/// O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, refusing symlinks.
-func writePrivateFile(_ path: String, _ text: String) -> Bool {
-    return writePrivateBytes(path, Array(text.utf8))
+/// Atomically write data to path with the given mode (default 0600) using a random
+/// temp file opened with O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, refusing symlinks.
+func writePrivateFile(_ path: String, _ text: String, mode: mode_t = 0o600) -> Bool {
+    return writePrivateBytes(path, Array(text.utf8), mode: mode)
 }
 
 /// Byte-level variant of writePrivateFile (same temp-file + O_EXCL | O_NOFOLLOW + rename).
-func writePrivateBytes(_ path: String, _ bytes: [UInt8]) -> Bool {
+func writePrivateBytes(_ path: String, _ bytes: [UInt8], mode: mode_t = 0o600) -> Bool {
     if isSymlinkPath(path) {
         return false
     }
     let targetURL = URL(fileURLWithPath: path)
     let tmp = targetURL.deletingLastPathComponent()
         .appendingPathComponent(".\(targetURL.lastPathComponent).\(randomHex128()).tmp").path
-    let fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+    let fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode)
     if fd < 0 { return false }
-    fchmod(fd, 0o600)
+    fchmod(fd, mode)
     var totalWritten = 0
     var writeOK = true
     bytes.withUnsafeBufferPointer { buf in

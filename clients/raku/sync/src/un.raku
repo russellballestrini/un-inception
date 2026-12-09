@@ -2498,6 +2498,9 @@ sub cmd-service(@args, Int :$account-index = -1) {
     my $logs-id = '';
     my $execute-id = '';
     my $execute-cmd = '';
+    my $dump-bootstrap-id = '';
+    my $dump-bootstrap-file = '';
+    my $dump-file = '';
     my $sleep-id = '';
     my $wake-id = '';
     my $destroy-id = '';
@@ -2563,6 +2566,24 @@ sub cmd-service(@args, Int :$account-index = -1) {
                 $execute-cmd = require-arg(@args, $i, '--execute');
                 if $execute-id eq '' || $execute-cmd eq '' {
                     note "{$RED}Error: --execute requires service ID and command{$RESET}";
+                    exit 1;
+                }
+            }
+            when '--dump-bootstrap' {
+                $dump-bootstrap-id = require-arg(@args, $i, '--dump-bootstrap');
+                if $dump-bootstrap-id eq '' {
+                    note "{$RED}Error: --dump-bootstrap requires a service ID{$RESET}";
+                    exit 1;
+                }
+                if $i + 1 < @args.elems && @args[$i + 1].defined && @args[$i + 1] ne '' && !@args[$i + 1].starts-with('-') {
+                    $i++;
+                    $dump-bootstrap-file = ~@args[$i];
+                }
+            }
+            when '--dump-file' {
+                $dump-file = require-arg(@args, $i, '--dump-file');
+                if $dump-file eq '' {
+                    note "{$RED}Error: --dump-file requires a file path{$RESET}";
                     exit 1;
                 }
             }
@@ -2816,6 +2837,56 @@ sub cmd-service(@args, Int :$account-index = -1) {
         exit $final-code;
     }
 
+    if $dump-bootstrap-id {
+        my $svc-id = cli-path-id($dump-bootstrap-id);
+        note "Fetching bootstrap script from $svc-id...";
+        my %exec-result;
+        {
+            %exec-result = service-execute($svc-id, 'cat /tmp/bootstrap.sh', :$public-key, :$secret-key);
+            CATCH {
+                when ExecutionError | TimeoutError {
+                    note "{$RED}Error: Failed to fetch bootstrap (service not running or no bootstrap file){$RESET}";
+                    exit 1;
+                }
+            }
+        }
+        if %exec-result<result> ~~ Hash {
+            my %nested = %exec-result<result>;
+            %exec-result<stdout> = %nested<stdout> unless %exec-result<stdout>.defined;
+            %exec-result<stderr> = %nested<stderr> unless %exec-result<stderr>.defined;
+            %exec-result<exit_code> = %nested<exit_code> unless %exec-result<exit_code>.defined;
+        }
+        my $raw-code = %exec-result<exit_code>;
+        my Int $exit-code = 0;
+        if $raw-code.defined {
+            my $num = try { +$raw-code };
+            $exit-code = ($num.defined && $num == $num.Int) ?? $num.Int !! 1;
+        }
+        my $job-status = %exec-result<status> // '';
+        my $bootstrap = %exec-result<stdout>;
+        if $job-status eq any(<failed timeout cancelled>) || $exit-code != 0
+            || !$bootstrap.defined || $bootstrap !~~ Str || $bootstrap eq '' {
+            note "{$RED}Error: Failed to fetch bootstrap (service not running or no bootstrap file){$RESET}";
+            exit 1;
+        }
+        my $out-file = $dump-file ne '' ?? $dump-file !! $dump-bootstrap-file;
+        if $out-file ne '' {
+            {
+                write-private-atomic($out-file, $bootstrap, :mode(0o700));
+                CATCH {
+                    default {
+                        note "{$RED}Error: Could not write to $out-file: {$_.message}{$RESET}";
+                        exit 1;
+                    }
+                }
+            }
+            say "Bootstrap saved to $out-file";
+            return;
+        }
+        print $bootstrap;
+        return;
+    }
+
     if $sleep-id {
         api-request("/services/{cli-path-id($sleep-id)}/freeze", 'POST', :$public-key, :$secret-key);
         say "{$GREEN}Service frozen: $sleep-id{$RESET}";
@@ -2974,7 +3045,7 @@ sub cmd-service(@args, Int :$account-index = -1) {
         return;
     }
 
-    note "{$RED}Error: Specify --name to create a service, or use --list, --info, --logs, --execute ID CMD, etc.{$RESET}";
+    note "{$RED}Error: Specify --name to create a service, or use --list, --info, --logs, --execute ID CMD, --dump-bootstrap ID [FILE], etc.{$RESET}";
     exit 1;
 }
 
@@ -3868,6 +3939,10 @@ sub MAIN(*@args is copy) is export {
         note "";
         note "Languages options:";
         note "  --json              Output as JSON array";
+        note "";
+        note "Service options:";
+        note "  --dump-bootstrap ID [FILE]  Dump bootstrap script from service";
+        note "  --dump-file FILE            Output file path for --dump-bootstrap";
         note "";
         note "Snapshot options:";
         note "  --list              List all snapshots";

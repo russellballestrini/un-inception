@@ -2637,11 +2637,12 @@ HELP;
     }
 
     /**
-     * Atomically write sensitive file contents with 0600 permissions using an
+     * Atomically write sensitive file contents with private permissions using an
      * unpredictable temp filename opened with O_CREAT|O_EXCL (mode 'xb'),
      * refusing symlinks.
      */
-    private static function writeFileAtomic0600(string $path, string $content): bool {
+    private static function writeFileAtomic0600(string $path, string $content, int $mode = 0600): bool {
+        clearstatcache(true, $path);
         if (is_link($path)) {
             return false;
         }
@@ -2659,7 +2660,7 @@ HELP;
         if ($fp === false) {
             return false;
         }
-        @chmod($tmp, 0600);
+        @chmod($tmp, $mode);
         $len = strlen($content);
         $written = 0;
         while ($written < $len) {
@@ -2673,7 +2674,8 @@ HELP;
         }
         fflush($fp);
         fclose($fp);
-        if (!rename($tmp, $path)) {
+        clearstatcache(true, $path);
+        if (is_link($path) || !@rename($tmp, $path)) {
             @unlink($tmp);
             return false;
         }
@@ -3888,6 +3890,39 @@ HELP;
             exit(self::clampExitCode($result));
         }
 
+        if ($serviceOpts['dump_bootstrap'] !== null) {
+            $serviceId = $serviceOpts['dump_bootstrap'];
+            if ($serviceId === '') {
+                $this->cliError('--dump-bootstrap requires a service ID');
+                exit(1);
+            }
+            self::validatePathSegment($serviceId, 'serviceId');
+            $dumpFile = $serviceOpts['dump_file'];
+            fwrite(STDERR, "Fetching bootstrap script from {$serviceId}...\n");
+            $execResult = $this->executeInService($serviceId, 'cat /tmp/bootstrap.sh');
+            $nested = (isset($execResult['result']) && is_array($execResult['result'])) ? $execResult['result'] : [];
+            $bootstrap = $execResult['stdout'] ?? ($nested['stdout'] ?? null);
+            $status = $execResult['status'] ?? ($nested['status'] ?? null);
+            $rawRc = $execResult['exit_code'] ?? ($nested['exit_code'] ?? 0);
+            $rc = ($rawRc === null || $rawRc === '') ? 0 : (is_numeric($rawRc) ? (int)$rawRc : 1);
+            $failed = in_array($status, ['failed', 'timeout', 'cancelled'], true) || $rc !== 0;
+            if (is_string($bootstrap) && $bootstrap !== '' && !$failed) {
+                if ($dumpFile !== null && $dumpFile !== '') {
+                    if (!self::writeFileAtomic0600($dumpFile, $bootstrap, 0700)) {
+                        $reason = is_link($dumpFile) ? 'refusing to follow symlink' : 'write failed';
+                        fwrite(STDERR, "Error: Could not write to {$dumpFile}: {$reason}\n");
+                        exit(1);
+                    }
+                    echo "Bootstrap saved to {$dumpFile}\n";
+                } else {
+                    echo $bootstrap;
+                }
+                return;
+            }
+            fwrite(STDERR, "Error: Failed to fetch bootstrap (service not running or no bootstrap file)\n");
+            exit(1);
+        }
+
         if ($serviceOpts['redeploy']) {
             $redeployOpts = [];
             $inputFiles = [];
@@ -4093,6 +4128,9 @@ HELP;
             'redeploy' => null,
             'execute' => null,
             'execute_cmd' => null,
+            'dump_bootstrap' => null,
+            'dump_file' => null,
+            'dump_file_explicit' => false,
             'snapshot' => null,
             'snapshot_name' => null,
             'hot' => false,
@@ -4164,6 +4202,27 @@ HELP;
                 // Next argument is the command
                 $i++;
                 $opts['execute_cmd'] = $args[$i] ?? '';
+            } elseif ($arg === '--dump-bootstrap') {
+                $i++;
+                if ($i >= count($args) || $args[$i] === '' || $args[$i][0] === '-') {
+                    $this->cliError('--dump-bootstrap requires a service ID');
+                    exit(1);
+                }
+                $opts['dump_bootstrap'] = $args[$i];
+                if (isset($args[$i + 1]) && $args[$i + 1] !== '' && $args[$i + 1][0] !== '-') {
+                    $i++;
+                    if (!$opts['dump_file_explicit']) {
+                        $opts['dump_file'] = $args[$i];
+                    }
+                }
+            } elseif ($arg === '--dump-file') {
+                $i++;
+                if ($i >= count($args) || $args[$i] === '') {
+                    $this->cliError('--dump-file requires a file path');
+                    exit(1);
+                }
+                $opts['dump_file'] = $args[$i];
+                $opts['dump_file_explicit'] = true;
             } elseif ($arg === '--snapshot') {
                 $i++;
                 $opts['snapshot'] = $args[$i] ?? null;
@@ -5217,6 +5276,9 @@ SERVICE OPTIONS:
     --resize ID             Resize service (with --vcpu)
     --redeploy ID           Re-run bootstrap (supports -f/-F for input files)
     --execute ID 'cmd'      Execute command in service
+    --dump-bootstrap ID [FILE]
+                            Dump bootstrap script from service
+    --dump-file FILE        Output file for --dump-bootstrap
     --snapshot ID           Create service snapshot
 
 SERVICE ENV SUBCOMMAND:

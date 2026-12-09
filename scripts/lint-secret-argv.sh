@@ -6863,5 +6863,81 @@ if [ -n "$w58_paas_hits" ]; then
     fail=1
 fi
 
+# Wave 59-1: 51/51 primary SDKs must support service --dump-bootstrap and fetch
+# /tmp/bootstrap.sh via POST /services/:id/execute.
+w59_dump_hits=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    grep -q -- '--dump-bootstrap' "$f" 2>/dev/null \
+        || w59_dump_hits="${w59_dump_hits}${f}: missing --dump-bootstrap
+"
+    grep -q 'cat /tmp/bootstrap\.sh' "$f" 2>/dev/null \
+        || w59_dump_hits="${w59_dump_hits}${f}: missing cat /tmp/bootstrap.sh
+"
+done
+if [ -n "$w59_dump_hits" ]; then
+    echo "FAIL: primary SDK(s) missing service --dump-bootstrap or cat /tmp/bootstrap.sh (Wave 59-1)"
+    printf '%s' "$w59_dump_hits" | sed 's/^/    /'
+    fail=1
+fi
+
+# Wave 59-2: all 21 newly completed Wave-59 SDKs must support --dump-file.
+w59_file_hits=""
+for f in \
+    clients/bash/sync/src/un.sh \
+    clients/go/async/src/un_async.go \
+    clients/go/sync/src/un.go \
+    clients/java/async/src/UnsandboxAsync.java \
+    clients/java/sync/src/Un.java \
+    clients/javascript/async/src/un_async.js \
+    clients/javascript/sync/src/un.js \
+    clients/lua/sync/src/un.lua \
+    clients/objective-c/sync/src/un.m \
+    clients/perl/sync/src/un.pl \
+    clients/php/async/src/UnsandboxAsync.php \
+    clients/php/sync/src/un.php \
+    clients/python/async/src/un_async.py \
+    clients/python/sync/src/un.py \
+    clients/raku/sync/src/un.raku \
+    clients/ruby/async/src/un_async.rb \
+    clients/ruby/sync/src/un.rb \
+    clients/rust/async/src/lib.rs \
+    clients/rust/sync/src/lib.rs \
+    clients/swift/sync/src/un.swift \
+    clients/tcl/sync/src/un.tcl; do
+    [ -f "$f" ] || continue
+    grep -q -- '--dump-file' "$f" 2>/dev/null \
+        || w59_file_hits="${w59_file_hits}${f}: missing --dump-file
+"
+done
+if [ -n "$w59_file_hits" ]; then
+    echo "FAIL: Wave-59 SDK(s) missing --dump-file option (Wave 59-2)"
+    printf '%s' "$w59_file_hits" | sed 's/^/    /'
+    fail=1
+fi
+
+# Wave 59-3: Perl CLI must not pass $options->{command} to Un::session_execute
+# or Un::service_execute (wrong option key drops the command argument).
+if [ -f clients/perl/sync/src/un.pl ]; then
+    w59_perl_hits=$(grep -nHE 'Un::(session|service)_execute[[:space:]]*\([^)]*\$options->\{command\}' \
+        clients/perl/sync/src/un.pl 2>/dev/null | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' || true)
+    if [ -n "$w59_perl_hits" ]; then
+        echo "FAIL: Perl CLI passes \$options->{command} to Un::session_execute / Un::service_execute (Wave 59-3)"
+        printf '%s\n' "$w59_perl_hits" | sed 's/^/    /' | cut -c1-200
+        fail=1
+    fi
+fi
+
+# Wave 59-4: JS async waitForJob must default to a bounded timeout (not timeout = null).
+if [ -f clients/javascript/async/src/un_async.js ]; then
+    w59_js_hits=$(grep -nHE 'async[[:space:]]+function[[:space:]]+waitForJob[[:space:]]*\([^)]*timeout[[:space:]]*=[[:space:]]*null' \
+        clients/javascript/async/src/un_async.js 2>/dev/null | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(//|\*)' || true)
+    if [ -n "$w59_js_hits" ]; then
+        echo "FAIL: JS async waitForJob defaults timeout = null (unbounded polling) (Wave 59-4)"
+        printf '%s\n' "$w59_js_hits" | sed 's/^/    /' | cut -c1-200
+        fail=1
+    fi
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

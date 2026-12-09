@@ -1308,19 +1308,24 @@ _read_log_cursor() {
     printf '%ss' "$ago"
 }
 
-# Atomic private write of stdin to PATH: refuse symlinks (dangling ones too),
-# create a random O_EXCL 0600 temp in PATH's directory before any content is
-# written, then rename over PATH. Content comes on stdin so secrets never land
-# in any argv. Our temp is removed on any error.
+# Atomic private write of stdin to PATH: refuse symlinks (dangling ones too)
+# and directories, create a random O_EXCL 0600 temp in PATH's directory before
+# any content is written, set mode (default 600, 700 for executables), then
+# rename over PATH. Content comes on stdin so secrets never land in any argv.
+# Our temp is removed on any error.
 _write_private_atomic() {
-    local path="$1" tmp
+    local path="$1" mode="${2:-600}" tmp
     if [ -L "$path" ]; then
         echo "Refusing to follow symlink: $path" >&2
         return 1
     fi
+    if [ -d "$path" ]; then
+        echo "Refusing to overwrite directory: $path" >&2
+        return 1
+    fi
     tmp=$(umask 077 && mktemp "$(dirname "$path")/.$(basename "$path").XXXXXXXXXX") || return 1
     chmod 600 "$tmp" 2>/dev/null
-    if cat > "$tmp" && mv -f "$tmp" "$path"; then
+    if cat > "$tmp" && chmod "$mode" "$tmp" && mv -f "$tmp" "$path"; then
         return 0
     fi
     rm -f "$tmp"
@@ -2225,6 +2230,8 @@ cmd_service() {
     local svc_network=""
     local svc_unfreeze=""
     local exec_cmd=""
+    local dump_bootstrap_file=""
+    local dump_file=""
     local env_json=""
     local env_file=""
     local -a files=()
@@ -2249,6 +2256,23 @@ cmd_service() {
                     exit 1
                 fi
                 action="execute"; target="$2"; exec_cmd="$3"; shift 2
+                ;;
+            --dump-bootstrap)
+                if [ $# -lt 2 ] || [ -z "$2" ]; then
+                    echo -e "${RED}Error: --dump-bootstrap requires a service ID${RESET}" >&2
+                    exit 1
+                fi
+                action="dump-bootstrap"; target="$2"; shift
+                if [ $# -ge 2 ] && [ -n "$2" ] && [[ "$2" != -* ]]; then
+                    dump_bootstrap_file="$2"; shift
+                fi
+                ;;
+            --dump-file)
+                if [ $# -lt 2 ] || [ -z "$2" ]; then
+                    echo -e "${RED}Error: --dump-file requires a file path${RESET}" >&2
+                    exit 1
+                fi
+                dump_file="$2"; shift
                 ;;
             --redeploy) action="redeploy"; target="$2"; shift ;;
             --resize) action="resize"; target="$2"; shift ;;
@@ -2397,6 +2421,40 @@ cmd_service() {
                 exit "$exit_code"
             fi
             ;;
+        dump-bootstrap)
+            _valid_id "$target" || exit 1
+            local out_file="${dump_file:-$dump_bootstrap_file}"
+            echo "Fetching bootstrap script from $target..." >&2
+            local exec_result=""
+            local rc=0
+            exec_result=$(service_execute "$target" "cat /tmp/bootstrap.sh") || rc=$?
+            if [ "$rc" -ne 0 ] || [ -z "$exec_result" ] || ! printf '%s' "$exec_result" | jq -e . >/dev/null 2>&1; then
+                echo -e "${RED}Error: Failed to fetch bootstrap (service not running or no bootstrap file)${RESET}" >&2
+                exit 1
+            fi
+            local status
+            status=$(printf '%s' "$exec_result" | jq -r '.status // empty')
+            local exit_code
+            exit_code=$(_exec_exit_code "$exec_result")
+            if [ "$exit_code" -ne 0 ] || [ "$status" = "failed" ] || [ "$status" = "timeout" ] || [ "$status" = "cancelled" ]; then
+                echo -e "${RED}Error: Failed to fetch bootstrap (service not running or no bootstrap file)${RESET}" >&2
+                exit 1
+            fi
+            if ! printf '%s' "$exec_result" | jq -e '((.stdout // .result.stdout) | type == "string" and length > 0)' >/dev/null 2>&1; then
+                echo -e "${RED}Error: Failed to fetch bootstrap (service not running or no bootstrap file)${RESET}" >&2
+                exit 1
+            fi
+            if [ -n "$out_file" ]; then
+                local write_err=""
+                if ! write_err=$(printf '%s' "$exec_result" | jq -j '.stdout // .result.stdout // empty' | _write_private_atomic "$out_file" 700 2>&1); then
+                    echo -e "${RED}Error: Could not write to $out_file: ${write_err:-write failed}${RESET}" >&2
+                    exit 1
+                fi
+                echo "Bootstrap saved to $out_file"
+            else
+                printf '%s' "$exec_result" | jq -j '.stdout // .result.stdout // empty'
+            fi
+            ;;
         redeploy)
             local result
             result=$(service_redeploy "$target" "$bootstrap" "$input_files_json") || exit 1
@@ -2433,7 +2491,7 @@ cmd_service() {
                 echo -e "${GREEN}Service created${RESET}"
                 echo "$result" | jq -r '"ID: \(.service_id // .id)\nName: \(.name)"'
             else
-                echo "Usage: bash un.sh service --list|--info ID|--destroy ID|--execute ID CMD|--redeploy ID|--resize ID -v N|--name NAME" >&2
+                echo "Usage: bash un.sh service --list|--info ID|--destroy ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--redeploy ID|--resize ID -v N|--name NAME" >&2
                 exit 1
             fi
             ;;
@@ -2683,6 +2741,8 @@ Service options:
   --unlock ID   Unlock service
   --logs ID     Get service logs
   --execute ID CMD      Execute command in service
+  --dump-bootstrap ID [FILE]  Dump bootstrap script from service
+  --dump-file FILE            Output file path for --dump-bootstrap
   --redeploy ID Re-run bootstrap (supports -f, --bootstrap)
   --resize ID   Resize service (requires -v/--vcpu N, 1-8)
   --name NAME   Create service with name

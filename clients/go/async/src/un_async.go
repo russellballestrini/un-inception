@@ -2861,6 +2861,13 @@ func LogsStream(creds *Credentials, source, grep, level string, callback LogCall
 // in our same directory, then renames it into place. A symlink at targetPath
 // (including a dangling one) is refused, never followed.
 func writePrivateAtomic(targetPath string, content []byte) error {
+	return writePrivateAtomicMode(targetPath, content, 0600)
+}
+
+// writePrivateAtomicMode writes content to targetPath via an exclusive random temp file
+// in our same directory with the requested permissions (e.g. 0600 or 0700), then renames
+// it into place. A symlink at targetPath (including a dangling one) is refused, never followed.
+func writePrivateAtomicMode(targetPath string, content []byte, mode os.FileMode) error {
 	if fi, err := os.Lstat(targetPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("refusing to follow symlink at %s", targetPath)
 	}
@@ -2869,7 +2876,7 @@ func writePrivateAtomic(targetPath string, content []byte) error {
 		return err
 	}
 	tmp := filepath.Join(filepath.Dir(targetPath), fmt.Sprintf(".%s.%s.tmp", filepath.Base(targetPath), hex.EncodeToString(randBuf[:])))
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return err
 	}
@@ -2882,7 +2889,7 @@ func writePrivateAtomic(targetPath string, content []byte) error {
 		}
 		return cerr
 	}
-	if err := os.Chmod(tmp, 0600); err != nil {
+	if err := os.Chmod(tmp, mode); err != nil {
 		os.Remove(tmp)
 		return err
 	}
@@ -3316,6 +3323,8 @@ Options:
   --resize ID            Resize (with --vcpu)
   --redeploy ID          Re-run bootstrap
   --execute ID CMD       Run command
+  --dump-bootstrap ID [FILE]  Dump bootstrap script
+  --dump-file FILE       Output file for --dump-bootstrap
   --snapshot ID          Create snapshot
 
 Service Environment Vault:
@@ -4046,6 +4055,10 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		return ExitSuccess
 	}
 
+	if fs.parseErr != "" {
+		return cliError(fs.parseErr, ExitInvalidArgs)
+	}
+
 	// Handle env subcommand
 	if fs.envCmd != "" {
 		return runServiceEnv(creds, fs, opts)
@@ -4219,6 +4232,44 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		return ExitSuccess
 	}
 
+	// Dump bootstrap script from service
+	if fs.dumpBootstrap != "" {
+		if _, err := validatePathSegment(fs.dumpBootstrap, "serviceID"); err != nil {
+			return cliErrorFrom(err, ExitInvalidArgs)
+		}
+		fmt.Fprintf(os.Stderr, "Fetching bootstrap script from %s...\n", fs.dumpBootstrap)
+		execResult := <-ExecuteInService(creds, fs.dumpBootstrap, "cat /tmp/bootstrap.sh")
+		if execResult.Err != nil {
+			return cliErrorFrom(execResult.Err, ExitAPIError)
+		}
+		bootstrap, _ := execResult.Data["stdout"].(string)
+		exitCode := jsonExitCode(execResult.Data)
+		if nested, ok := execResult.Data["result"].(map[string]interface{}); ok {
+			if bootstrap == "" {
+				bootstrap, _ = nested["stdout"].(string)
+			}
+			if _, hasTopCode := execResult.Data["exit_code"]; !hasTopCode {
+				exitCode = jsonExitCode(nested)
+			}
+		}
+		status, _ := execResult.Data["status"].(string)
+		jobFailed := status == "failed" || status == "timeout" || status == "cancelled" || status == "error"
+		if !jobFailed && exitCode == 0 && bootstrap != "" {
+			if fs.dumpFile != "" {
+				if err := writePrivateAtomicMode(fs.dumpFile, []byte(bootstrap), 0700); err != nil {
+					fmt.Fprintf(os.Stderr, "Error: Could not write to %s: %v\n", fs.dumpFile, err)
+					return ExitGeneralError
+				}
+				fmt.Printf("Bootstrap saved to %s\n", fs.dumpFile)
+			} else {
+				fmt.Print(bootstrap)
+			}
+			return ExitSuccess
+		}
+		fmt.Fprintln(os.Stderr, "Error: Failed to fetch bootstrap (service not running or no bootstrap file)")
+		return ExitGeneralError
+	}
+
 	// Snapshot service
 	if fs.snapshot != "" {
 		resultChan := ServiceSnapshot(creds, fs.snapshot, fs.snapshotName, fs.hot)
@@ -4329,6 +4380,9 @@ type serviceFlags struct {
 	redeploy      string
 	execute       string
 	executeCmd    string
+	dumpBootstrap string
+	dumpFile      string
+	parseErr      string
 	snapshot      string
 	snapshotName  string
 	hot           bool
@@ -4438,6 +4492,27 @@ func parseServiceFlags(args []string, fs *serviceFlags) {
 					i++
 				}
 			}
+		case "--dump-bootstrap":
+			if i+1 >= len(args) || args[i+1] == "" || strings.HasPrefix(args[i+1], "-") {
+				fs.parseErr = "--dump-bootstrap requires a service ID"
+				return
+			}
+			fs.dumpBootstrap = args[i+1]
+			i++
+			// Optional positional output file
+			if i+1 < len(args) && args[i+1] != "" && !strings.HasPrefix(args[i+1], "-") {
+				if fs.dumpFile == "" {
+					fs.dumpFile = args[i+1]
+				}
+				i++
+			}
+		case "--dump-file":
+			if i+1 >= len(args) || args[i+1] == "" {
+				fs.parseErr = "--dump-file requires a file path"
+				return
+			}
+			fs.dumpFile = args[i+1]
+			i++
 		case "--snapshot":
 			if i+1 < len(args) {
 				fs.snapshot = args[i+1]

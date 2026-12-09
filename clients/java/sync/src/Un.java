@@ -394,11 +394,23 @@ public class Un {
      * user-specified paths such as {@code --cursor-file}).
      */
     private static void writeFileAtomic0600(Path target, byte[] bytes, boolean ensureParent) throws IOException {
+        writeFileAtomic(target, bytes, ensureParent, "rw-------");
+    }
+
+    /**
+     * Atomically write sensitive file contents with the given POSIX permissions
+     * (e.g. {@code "rw-------"} or {@code "rwx------"}) using an unpredictable
+     * random temp filename opened with CREATE_NEW (O_CREAT|O_EXCL), refusing symlinks.
+     */
+    private static void writeFileAtomic(Path target, byte[] bytes, boolean ensureParent, String posixPerms) throws IOException {
         Path absTarget = target.toAbsolutePath();
         if (Files.isSymbolicLink(absTarget)) {
             throw new IOException("Refusing to follow symlink: " + absTarget);
         }
         Path dir = absTarget.getParent();
+        if (dir == null) {
+            throw new IOException("No parent directory for: " + absTarget);
+        }
         if (ensureParent) {
             ensureDir0700(dir);
         }
@@ -410,7 +422,7 @@ public class Un {
         }
         Path tmp = dir.resolve("." + absTarget.getFileName() + "." + hex + ".tmp");
         java.util.Set<java.nio.file.attribute.PosixFilePermission> perms =
-            java.nio.file.attribute.PosixFilePermissions.fromString("rw-------");
+            java.nio.file.attribute.PosixFilePermissions.fromString(posixPerms);
         boolean created = false;
         try {
             java.util.Set<? extends java.nio.file.OpenOption> opts = java.util.EnumSet.of(
@@ -4584,6 +4596,8 @@ public class Un {
         System.out.println("  --lock ID             Prevent deletion");
         System.out.println("  --unlock ID           Allow deletion");
         System.out.println("  --execute ID CMD      Run command in service");
+        System.out.println("  --dump-bootstrap ID [FILE]  Dump bootstrap script");
+        System.out.println("  --dump-file FILE      File to save bootstrap (with --dump-bootstrap)");
         System.out.println("  --redeploy ID         Re-run bootstrap");
         System.out.println("  --resize ID           Resize (with -v/--vcpu N, 1-8)");
         System.out.println("  --snapshot ID         Create snapshot");
@@ -5121,6 +5135,8 @@ public class Un {
         String unlockId = null;
         String executeId = null;
         String executeCmd = null;
+        String dumpBootstrapId = null;
+        String dumpFile = null;
         String redeployId = null;
         String resizeId = null;
         String vcpuArg = null;
@@ -5242,6 +5258,33 @@ public class Un {
                 }
                 executeId = args.get(++i);
                 executeCmd = args.get(++i);
+                i++;
+            } else if (arg.equals("--dump-bootstrap")) {
+                if (i + 1 >= args.size() || args.get(i + 1).isEmpty()) {
+                    System.err.println("Error: --dump-bootstrap requires an ID");
+                    System.exit(2);
+                }
+                dumpBootstrapId = args.get(++i);
+                if (i + 1 < args.size() && !args.get(i + 1).startsWith("-")) {
+                    String posFile = args.get(++i);
+                    if (dumpFile == null) {
+                        dumpFile = posFile;
+                    }
+                }
+                i++;
+            } else if (arg.equals("--dump-file")) {
+                if (i + 1 >= args.size() || args.get(i + 1).isEmpty()) {
+                    System.err.println("Error: --dump-file requires a file path");
+                    System.exit(2);
+                }
+                dumpFile = args.get(++i);
+                i++;
+            } else if (arg.startsWith("--dump-file=")) {
+                dumpFile = arg.substring("--dump-file=".length());
+                if (dumpFile.isEmpty()) {
+                    System.err.println("Error: --dump-file requires a file path");
+                    System.exit(2);
+                }
                 i++;
             } else if (arg.equals("--redeploy")) {
                 if (i + 1 >= args.size()) {
@@ -5435,6 +5478,52 @@ public class Un {
                 System.err.flush();
                 int clamped = (svcRc >= 1 && svcRc <= 255) ? svcRc : 1;
                 System.exit(clamped);
+            }
+        } else if (dumpBootstrapId != null) {
+            validatePathSegment(dumpBootstrapId, "serviceId");
+            System.err.println("Fetching bootstrap script from " + dumpBootstrapId + "...");
+            Map<String, Object> execResult = executeInService(dumpBootstrapId, "cat /tmp/bootstrap.sh", publicKey, secretKey);
+            Object nestedObj = execResult.get("result");
+            Map<?, ?> nested = (nestedObj instanceof Map) ? (Map<?, ?>) nestedObj : null;
+            Object stdoutObj = execResult.get("stdout");
+            if (stdoutObj == null && nested != null) {
+                stdoutObj = nested.get("stdout");
+            }
+            Object statusObj = execResult.get("status");
+            if (statusObj == null && nested != null) {
+                statusObj = nested.get("status");
+            }
+            Object exitObj = execResult.get("exit_code");
+            if (exitObj == null && nested != null) {
+                exitObj = nested.get("exit_code");
+            }
+            int dumpRc = 0;
+            if (exitObj instanceof Number) {
+                double raw = ((Number) exitObj).doubleValue();
+                dumpRc = (raw == Math.floor(raw) && raw >= Integer.MIN_VALUE && raw <= Integer.MAX_VALUE) ? (int) raw : 1;
+            } else if (exitObj != null) {
+                try {
+                    dumpRc = Integer.parseInt(exitObj.toString().trim());
+                } catch (NumberFormatException e) {
+                    dumpRc = 1;
+                }
+            }
+            String bootstrapText = stdoutObj != null ? stdoutObj.toString() : "";
+            if (!bootstrapText.isEmpty() && dumpRc == 0 && !isFailedJobStatus(statusObj)) {
+                if (dumpFile != null && !dumpFile.isEmpty()) {
+                    try {
+                        writeFileAtomic(Paths.get(dumpFile), bootstrapText.getBytes(StandardCharsets.UTF_8), false, "rwx------");
+                        System.out.println("Bootstrap saved to " + dumpFile);
+                    } catch (IOException | java.nio.file.InvalidPathException e) {
+                        System.err.println("Error: Could not write to " + dumpFile + ": " + e.getMessage());
+                        System.exit(1);
+                    }
+                } else {
+                    System.out.print(bootstrapText);
+                }
+            } else {
+                System.err.println("Error: Failed to fetch bootstrap (service not running or no bootstrap file)");
+                System.exit(1);
             }
         } else if (resizeId != null) {
             int resizeVcpu = vcpu;

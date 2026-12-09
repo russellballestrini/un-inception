@@ -259,13 +259,17 @@ namespace eval Un {
         return ""
     }
 
-    # Atomically write content to path (mode 0600): refuse a symlink at path
-    # (lstat catches dangling ones too), write a random O_EXCL temp in our same
-    # directory, then rename over path. On error our temp is removed and the
-    # error rethrown. translation matches what each caller wrote before.
-    proc write_private_atomic {path content {translation lf}} {
+    # Atomically write content to path (default mode 0600, 0700 for
+    # executables): refuse a symlink at path (lstat catches dangling ones too)
+    # and directories, write a random O_EXCL 0600 temp in our same directory,
+    # chmod to mode, then rename over path. On error our temp is removed and
+    # the error rethrown. translation matches what each caller wrote before.
+    proc write_private_atomic {path content {translation lf} {mode 0600}} {
         if {[is_symlink $path]} {
             error "refusing to write $path: it is a symlink"
+        }
+        if {[file isdirectory $path]} {
+            error "refusing to overwrite directory: $path"
         }
         set out ""
         set tmp ""
@@ -281,7 +285,7 @@ namespace eval Un {
             puts -nonewline $out $content
             close $out
             set out ""
-            file attributes $tmp -permissions 0600
+            file attributes $tmp -permissions $mode
             file rename -force $tmp $path
         } err opts]} {
             if {$out ne ""} { catch {close $out} }
@@ -2016,6 +2020,8 @@ Requires a partner API key with log access enabled."
         set hot false
         set svc_vcpu ""
         set exec_cmd ""
+        set dump_bootstrap_file ""
+        set dump_file ""
         set env_pairs [dict create]
         set env_file ""
         set env_file_content ""
@@ -2047,6 +2053,32 @@ Requires a partner API key with log access enabled."
                     set target [lindex $args $i]
                     incr i
                     set exec_cmd [lindex $args $i]
+                }
+                --dump-bootstrap {
+                    incr i
+                    set id [require_arg $args $i $arg]
+                    if {$id eq ""} {
+                        puts stderr "${RED}Error: --dump-bootstrap requires a service ID${RESET}"
+                        exit 1
+                    }
+                    set action "dump-bootstrap"
+                    set target $id
+                    if {$i + 1 < [llength $args]} {
+                        set next_arg [lindex $args [expr {$i + 1}]]
+                        if {$next_arg ne "" && [string index $next_arg 0] ne "-"} {
+                            incr i
+                            set dump_bootstrap_file $next_arg
+                        }
+                    }
+                }
+                --dump-file {
+                    incr i
+                    set df [require_arg $args $i $arg]
+                    if {$df eq ""} {
+                        puts stderr "${RED}Error: --dump-file requires a file path${RESET}"
+                        exit 1
+                    }
+                    set dump_file $df
                 }
                 --resize { set action "resize"; incr i; set target [require_arg $args $i $arg] }
                 --vcpu - -v {
@@ -2213,6 +2245,53 @@ Requires a partner API key with log access enabled."
                     exit 1
                 }
             }
+            dump-bootstrap {
+                if {[catch {path_id $target "service id"} svc_id]} {
+                    puts stderr "${RED}Error: $svc_id${RESET}"
+                    exit 1
+                }
+                puts stderr "Fetching bootstrap script from $svc_id..."
+                if {[catch {service_execute $svc_id "cat /tmp/bootstrap.sh" "" "" 1} exec_result]} {
+                    puts stderr "${RED}Error: Failed to fetch bootstrap (service not running or no bootstrap file)${RESET}"
+                    exit 1
+                }
+                if {![catch {dict size $exec_result}] && (![dict exists $exec_result stdout] || [dict get $exec_result stdout] eq "null") && [dict exists $exec_result result]} {
+                    set nested [dict get $exec_result result]
+                    if {![catch {dict size $nested} n] && $n > 0} {
+                        set keep_status ""
+                        if {[dict exists $exec_result status]} { set keep_status [dict get $exec_result status] }
+                        set exec_result [dict merge $exec_result $nested]
+                        if {$keep_status ne ""} { dict set exec_result status $keep_status }
+                    }
+                }
+                set ok 0
+                set bootstrap ""
+                if {![catch {dict size $exec_result}]} {
+                    set status ""
+                    if {[dict exists $exec_result status]} { set status [dict get $exec_result status] }
+                    set rc [exec_exit_code $exec_result]
+                    if {$status ni {failed timeout cancelled} && $rc == 0 && [dict exists $exec_result stdout]} {
+                        set bootstrap [dict get $exec_result stdout]
+                        if {$bootstrap ne "" && $bootstrap ne "null"} {
+                            set ok 1
+                        }
+                    }
+                }
+                if {!$ok} {
+                    puts stderr "${RED}Error: Failed to fetch bootstrap (service not running or no bootstrap file)${RESET}"
+                    exit 1
+                }
+                set out_file [expr {$dump_file ne "" ? $dump_file : $dump_bootstrap_file}]
+                if {$out_file ne ""} {
+                    if {[catch {write_private_atomic $out_file [encoding convertto utf-8 $bootstrap] binary 0700} err]} {
+                        puts stderr "${RED}Error: Could not write to $out_file: $err${RESET}"
+                        exit 1
+                    }
+                    puts "Bootstrap saved to $out_file"
+                } else {
+                    puts -nonewline $bootstrap
+                }
+            }
             resize {
                 if {$svc_vcpu eq ""} {
                     puts stderr "${RED}Error: --resize requires --vcpu N (1-8)${RESET}"
@@ -2240,7 +2319,7 @@ Requires a partner API key with log access enabled."
                     puts "${GREEN}Service created${RESET}"
                     puts $result
                 } else {
-                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--redeploy ID \[--bootstrap CMD\] \[--bootstrap-file FILE\] \[-f FILE\]|--execute ID CMD|--resize ID -v N|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--vcpu N\] \[-n MODE\] \[-f FILE\] \[-e KEY=VAL\] \[--env-file FILE\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
+                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--redeploy ID \[--bootstrap CMD\] \[--bootstrap-file FILE\] \[-f FILE\]|--execute ID CMD|--dump-bootstrap ID \[FILE\] \[--dump-file FILE\]|--resize ID -v N|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--vcpu N\] \[-n MODE\] \[-f FILE\] \[-e KEY=VAL\] \[--env-file FILE\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
                     exit 1
                 }
             }
@@ -2631,6 +2710,10 @@ Commands:
   service       Manage persistent services
   snapshot      Manage snapshots
   image         Manage images
+
+Service options:
+  --dump-bootstrap ID [FILE]  Dump bootstrap script from service
+  --dump-file FILE            Output file path for --dump-bootstrap
 
 Image options:
   --list               List all images
