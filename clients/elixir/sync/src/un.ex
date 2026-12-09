@@ -1797,9 +1797,10 @@ defmodule Un do
     IO.puts("")
     IO.puts("Execute options: -a/--artifacts, -o/--output DIR (implies -a), -e KEY=VALUE, -f FILE, -n MODE, -v N")
     IO.puts("Session options: --list, --kill ID, --freeze ID, --unfreeze ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --snapshot ID, --restore ID")
-    IO.puts("Service options: --list, --info ID, --logs ID, --tail ID, --name, --ports, --domains, --bootstrap, -e KEY=VALUE, --env-file FILE")
+    IO.puts("Service options: --list, --info ID, --logs ID, --tail ID, --name, --ports, --domains, --bootstrap, --dump-bootstrap ID [FILE], --dump-file FILE, -e KEY=VALUE, --env-file FILE")
     IO.puts("                --set-unfreeze-on-demand ID true|false")
     IO.puts("Service env commands: status, set, export, delete")
+    IO.puts("Snapshot options: --list, --info ID, --delete ID, --restore ID, --lock ID, --unlock ID, --clone ID --type TYPE")
     IO.puts("Image options: --list, --info ID, --delete ID, --lock ID, --unlock ID,")
     IO.puts("               --publish ID --source-type TYPE, --visibility ID MODE,")
     IO.puts("               --spawn ID, --clone ID, --name NAME, --ports PORTS,")
@@ -2417,26 +2418,43 @@ defmodule Un do
     end
   end
 
-  defp service_command(["--dump-bootstrap", service_id, file | _]) do
-    api_key = get_api_key()
-    IO.puts(:stderr, "Fetching bootstrap script from #{service_id}...")
-    json = "{\"command\":\"cat /tmp/bootstrap.sh\"}"
-    response = curl_post(api_key, "/services/#{cli_resource_id(service_id)}/execute", json)
-
-    case cli_service_execute_result(response).stdout do
-      "" ->
-        IO.puts(:stderr, "#{@red}Error: Failed to fetch bootstrap (service not running or no bootstrap file)#{@reset}")
-        System.halt(1)
-      script ->
-        case write_private_atomic(file, script, 0o700) do
-          :ok ->
-            IO.puts("Bootstrap saved to #{file}")
-
-          {:error, reason} ->
-            IO.puts(:stderr, "#{@red}Error: cannot write #{file}: #{inspect(reason)}#{@reset}")
-            System.halt(1)
-        end
+  defp service_command(["--dump-bootstrap", service_id, "--dump-file", file | _]) do
+    if file == "" or String.starts_with?(file, "-") do
+      IO.puts(:stderr, "#{@red}Error: --dump-file requires a file path#{@reset}")
+      System.halt(1)
     end
+    dump_bootstrap_to_file(service_id, file)
+  end
+
+  defp service_command(["--dump-bootstrap", _service_id, "--dump-file"]) do
+    IO.puts(:stderr, "#{@red}Error: --dump-file requires a file path#{@reset}")
+    System.halt(1)
+  end
+
+  defp service_command(["--dump-file", file, "--dump-bootstrap", service_id | _]) do
+    if file == "" or String.starts_with?(file, "-") do
+      IO.puts(:stderr, "#{@red}Error: --dump-file requires a file path#{@reset}")
+      System.halt(1)
+    end
+    dump_bootstrap_to_file(service_id, file)
+  end
+
+  defp service_command(["--dump-file" | rest]) do
+    case rest do
+      [path | _] when path != "" ->
+        if String.starts_with?(path, "-") do
+          IO.puts(:stderr, "#{@red}Error: --dump-file requires a file path#{@reset}")
+        else
+          IO.puts(:stderr, "#{@red}Error: --dump-file requires --dump-bootstrap ID#{@reset}")
+        end
+      _ ->
+        IO.puts(:stderr, "#{@red}Error: --dump-file requires a file path#{@reset}")
+    end
+    System.halt(1)
+  end
+
+  defp service_command(["--dump-bootstrap", service_id, file | _]) do
+    dump_bootstrap_to_file(service_id, file)
   end
 
   defp service_command(["--dump-bootstrap", service_id | _]) do
@@ -2570,6 +2588,28 @@ defmodule Un do
     end
   end
 
+  defp dump_bootstrap_to_file(service_id, file) do
+    api_key = get_api_key()
+    IO.puts(:stderr, "Fetching bootstrap script from #{service_id}...")
+    json = "{\"command\":\"cat /tmp/bootstrap.sh\"}"
+    response = curl_post(api_key, "/services/#{cli_resource_id(service_id)}/execute", json)
+
+    case cli_service_execute_result(response).stdout do
+      "" ->
+        IO.puts(:stderr, "#{@red}Error: Failed to fetch bootstrap (service not running or no bootstrap file)#{@reset}")
+        System.halt(1)
+      script ->
+        case write_private_atomic(file, script, 0o700) do
+          :ok ->
+            IO.puts("Bootstrap saved to #{file}")
+
+          {:error, reason} ->
+            IO.puts(:stderr, "#{@red}Error: cannot write #{file}: #{inspect(reason)}#{@reset}")
+            System.halt(1)
+        end
+    end
+  end
+
   # Snapshot command
   defp snapshot_command(["--list" | _]) do
     snapshot_command(["-l"])
@@ -2623,6 +2663,22 @@ defmodule Un do
     end
   end
 
+  defp snapshot_command(["--restore", snapshot_id | _]) do
+    if snapshot_id == "" or String.starts_with?(snapshot_id, "-") do
+      IO.puts(:stderr, "#{@red}Error: --restore requires snapshot ID#{@reset}")
+      System.halt(1)
+    end
+    api_key = get_api_key()
+    response = curl_post(api_key, "/snapshots/#{cli_resource_id(snapshot_id)}/restore", "{}")
+    IO.puts("#{@green}Snapshot restored: #{snapshot_id}#{@reset}")
+    IO.puts(response)
+  end
+
+  defp snapshot_command(["--restore"]) do
+    IO.puts(:stderr, "#{@red}Error: --restore requires snapshot ID#{@reset}")
+    System.halt(1)
+  end
+
   defp snapshot_command(["--clone", snapshot_id | rest]) do
     api_key = get_api_key()
     clone_type = get_opt(rest, "--type", nil, nil)
@@ -2647,7 +2703,7 @@ defmodule Un do
   end
 
   defp snapshot_command(_) do
-    IO.puts(:stderr, "Error: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, or --clone ID --type TYPE")
+    IO.puts(:stderr, "Error: Use --list, --info ID, --delete ID, --restore ID, --lock ID, --unlock ID, or --clone ID --type TYPE")
     System.halt(1)
   end
 

@@ -1143,7 +1143,19 @@ module Un
     def shell_session(session_id, command, public_key: nil, secret_key: nil)
       sid = validate_path_segment(session_id, 'session_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('POST', "/sessions/#{sid}/execute", pk, sk, { language: 'bash', code: command })
+      response = make_request('POST', "/sessions/#{sid}/execute", pk, sk, { language: 'bash', code: command })
+
+      job_id = response.is_a?(Hash) ? response['job_id'] : nil
+      status = response.is_a?(Hash) ? response['status'] : nil
+      if job_id && !job_id.to_s.empty? &&
+         ((!response.key?('stdout') && !response.key?('output') &&
+           !%w[completed failed timeout cancelled].include?(status)) ||
+          %w[pending running queued].include?(status))
+        validate_path_segment(job_id, 'job_id')
+        return wait_for_job(job_id, public_key: pk, secret_key: sk)
+      end
+
+      response
     end
 
     # ============================================================================
@@ -3904,6 +3916,7 @@ module Un
       snapshot_opts = {
         list: false,
         info: nil,
+        restore: nil,
         delete: nil,
         lock: nil,
         unlock: nil,
@@ -3923,6 +3936,9 @@ module Un
       end
       parser.on('--info ID', 'Get snapshot details') do |v|
         snapshot_opts[:info] = v
+      end
+      parser.on('--restore ID', 'Restore snapshot') do |v|
+        snapshot_opts[:restore] = v
       end
       parser.on('--delete ID', 'Delete snapshot') do |v|
         snapshot_opts[:delete] = v
@@ -3966,6 +3982,10 @@ module Un
           $stderr.puts "Error: Snapshot not found: #{snapshot_opts[:info]}"
           exit(EXIT_ERROR)
         end
+      elsif snapshot_opts[:restore]
+        result = restore_snapshot(snapshot_opts[:restore], **creds)
+        puts "Snapshot #{snapshot_opts[:restore]} restored"
+        puts JSON.pretty_generate(result) if result.is_a?(Hash) && !result.empty?
       elsif snapshot_opts[:delete]
         delete_snapshot(snapshot_opts[:delete], **creds)
         puts "Snapshot #{snapshot_opts[:delete]} deleted"
@@ -4037,6 +4057,7 @@ module Un
         Options:
           -l, --list             List all snapshots
           --info ID              Get snapshot details
+          --restore ID           Restore snapshot
           --delete ID            Delete snapshot
           --lock ID              Prevent deletion
           --unlock ID            Allow deletion

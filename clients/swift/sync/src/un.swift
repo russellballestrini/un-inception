@@ -1219,7 +1219,18 @@ func unboostSession(_ sessionId: String, publicKey: String? = nil, secretKey: St
 func shellSession(_ sessionId: String, command: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
     let sid = try validatePathSegment(sessionId, name: "sessionId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "POST", path: "/sessions/\(sid)/execute", publicKey: pk, secretKey: sk, data: ["language": "bash", "code": command])
+    let response = try makeRequest(method: "POST", path: "/sessions/\(sid)/execute", publicKey: pk, secretKey: sk, data: ["language": "bash", "code": command])
+    // POST /sessions/:id/execute returns 202 {"job_id": ...}; poll until terminal
+    // so library callers get our final stdout/stderr/exit_code, not a raw job stub.
+    let hasOutput = !(response["stdout"] == nil || response["stdout"] is NSNull) ||
+        !(response["output"] == nil || response["output"] is NSNull)
+    let status = response["status"] as? String ?? ""
+    let isPending = status == "pending" || status == "running" || status == "queued"
+    if let jobId = response["job_id"] as? String, !jobId.isEmpty, (!hasOutput || isPending) {
+        let validatedJobId = try validatePathSegment(jobId, name: "jobId")
+        return try waitForJob(validatedJobId, publicKey: pk, secretKey: sk)
+    }
+    return response
 }
 
 // MARK: - Service Functions
@@ -2077,6 +2088,7 @@ func printHelp() {
         --delete ID           Delete snapshot
         --lock ID             Prevent deletion
         --unlock ID           Allow deletion
+        --restore ID          Restore snapshot
         --clone ID            Clone snapshot
         --type TYPE           Clone type: session or service
         --name NAME           Name for cloned resource
@@ -2173,6 +2185,7 @@ class CLIArgs {
 
     // Snapshot options
     var delete: String?
+    var restore: String?
     var clone: String?
     var cloneType: String?
 
@@ -2423,6 +2436,20 @@ class CLIArgs {
             case "--delete":
                 i += 1
                 if i < args.count { delete = args[i] }
+            case "--restore":
+                i += 1
+                if i >= args.count || args[i].isEmpty || args[i].hasPrefix("-") {
+                    fputs("Error: --restore requires a snapshot ID\n", stderr)
+                    exit(1)
+                }
+                restore = args[i]
+            case _ where arg.hasPrefix("--restore="):
+                let val = String(arg.dropFirst("--restore=".count))
+                if val.isEmpty {
+                    fputs("Error: --restore requires a snapshot ID\n", stderr)
+                    exit(1)
+                }
+                restore = val
             case "--clone":
                 i += 1
                 if i < args.count { clone = args[i] }
@@ -2892,6 +2919,10 @@ func handleSnapshotCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
     } else if let unlockId = args.unlock {
         _ = try unlockSnapshot(unlockId, publicKey: pk, secretKey: sk)
         print("Snapshot \(unlockId) unlocked")
+    } else if let restoreId = args.restore {
+        let result = try restoreSnapshot(restoreId, publicKey: pk, secretKey: sk)
+        let jsonData = try JSONSerialization.data(withJSONObject: result, options: .prettyPrinted)
+        print(String(data: jsonData, encoding: .utf8) ?? "{}")
     } else if let cloneId = args.clone {
         let cloneType = args.cloneType ?? "session"
         var ports: [Int]? = nil

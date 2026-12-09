@@ -7110,5 +7110,289 @@ if [ -f clients/perl/sync/src/un.pl ]; then
     fi
 fi
 
+# Wave 61-1: 51/51 primary SDKs must support snapshot --restore.
+w61_restore_hits=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    grep -q -- '--restore' "$f" 2>/dev/null \
+        || w61_restore_hits="${w61_restore_hits}${f}: missing --restore
+"
+done
+if [ -n "$w61_restore_hits" ]; then
+    echo "FAIL: primary SDK(s) missing snapshot --restore (Wave 61-1)"
+    printf '%s' "$w61_restore_hits" | sed 's/^/    /'
+    fail=1
+fi
+
+# Wave 61-2: 51/51 primary SDKs must support service --dump-file.
+w61_dump_hits=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    grep -q -- '--dump-file' "$f" 2>/dev/null \
+        || w61_dump_hits="${w61_dump_hits}${f}: missing --dump-file
+"
+done
+if [ -n "$w61_dump_hits" ]; then
+    echo "FAIL: primary SDK(s) missing service --dump-file (Wave 61-2)"
+    printf '%s' "$w61_dump_hits" | sed 's/^/    /'
+    fail=1
+fi
+
+# Wave 61-3: bounded wait_for_job / waitJob defaults in Python sync+async and Kotlin.
+w61_bound_hits=""
+for pyf in clients/python/sync/src/un.py clients/python/async/src/un_async.py; do
+    [ -f "$pyf" ] || continue
+    grep -E '^[[:space:]]*DEFAULT_JOB_TIMEOUT[[:space:]]*=' "$pyf" 2>/dev/null \
+        | grep -qvE '^[[:space:]]*#' \
+        || w61_bound_hits="${w61_bound_hits}${pyf}: missing DEFAULT_JOB_TIMEOUT definition
+"
+    w61_py_res=$(awk '
+        BEGIN { in_fn = 0; found = 0; has_def = 0; has_norm = 0 }
+        {
+            line = $0
+            if (in_fn && (line ~ /^(async[[:space:]]+)?def[[:space:]]+/ || line ~ /^class[[:space:]]+/)) {
+                in_fn = 0
+            }
+            if (!in_fn && line ~ /^(async[[:space:]]+)?def[[:space:]]+wait_for_job[[:space:]]*\(/) {
+                in_fn = 1; found = 1
+            }
+            if (in_fn) {
+                if (line ~ /^[[:space:]]*#/) next
+                if (line ~ /DEFAULT_JOB_TIMEOUT/) has_def = 1
+                if (line ~ /timeout[[:space:]]+is[[:space:]]+None/ || line ~ /timeout[[:space:]]*<=[[:space:]]*0/) has_norm = 1
+            }
+        }
+        END {
+            if (!found) print FILENAME ": missing wait_for_job definition"
+            else {
+                if (!has_def) print FILENAME ": wait_for_job does not reference DEFAULT_JOB_TIMEOUT"
+                if (!has_norm) print FILENAME ": wait_for_job does not normalize timeout is None / <= 0"
+            }
+        }
+    ' "$pyf" 2>/dev/null)
+    [ -n "$w61_py_res" ] && w61_bound_hits="${w61_bound_hits}${w61_py_res}
+"
+done
+if [ -f clients/kotlin/sync/src/un.kt ]; then
+    grep -E 'DEFAULT_JOB_TIMEOUT_MS[[:space:]]*=' clients/kotlin/sync/src/un.kt 2>/dev/null \
+        | grep -qvE '^[[:space:]]*(//|\*)' \
+        || w61_bound_hits="${w61_bound_hits}clients/kotlin/sync/src/un.kt: missing DEFAULT_JOB_TIMEOUT_MS definition
+"
+    w61_kt_res=$(awk '
+        BEGIN { in_fn = 0; found = 0; depth = 0; opened = 0; has_def = 0; bad_zero = 0; bad_guard = 0 }
+        {
+            line = $0
+            if (line ~ /^[[:space:]]*(\/\/|\*|\/\*)/) next
+            if (!in_fn && line ~ /^[[:space:]]*fun[[:space:]]+waitJob[[:space:]]*\(/) {
+                in_fn = 1; found = 1; depth = 0; opened = 0
+            }
+            if (in_fn) {
+                if (line ~ /DEFAULT_JOB_TIMEOUT_MS/) has_def = 1
+                if (line ~ /timeoutMs[[:space:]]*:[[:space:]]*Long[[:space:]]*=[[:space:]]*0([^0-9_]|$)/) bad_zero = 1
+                if (line ~ /if[[:space:]]*\([[:space:]]*timeoutMs[[:space:]]*>[[:space:]]*0[[:space:]]*&&/) bad_guard = 1
+                tmp = line
+                o = gsub(/\{/, "{", tmp)
+                c = gsub(/\}/, "}", tmp)
+                depth += o - c
+                if (o > 0) opened = 1
+                if (opened && depth <= 0) in_fn = 0
+            }
+        }
+        END {
+            if (!found) print FILENAME ": missing fun waitJob"
+            else {
+                if (!has_def) print FILENAME ": waitJob does not use DEFAULT_JOB_TIMEOUT_MS"
+                if (bad_zero) print FILENAME ": waitJob defaults timeoutMs: Long = 0 (unbounded)"
+                if (bad_guard) print FILENAME ": waitJob has unguarded if (timeoutMs > 0 && ...)"
+            }
+        }
+    ' clients/kotlin/sync/src/un.kt 2>/dev/null)
+    [ -n "$w61_kt_res" ] && w61_bound_hits="${w61_bound_hits}${w61_kt_res}
+"
+fi
+if [ -n "$w61_bound_hits" ]; then
+    echo "FAIL: unbounded wait_for_job / waitJob polling defaults (Wave 61-3)"
+    printf '%s' "$w61_bound_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 61-4: 202 job_id polling on POST /sessions/:id/execute across 15 flagship SDKs +
+# Kotlin/Dart/Nim, Python execute_in_service wait_for_job, and Dart/Nim session exit_code checks.
+w61_exec_hits=""
+for f in \
+    clients/python/sync/src/un.py \
+    clients/python/async/src/un_async.py \
+    clients/javascript/sync/src/un.js \
+    clients/javascript/async/src/un_async.js \
+    clients/ruby/sync/src/un.rb \
+    clients/ruby/async/src/un_async.rb \
+    clients/php/sync/src/un.php \
+    clients/php/async/src/UnsandboxAsync.php \
+    clients/go/sync/src/un.go \
+    clients/go/async/src/un_async.go \
+    clients/rust/sync/src/lib.rs \
+    clients/rust/async/src/lib.rs \
+    clients/java/sync/src/Un.java \
+    clients/java/async/src/UnsandboxAsync.java \
+    clients/swift/sync/src/un.swift \
+    clients/kotlin/sync/src/un.kt \
+    clients/dart/sync/src/un.dart \
+    clients/nim/sync/src/un.nim; do
+    [ -f "$f" ] || continue
+    res=$(awk '
+        { L[NR] = $0 }
+        END {
+            found = 0
+            for (i = 1; i <= NR; i++) {
+                line = L[i]
+                if (line ~ /^[[:space:]]*(#|\/\/|\*|\/\*)/) continue
+                if (line !~ /\/sessions\/.*\/execute/) continue
+                found = 1
+                ok = 0
+                for (j = i; j >= 1 && j >= i - 3; j--) {
+                    if (j < i && L[j] ~ /^((async[[:space:]]+)?(def|function)[[:space:]]+|(pub[[:space:]]+)?(async[[:space:]]+)?fn[[:space:]]+|func[[:space:]]+|fun[[:space:]]+|proc[[:space:]]+|Future<|[[:space:]]*(public|private|protected)[[:space:]]+|[[:space:]]*def[[:space:]]+)/) break
+                    if (L[j] ~ /(wait_for_job|waitForJob|WaitForJob|wait_for_job_sync|awaitServiceExecJob|resolveServiceExec|job_id)/) { ok = 1; break }
+                }
+                if (!ok) {
+                    for (j = i + 1; j <= NR && j <= i + 30; j++) {
+                        if (L[j] ~ /^((async[[:space:]]+)?(def|function)[[:space:]]+|(pub[[:space:]]+)?(async[[:space:]]+)?fn[[:space:]]+|func[[:space:]]+|fun[[:space:]]+|proc[[:space:]]+|Future<|class[[:space:]]+|[[:space:]]*(public|private|protected)[[:space:]]+|[[:space:]]*def[[:space:]]+)/) break
+                        if (L[j] ~ /^[[:space:]]*(#|\/\/|\*|\/\*)/) continue
+                        if (L[j] ~ /(wait_for_job|waitForJob|WaitForJob|wait_for_job_sync|awaitServiceExecJob|resolveServiceExec|job_id)/) { ok = 1; break }
+                    }
+                }
+                if (!ok) print FILENAME ":" i ": /sessions/.../execute lacks job_id/wait polling"
+            }
+            if (!found) print FILENAME ": missing /sessions/.../execute call"
+        }
+    ' "$f" 2>/dev/null)
+    [ -n "$res" ] && w61_exec_hits="${w61_exec_hits}${res}
+"
+done
+for pyf in clients/python/sync/src/un.py clients/python/async/src/un_async.py; do
+    [ -f "$pyf" ] || continue
+    res=$(awk '
+        BEGIN { in_fn = 0; found = 0; has_wait = 0 }
+        {
+            line = $0
+            if (in_fn && (line ~ /^(async[[:space:]]+)?def[[:space:]]+/ || line ~ /^class[[:space:]]+/)) in_fn = 0
+            if (!in_fn && line ~ /^(async[[:space:]]+)?def[[:space:]]+execute_in_service[[:space:]]*\(/) {
+                in_fn = 1; found = 1
+            }
+            if (in_fn) {
+                if (line ~ /^[[:space:]]*#/) next
+                if (line ~ /wait_for_job[[:space:]]*\(/) has_wait = 1
+            }
+        }
+        END {
+            if (!found) print FILENAME ": missing execute_in_service"
+            else if (!has_wait) print FILENAME ": execute_in_service does not call wait_for_job()"
+        }
+    ' "$pyf" 2>/dev/null)
+    [ -n "$res" ] && w61_exec_hits="${w61_exec_hits}${res}
+"
+done
+if [ -f clients/dart/sync/src/un.dart ]; then
+    res=$(awk '
+        BEGIN { in_fn = 0; found = 0; depth = 0; opened = 0; has_exit = 0; has_fail = 0 }
+        {
+            line = $0
+            if (line ~ /^[[:space:]]*(\/\/|\*|\/\*)/) next
+            if (!in_fn && line ~ /^[[:space:]]*Future<void>[[:space:]]+sessionExecuteCmd[[:space:]]*\(/) {
+                in_fn = 1; found = 1; depth = 0; opened = 0
+            }
+            if (in_fn) {
+                if (line ~ /exit_code/) has_exit = 1
+                if (line ~ /failed/ && line ~ /timeout/ && line ~ /cancelled/) has_fail = 1
+                tmp = line
+                o = gsub(/\{/, "{", tmp)
+                c = gsub(/\}/, "}", tmp)
+                depth += o - c
+                if (o > 0) opened = 1
+                if (opened && depth <= 0) in_fn = 0
+            }
+        }
+        END {
+            if (!found) print FILENAME ": missing sessionExecuteCmd"
+            else {
+                if (!has_exit) print FILENAME ": sessionExecuteCmd does not check exit_code"
+                if (!has_fail) print FILENAME ": sessionExecuteCmd does not check failed/timeout/cancelled status"
+            }
+        }
+    ' clients/dart/sync/src/un.dart 2>/dev/null)
+    [ -n "$res" ] && w61_exec_hits="${w61_exec_hits}${res}
+"
+fi
+if [ -f clients/nim/sync/src/un.nim ]; then
+    res=$(awk '
+        BEGIN { in_cs = 0; found_cs = 0; in_ex = 0; found_ex = 0; has_exit = 0; has_fail = 0 }
+        {
+            line = $0
+            if (line ~ /^[[:space:]]*#/) next
+            if (in_cs && line ~ /^proc[[:space:]]+/) { in_cs = 0; in_ex = 0 }
+            if (!in_cs && line ~ /^proc[[:space:]]+cmdSession[[:space:]]*\(/) {
+                in_cs = 1; found_cs = 1
+            }
+            if (in_cs) {
+                if (!in_ex && line ~ /^[[:space:]]*if[[:space:]]+execute[[:space:]]*!=[[:space:]]*""[[:space:]]*:/) {
+                    in_ex = 1; found_ex = 1
+                }
+                if (in_ex) {
+                    if (line ~ /jobExitCode/) has_exit = 1
+                    if (line ~ /jobFailedStatus/) has_fail = 1
+                    if (line ~ /^[[:space:]]*return([[:space:]]|$)/) in_ex = 0
+                }
+            }
+        }
+        END {
+            if (!found_cs || !found_ex) print FILENAME ": missing cmdSession execute block"
+            else {
+                if (!has_exit) print FILENAME ": cmdSession execute does not check jobExitCode"
+                if (!has_fail) print FILENAME ": cmdSession execute does not check jobFailedStatus"
+            }
+        }
+    ' clients/nim/sync/src/un.nim 2>/dev/null)
+    [ -n "$res" ] && w61_exec_hits="${w61_exec_hits}${res}
+"
+fi
+if [ -n "$w61_exec_hits" ]; then
+    echo "FAIL: session/service execute job_id polling or exit_code check missing (Wave 61-4)"
+    printf '%s' "$w61_exec_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 61-5: PowerShell must have zero unguarded $CmdArgs[$idx + 1] or $CmdArgs[$idx + 2].
+if [ -f clients/powershell/sync/src/un.ps1 ]; then
+    w61_ps_hits=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                line = L[i]
+                if (line ~ /^[[:space:]]*#/) continue
+                if (line ~ /\$CmdArgs\[\$idx[[:space:]]*\+[[:space:]]*1\]/) {
+                    ok = 0
+                    start = (i > 10 ? i - 10 : 1)
+                    for (j = start; j <= i; j++) {
+                        if (L[j] ~ /(-ge[[:space:]]*\$CmdArgs\.(Count|Length)|-lt[[:space:]]*\$CmdArgs\.Count)/) { ok = 1; break }
+                    }
+                    if (!ok) print FILENAME ":" i ": unguarded $CmdArgs[$idx + 1]: " line
+                }
+                if (line ~ /\$CmdArgs\[\$idx[[:space:]]*\+[[:space:]]*2\]/) {
+                    ok = 0
+                    start = (i > 10 ? i - 10 : 1)
+                    for (j = start; j <= i; j++) {
+                        if (L[j] ~ /(\(\$idx[[:space:]]*\+[[:space:]]*2\)|\$idx[[:space:]]*\+[[:space:]]*2)[[:space:]]*-ge[[:space:]]*\$CmdArgs\.(Count|Length)/) { ok = 1; break }
+                    }
+                    if (!ok) print FILENAME ":" i ": unguarded $CmdArgs[$idx + 2]: " line
+                }
+            }
+        }
+    ' clients/powershell/sync/src/un.ps1 2>/dev/null)
+    if [ -n "$w61_ps_hits" ]; then
+        echo "FAIL: PowerShell has unguarded \$CmdArgs[\$idx + 1|2] (Wave 61-5)"
+        printf '%s\n' "$w61_ps_hits" | sed 's/^/    /' | cut -c1-200
+        fail=1
+    fi
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

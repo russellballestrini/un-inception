@@ -1855,7 +1855,9 @@ Future<void> sessionUnboost(String id, String publicKey, String? secretKey) asyn
 
 Future<void> sessionExecuteCmd(String id, String command, String publicKey, String? secretKey) async {
   final payload = {'language': 'bash', 'code': command};
-  final result = await apiRequestCurl('/sessions/${validatePathSegment(id)}/execute', 'POST', jsonEncode(payload), publicKey, secretKey);
+  final result = await awaitServiceExecJob(
+      await apiRequestCurl('/sessions/${validatePathSegment(id)}/execute', 'POST', jsonEncode(payload), publicKey, secretKey),
+      publicKey, secretKey);
   final stdoutText = result['stdout'] as String?;
   final stderrText = result['stderr'] as String?;
   if (stdoutText != null && stdoutText.isNotEmpty) {
@@ -1863,6 +1865,16 @@ Future<void> sessionExecuteCmd(String id, String command, String publicKey, Stri
   }
   if (stderrText != null && stderrText.isNotEmpty) {
     stderr.write('$red$stderrText$reset');
+  }
+  final exitCode = result['exit_code'];
+  var rc = (exitCode is num) ? exitCode.toInt() : 0;
+  final status = result['status']?.toString();
+  if (rc == 0 && (status == 'failed' || status == 'timeout' || status == 'cancelled')) {
+    stderr.writeln('${red}Error: job $status$reset');
+    rc = 1;
+  }
+  if (rc != 0) {
+    exit(rc > 0 && rc < 256 ? rc : 1);
   }
 }
 

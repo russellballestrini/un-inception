@@ -292,6 +292,7 @@ data ServiceOpts = ServiceOpts
   , svcEnvs :: [(String, String)]
   , svcEnvFile :: Maybe String
   , svcDomains :: Maybe String
+  , svcDumpFile :: Maybe String
   }
 
 data ServiceAction = ServiceList | ServiceInfo String | ServiceLogs String | ServiceTail String
@@ -311,6 +312,7 @@ data SnapshotOpts = SnapshotOpts
   }
 
 data SnapshotAction = SnapshotList | SnapshotInfo String | SnapshotDelete String
+                    | SnapshotRestore String
                     | SnapshotLock String | SnapshotUnlock String
                     | SnapshotClone String
 
@@ -366,14 +368,22 @@ parseKey args = return $ parseKeyArgs args defaultKeyOpts
     parseKeyArgs (_:rest) opts = parseKeyArgs rest opts
 
 parseSnapshot :: [String] -> IO SnapshotOpts
-parseSnapshot args = return $ parseSnapshotArgs args defaultSnapshotOpts
+parseSnapshot args = case parseSnapshotArgs args defaultSnapshotOpts of
+  Right opts -> return opts
+  Left msg -> do
+    hPutStrLn stderr $ red ++ msg ++ reset
+    exitFailure
   where
     defaultSnapshotOpts = SnapshotOpts SnapshotList Nothing Nothing Nothing Nothing
-    parseSnapshotArgs [] opts = opts
+    parseSnapshotArgs :: [String] -> SnapshotOpts -> Either String SnapshotOpts
+    parseSnapshotArgs [] opts = Right opts
     parseSnapshotArgs ("--list":rest) opts = parseSnapshotArgs rest opts { snapAction = SnapshotList }
     parseSnapshotArgs ("-l":rest) opts = parseSnapshotArgs rest opts { snapAction = SnapshotList }
     parseSnapshotArgs ("--info":id:rest) opts = parseSnapshotArgs rest opts { snapAction = SnapshotInfo id }
     parseSnapshotArgs ("--delete":id:rest) opts = parseSnapshotArgs rest opts { snapAction = SnapshotDelete id }
+    parseSnapshotArgs ("--restore":id:rest) opts
+      | not (null id) && not ("-" `isPrefixOf` id) = parseSnapshotArgs rest opts { snapAction = SnapshotRestore id }
+    parseSnapshotArgs ("--restore":_) _ = Left "Error: --restore requires a snapshot ID"
     parseSnapshotArgs ("--lock":id:rest) opts = parseSnapshotArgs rest opts { snapAction = SnapshotLock id }
     parseSnapshotArgs ("--unlock":id:rest) opts = parseSnapshotArgs rest opts { snapAction = SnapshotUnlock id }
     parseSnapshotArgs ("--clone":id:rest) opts = parseSnapshotArgs rest opts { snapAction = SnapshotClone id }
@@ -462,7 +472,7 @@ parseService args = case parseServiceArgs args defaultServiceOpts of
     hPutStrLn stderr $ red ++ msg ++ reset
     exitFailure
   where
-    defaultServiceOpts = ServiceOpts ServiceCreate Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] Nothing Nothing False [] Nothing Nothing
+    defaultServiceOpts = ServiceOpts ServiceCreate Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] Nothing Nothing False [] Nothing Nothing Nothing
     parseServiceArgs :: [String] -> ServiceOpts -> Either String ServiceOpts
     parseServiceArgs [] opts = Right opts
     parseServiceArgs ("--list":rest) opts = parseServiceArgs rest opts { svcAction = ServiceList }
@@ -485,8 +495,12 @@ parseService args = case parseServiceArgs args defaultServiceOpts of
     parseServiceArgs ("--unfreeze-on-demand":id:"true":rest) opts = parseServiceArgs rest opts { svcAction = ServiceSetUnfreezeOnDemand id True }
     parseServiceArgs ("--unfreeze-on-demand":id:"false":rest) opts = parseServiceArgs rest opts { svcAction = ServiceSetUnfreezeOnDemand id False }
     parseServiceArgs ("--execute":id:"--command":cmd:rest) opts = parseServiceArgs rest opts { svcAction = ServiceExecute id cmd }
-    parseServiceArgs ("--dump-bootstrap":id:file:rest) opts = parseServiceArgs rest opts { svcAction = ServiceDumpBootstrap id (Just file) }
+    parseServiceArgs ("--dump-bootstrap":id:file:rest) opts
+      | not (null file) && not ("-" `isPrefixOf` file) = parseServiceArgs rest opts { svcAction = ServiceDumpBootstrap id (Just file) }
     parseServiceArgs ("--dump-bootstrap":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceDumpBootstrap id Nothing }
+    parseServiceArgs ("--dump-file":file:rest) opts
+      | not (null file) && not ("-" `isPrefixOf` file) = parseServiceArgs rest opts { svcDumpFile = Just file }
+    parseServiceArgs ("--dump-file":_) _ = Left "Error: --dump-file requires a file path"
     parseServiceArgs ("env":action:target:rest) opts = parseServiceArgs rest opts { svcAction = ServiceEnv action (Just target) }
     parseServiceArgs ("env":action:rest) opts = parseServiceArgs rest opts { svcAction = ServiceEnv action Nothing }
     parseServiceArgs ("--name":n:rest) opts = parseServiceArgs rest opts { svcName = Just n }
@@ -1393,6 +1407,8 @@ printHelp = do
   putStrLn "  --destroy ID         Destroy service"
   putStrLn "  --resize ID          Resize service (requires -v/--vcpu N)"
   putStrLn "  --unfreeze-on-demand ID true|false  Enable/disable auto-unfreeze on HTTP request"
+  putStrLn "  --dump-bootstrap ID [FILE]  Dump bootstrap script"
+  putStrLn "  --dump-file FILE     Save dumped bootstrap script to FILE (with --dump-bootstrap)"
   putStrLn ""
   putStrLn "Service env commands:"
   putStrLn "  env status ID        Check vault status"
@@ -1424,6 +1440,7 @@ printHelp = do
   putStrLn "  -l, --list           List all snapshots"
   putStrLn "  --info ID            Get snapshot details"
   putStrLn "  --delete ID          Delete a snapshot"
+  putStrLn "  --restore ID         Restore snapshot"
   putStrLn "  --clone ID           Clone snapshot to new session/service"
   putStrLn "  --type TYPE          Type for clone (session|service)"
   putStrLn "  --name NAME          Name for cloned instance"
@@ -1827,7 +1844,10 @@ serviceCommand opts = do
           Nothing -> extractJsonString resp "stdout"
       case bootstrapScript of
         Just script | not (null script) -> do
-          case maybeFile of
+          let targetFile = case maybeFile of
+                Just f -> Just f
+                Nothing -> svcDumpFile opts
+          case targetFile of
             Just file -> do
               -- Owner-only 0700, atomic and symlink-safe (no world-readable window)
               writePrivateFileMode file script 0o700
@@ -2648,6 +2668,11 @@ snapshotCommand opts = do
         SudoError msg -> do
           hPutStrLn stderr $ red ++ "Error: " ++ msg ++ reset
           exitFailure
+    SnapshotRestore sid -> do
+      hPutStrLn stderr $ "Restoring from snapshot " ++ sid ++ "..."
+      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/snapshots/") ++ validateResourceId sid ++ "/restore") "{}"
+      putStrLn $ green ++ "Snapshot restored: " ++ sid ++ reset
+      putStrLn stdout
     SnapshotLock sid -> do
       (_, _, _) <- curlPost apiKey ((apiBase ++ "/snapshots/") ++ validateResourceId sid ++ "/lock") "{}"
       putStrLn $ green ++ "Snapshot locked: " ++ sid ++ reset

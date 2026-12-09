@@ -2666,15 +2666,18 @@ fun unwrapJobResult(job: Map<String, Any>): Map<String, Any> {
     return merged
 }
 
+const val DEFAULT_JOB_TIMEOUT_MS = 600_000L
+
 /**
  * Wait for job completion with polling.
  */
-fun waitJob(jobId: String, publicKey: String? = null, secretKey: String? = null, timeoutMs: Long = 0): Map<String, Any> {
+fun waitJob(jobId: String, publicKey: String? = null, secretKey: String? = null, timeoutMs: Long = DEFAULT_JOB_TIMEOUT_MS): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) {
         Pair(publicKey, secretKey)
     } else {
         getApiKeys(null)
     }
+    val effectiveTimeoutMs = if (timeoutMs > 0) timeoutMs else DEFAULT_JOB_TIMEOUT_MS
     val pollDelays = intArrayOf(300, 450, 700, 900, 650, 1600, 2000)
     val terminalStates = setOf("completed", "failed", "timeout", "cancelled")
     val startTime = System.currentTimeMillis()
@@ -2685,7 +2688,7 @@ fun waitJob(jobId: String, publicKey: String? = null, secretKey: String? = null,
         Thread.sleep(pollDelays[delayIdx].toLong())
         pollCount++
 
-        if (timeoutMs > 0 && System.currentTimeMillis() - startTime > timeoutMs) {
+        if (System.currentTimeMillis() - startTime > effectiveTimeoutMs) {
             throw RuntimeException("Timeout waiting for job $jobId")
         }
 
@@ -2791,7 +2794,7 @@ fun sessionUnboost(sessionId: String, publicKey: String? = null, secretKey: Stri
 
 fun sessionExecute(sessionId: String, command: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/sessions/${pathSeg(sessionId)}/execute", "POST", mapOf("language" to "bash", "code" to command), pk, sk)
+    return awaitServiceExecJob(apiRequest("/sessions/${pathSeg(sessionId)}/execute", "POST", mapOf("language" to "bash", "code" to command), pk, sk), pk, sk)
 }
 
 // Service functions

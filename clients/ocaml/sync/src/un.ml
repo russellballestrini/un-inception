@@ -3097,7 +3097,8 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
           Printf.fprintf stderr "%sError: Failed to fetch bootstrap (service not running or no bootstrap file)%s\n" red reset;
           exit 1
         | script ->
-          (match service_type with
+          let dump_target = match bootstrap_file with Some _ as f -> f | None -> service_type in
+          (match dump_target with
            | Some file ->
              (try write_private_file ~mode:0o700 file script
               with Sys_error msg | Failure msg ->
@@ -3878,7 +3879,7 @@ let main () =
     Printf.printf "  --account N    Use accounts.csv row N (bypasses env vars)\n";
     Printf.printf "  --os OS        Target OS: linux (default) or freebsd (execute, session, service)\n\n";
     Printf.printf "Session options: --list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --snapshot ID\n";
-    Printf.printf "Service options: --list, --info ID, --logs ID, --tail ID, --name, --ports, --domains, --bootstrap, --bootstrap-file, -e KEY=VALUE, --env-file FILE\n";
+    Printf.printf "Service options: --list, --info ID, --logs ID, --tail ID, --name, --ports, --domains, --bootstrap, --bootstrap-file, --dump-bootstrap ID [FILE], --dump-file FILE, -e KEY=VALUE, --env-file FILE\n";
     Printf.printf "Service env commands: status, set, export, delete\n";
     Printf.printf "Image options: --list, --owned, --shared, --public, --info ID, --delete ID,\n";
     Printf.printf "               --lock ID, --unlock ID, --publish ID --source-type TYPE,\n";
@@ -3999,8 +4000,15 @@ let main () =
         Printf.fprintf stderr "Error: --vcpu requires a value (1-8)\n";
         exit 1
       | "--execute" :: id :: "--command" :: cmd :: rest -> parse_service "execute" (Some id) ports (Some cmd) bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
-      | "--dump-bootstrap" :: id :: file :: rest -> parse_service "dump_bootstrap" (Some id) ports bootstrap (Some file) service_type network vcpu unfreeze_on_demand env_file rest
-      | "--dump-bootstrap" :: id :: rest -> parse_service "dump_bootstrap" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--dump-bootstrap" :: id :: file :: rest when String.length file > 0 && file.[0] <> '-' ->
+        parse_service "dump_bootstrap" (Some id) ports bootstrap (Some file) service_type network vcpu unfreeze_on_demand env_file rest
+      | "--dump-bootstrap" :: id :: rest ->
+        parse_service "dump_bootstrap" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--dump-file" :: file :: rest when String.length file > 0 && file.[0] <> '-' ->
+        parse_service action name ports bootstrap (Some file) service_type network vcpu unfreeze_on_demand env_file rest
+      | "--dump-file" :: _ ->
+        Printf.fprintf stderr "Error: --dump-file requires a file path\n";
+        exit 1
       | "--name" :: n :: rest -> parse_service "create" (Some n) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--ports" :: p :: rest -> parse_service action name (Some p) bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--bootstrap" :: b :: rest -> parse_service action name ports (Some b) bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest

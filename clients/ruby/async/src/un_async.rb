@@ -1130,7 +1130,19 @@ module UnAsync
       Future.new do
         sid = validate_path_segment(session_id, 'session_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('POST', "/sessions/#{sid}/execute", pk, sk, { language: 'bash', code: command })
+        response = make_request_sync('POST', "/sessions/#{sid}/execute", pk, sk, { language: 'bash', code: command })
+
+        job_id = response.is_a?(Hash) ? response['job_id'] : nil
+        status = response.is_a?(Hash) ? response['status'] : nil
+        if job_id && !job_id.to_s.empty? &&
+           ((!response.key?('stdout') && !response.key?('output') &&
+             !%w[completed failed timeout cancelled].include?(status)) ||
+            %w[pending running queued].include?(status))
+          validate_path_segment(job_id, 'job_id')
+          wait_for_job_sync(job_id, pk, sk)
+        else
+          response
+        end
       end
     end
 
@@ -3960,6 +3972,7 @@ module UnAsync
       snapshot_opts = {
         list: false,
         info: nil,
+        restore: nil,
         delete: nil,
         lock: nil,
         unlock: nil,
@@ -3979,6 +3992,9 @@ module UnAsync
       end
       parser.on('--info ID', 'Get snapshot details') do |v|
         snapshot_opts[:info] = v
+      end
+      parser.on('--restore ID', 'Restore snapshot') do |v|
+        snapshot_opts[:restore] = v
       end
       parser.on('--delete ID', 'Delete snapshot') do |v|
         snapshot_opts[:delete] = v
@@ -4022,6 +4038,10 @@ module UnAsync
           $stderr.puts "Error: Snapshot not found: #{snapshot_opts[:info]}"
           exit(EXIT_ERROR)
         end
+      elsif snapshot_opts[:restore]
+        result = restore_snapshot(snapshot_opts[:restore], **creds).value
+        puts "Snapshot #{snapshot_opts[:restore]} restored"
+        puts JSON.pretty_generate(result) if result.is_a?(Hash) && !result.empty?
       elsif snapshot_opts[:delete]
         delete_snapshot(snapshot_opts[:delete], **creds).value
         puts "Snapshot #{snapshot_opts[:delete]} deleted"
@@ -4093,6 +4113,7 @@ module UnAsync
         Options:
           -l, --list             List all snapshots
           --info ID              Get snapshot details
+          --restore ID           Restore snapshot
           --delete ID            Delete snapshot
           --lock ID              Prevent deletion
           --unlock ID            Allow deletion

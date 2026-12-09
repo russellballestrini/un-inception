@@ -2040,7 +2040,20 @@ public class Un {
         // POST /sessions/:id/execute requires language + code (legacy "command" is rejected)
         data.put("language", "bash");
         data.put("code", command);
-        return makeRequest("POST", "/sessions/" + sid + "/execute", creds[0], creds[1], data);
+        Map<String, Object> response = makeRequest("POST", "/sessions/" + sid + "/execute", creds[0], creds[1], data);
+        // POST /sessions/:id/execute answers 202 {"job_id", "status": "pending"};
+        // poll our job to a terminal status so callers receive real output.
+        Object jobIdObj = response.get("job_id");
+        Object statusObj = response.get("status");
+        String status = statusObj instanceof String ? (String) statusObj : "";
+        boolean hasOutput = response.get("stdout") != null || response.get("output") != null;
+        boolean isPending = "pending".equals(status) || "running".equals(status) || "queued".equals(status);
+        if (jobIdObj instanceof String && !((String) jobIdObj).isEmpty() && (!hasOutput || isPending)) {
+            String jobId = (String) jobIdObj;
+            validatePathSegment(jobId, "jobId");
+            return waitForJob(jobId, creds[0], creds[1], DEFAULT_JOB_TIMEOUT_MS);
+        }
+        return response;
     }
 
     // ========================================================================
@@ -4617,6 +4630,7 @@ public class Un {
         System.out.println("  --delete ID           Delete snapshot");
         System.out.println("  --lock ID             Prevent deletion");
         System.out.println("  --unlock ID           Allow deletion");
+        System.out.println("  --restore ID          Restore snapshot");
         System.out.println("  --clone ID            Clone snapshot");
         System.out.println();
         System.out.println("Image Options:");
@@ -5790,6 +5804,7 @@ public class Un {
         String deleteId = null;
         String lockId = null;
         String unlockId = null;
+        String restoreId = null;
         String cloneId = null;
         String cloneName = null;
         String cloneType = null;
@@ -5829,6 +5844,21 @@ public class Un {
                     System.exit(2);
                 }
                 unlockId = args.get(++i);
+                i++;
+            } else if (arg.equals("--restore")) {
+                if (i + 1 >= args.size() || args.get(i + 1).isEmpty() || args.get(i + 1).startsWith("-")) {
+                    System.err.println("Error: --restore requires an ID");
+                    System.exit(2);
+                }
+                restoreId = args.get(++i);
+                i++;
+            } else if (arg.startsWith("--restore=")) {
+                String val = arg.substring("--restore=".length());
+                if (val.isEmpty()) {
+                    System.err.println("Error: --restore requires an ID");
+                    System.exit(2);
+                }
+                restoreId = val;
                 i++;
             } else if (arg.equals("--clone")) {
                 if (i + 1 >= args.size()) {
@@ -5894,12 +5924,16 @@ public class Un {
         } else if (unlockId != null) {
             unlockSnapshot(unlockId, publicKey, secretKey);
             System.out.println("Snapshot unlocked: " + unlockId);
+        } else if (restoreId != null) {
+            Map<String, Object> result = restoreSnapshot(restoreId, publicKey, secretKey);
+            System.out.println("Snapshot restored: " + restoreId);
+            printMap(result);
         } else if (cloneId != null) {
             Map<String, Object> result = cloneSnapshot(cloneId, cloneType, cloneName, clonePorts, cloneShell, publicKey, secretKey);
             System.out.println("Snapshot cloned:");
             printMap(result);
         } else {
-            System.err.println("Error: No snapshot action specified. Use --list, --info, --delete, etc.");
+            System.err.println("Error: No snapshot action specified. Use --list, --info, --delete, --restore, etc.");
             System.exit(2);
         }
     }

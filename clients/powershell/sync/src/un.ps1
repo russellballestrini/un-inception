@@ -855,10 +855,18 @@ function Invoke-Execute {
 function Invoke-LiveSnapshot {
     param($CmdArgs, [string]$Kind)
     $idx = [array]::IndexOf($CmdArgs, "--snapshot")
+    if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1]) {
+        Write-Error "Error: --snapshot requires an ID"
+        exit 1
+    }
     $targetId = $CmdArgs[$idx + 1]
     $payload = @{ "hot" = [bool]($CmdArgs -contains "--hot") }
     if ($CmdArgs -contains "--snapshot-name") {
         $nIdx = [array]::IndexOf($CmdArgs, "--snapshot-name")
+        if ($nIdx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$nIdx + 1]) {
+            Write-Error "Error: --snapshot-name requires a name"
+            exit 1
+        }
         $payload["name"] = $CmdArgs[$nIdx + 1]
     }
     $body = $payload | ConvertTo-Json -Compress
@@ -878,6 +886,10 @@ function Invoke-Session {
 
     if ($CmdArgs -contains "--kill") {
         $idx = [array]::IndexOf($CmdArgs, "--kill")
+        if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1]) {
+            Write-Error "Error: --kill requires a session ID"
+            exit 1
+        }
         $sessionId = $CmdArgs[$idx + 1]
         Invoke-Api -Endpoint "/sessions/$(Assert-PathId $sessionId)" -Method "DELETE"
         Write-Host "`e[32mSession terminated: $sessionId`e[0m"
@@ -960,6 +972,10 @@ function Invoke-Session {
     $shell = "bash"
     if ($CmdArgs -contains "--shell" -or $CmdArgs -contains "-s") {
         $idx = if ($CmdArgs -contains "--shell") { [array]::IndexOf($CmdArgs, "--shell") } else { [array]::IndexOf($CmdArgs, "-s") }
+        if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1]) {
+            Write-Error "Error: --shell requires a shell name"
+            exit 1
+        }
         $shell = $CmdArgs[$idx + 1]
     }
 
@@ -2168,6 +2184,10 @@ function Invoke-Service {
 
     if ($CmdArgs -contains "--resize") {
         $idx = [array]::IndexOf($CmdArgs, "--resize")
+        if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1]) {
+            Write-Error "Error: --resize requires a service ID"
+            exit 1
+        }
         $serviceId = $CmdArgs[$idx + 1]
 
         # Get vcpu value from --vcpu or -v
@@ -2200,6 +2220,10 @@ function Invoke-Service {
 
     if ($CmdArgs -contains "--set-unfreeze-on-demand") {
         $idx = [array]::IndexOf($CmdArgs, "--set-unfreeze-on-demand")
+        if (($idx + 2) -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1] -or -not $CmdArgs[$idx + 2]) {
+            Write-Error "Error: --set-unfreeze-on-demand requires ID and true/false"
+            exit 1
+        }
         $serviceId = $CmdArgs[$idx + 1]
         $enabled = $CmdArgs[$idx + 2]
 
@@ -2220,6 +2244,10 @@ function Invoke-Service {
 
     if ($CmdArgs -contains "--dump-bootstrap") {
         $idx = [array]::IndexOf($CmdArgs, "--dump-bootstrap")
+        if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1]) {
+            Write-Error "Error: --dump-bootstrap requires a service ID"
+            exit 1
+        }
         $serviceId = $CmdArgs[$idx + 1]
         Write-Host "Fetching bootstrap script from $serviceId..." -ForegroundColor Yellow
 
@@ -2259,12 +2287,20 @@ function Invoke-Service {
     # Create service
     if ($CmdArgs -contains "--name") {
         $idx = [array]::IndexOf($CmdArgs, "--name")
+        if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1]) {
+            Write-Error "Error: --name requires a service name"
+            exit 1
+        }
         $name = $CmdArgs[$idx + 1]
 
         $payload = Add-TargetOs -Payload @{ name = $name }
 
         if ($CmdArgs -contains "--ports") {
             $pIdx = [array]::IndexOf($CmdArgs, "--ports")
+            if ($pIdx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$pIdx + 1]) {
+                Write-Error "Error: --ports requires a port list"
+                exit 1
+            }
             # @(...) so a single port still serializes as a JSON array ([8080])
             $ports = ConvertTo-PortList $CmdArgs[$pIdx + 1]
             $payload["ports"] = @($ports)
@@ -2272,11 +2308,19 @@ function Invoke-Service {
 
         if ($CmdArgs -contains "--bootstrap") {
             $bIdx = [array]::IndexOf($CmdArgs, "--bootstrap")
+            if ($bIdx + 1 -ge $CmdArgs.Count) {
+                Write-Error "Error: --bootstrap requires a command"
+                exit 1
+            }
             $payload["bootstrap"] = $CmdArgs[$bIdx + 1]
         }
 
         if ($CmdArgs -contains "--bootstrap-file") {
             $bfIdx = [array]::IndexOf($CmdArgs, "--bootstrap-file")
+            if ($bfIdx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$bfIdx + 1]) {
+                Write-Error "Error: --bootstrap-file requires a path"
+                exit 1
+            }
             $bootstrapFile = $CmdArgs[$bfIdx + 1]
             if (Test-Path $bootstrapFile) {
                 $payload["bootstrap_content"] = Get-Content -Raw $bootstrapFile
@@ -2288,6 +2332,10 @@ function Invoke-Service {
 
         if ($CmdArgs -contains "--type") {
             $tIdx = [array]::IndexOf($CmdArgs, "--type")
+            if ($tIdx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$tIdx + 1]) {
+                Write-Error "Error: --type requires a service type"
+                exit 1
+            }
             $payload["service_type"] = $CmdArgs[$tIdx + 1]
         }
 
@@ -2297,6 +2345,10 @@ function Invoke-Service {
 
         if ($CmdArgs -contains "--domains") {
             $dIdx = [array]::IndexOf($CmdArgs, "--domains")
+            if ($dIdx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$dIdx + 1]) {
+                Write-Error "Error: --domains requires a comma-separated list"
+                exit 1
+            }
             $domains = @("$($CmdArgs[$dIdx + 1])" -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ })
             if ($domains.Count -gt 0) {
                 # @(...) so a single domain still serializes as a JSON array

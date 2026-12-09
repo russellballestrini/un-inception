@@ -48,6 +48,7 @@ except ImportError:
 API_BASE = (os.environ.get("UNSANDBOX_API_URL") or "https://api.unsandbox.com").rstrip("/")
 POLL_DELAYS_MS = [300, 450, 700, 900, 650, 1600, 2000]
 LANGUAGES_CACHE_TTL = 3600  # 1 hour
+DEFAULT_JOB_TIMEOUT = 600.0
 
 
 class CredentialsError(Exception):
@@ -1042,7 +1043,7 @@ async def wait_for_job(
     job_id: str,
     public_key: Optional[str] = None,
     secret_key: Optional[str] = None,
-    timeout: Optional[float] = None,
+    timeout: Optional[float] = DEFAULT_JOB_TIMEOUT,
 ) -> Dict[str, Any]:
     """
     Wait for job completion with exponential backoff polling.
@@ -1054,7 +1055,7 @@ async def wait_for_job(
         job_id: Job ID from execute_async()
         public_key: Optional API key
         secret_key: Optional API secret
-        timeout: Optional maximum wait time in seconds (None = wait indefinitely)
+        timeout: Maximum wait time in seconds (default: DEFAULT_JOB_TIMEOUT; None or <= 0 uses DEFAULT_JOB_TIMEOUT)
 
     Returns:
         Final job result when status is terminal (completed, failed, timeout, cancelled)
@@ -1066,6 +1067,8 @@ async def wait_for_job(
         TimeoutError: If timeout is exceeded before job completes
         RateLimitedError: HTTP 429 persisted past WAIT_JOB_MAX_429_RETRIES retries (.job_id set)
     """
+    if timeout is None or timeout <= 0:
+        timeout = DEFAULT_JOB_TIMEOUT
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     poll_count = 0
     rate_limited = 0  # consecutive HTTP 429 responses
@@ -1764,7 +1767,7 @@ async def shell_session(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request(
+    response = await _make_request(
         "POST",
         f"/sessions/{_validate_path_segment(session_id, 'session_id')}/execute",
         public_key,
@@ -1773,6 +1776,26 @@ async def shell_session(
         # {"command"} body is rejected with HTTP 400.
         {"language": "bash", "code": command},
     )
+    if isinstance(response, dict):
+        job_id = response.get("job_id")
+        status = response.get("status")
+        terminal = ("completed", "failed", "timeout", "cancelled")
+        if job_id and (
+            ("stdout" not in response and "output" not in response and status not in terminal)
+            or status in ("pending", "running", "queued")
+        ):
+            _validate_path_segment(job_id, "job_id")
+            response = await wait_for_job(job_id, public_key, secret_key)
+            if isinstance(response, dict):
+                nested = response.get("result")
+                if "stdout" not in response and "output" not in response and isinstance(nested, dict):
+                    response = {
+                        **response,
+                        **nested,
+                        "status": response.get("status"),
+                        "job_id": response.get("job_id", job_id),
+                    }
+    return response
 
 
 # =============================================================================
@@ -2383,13 +2406,33 @@ async def execute_in_service(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request(
+    response = await _make_request(
         "POST",
         f"/services/{_validate_path_segment(service_id, 'service_id')}/execute",
         public_key,
         secret_key,
         {"command": command, "timeout": timeout},
     )
+    if isinstance(response, dict):
+        job_id = response.get("job_id")
+        status = response.get("status")
+        terminal = ("completed", "failed", "timeout", "cancelled")
+        if job_id and (
+            ("stdout" not in response and "output" not in response and status not in terminal)
+            or status in ("pending", "running", "queued")
+        ):
+            _validate_path_segment(job_id, "job_id")
+            response = await wait_for_job(job_id, public_key, secret_key)
+            if isinstance(response, dict):
+                nested = response.get("result")
+                if "stdout" not in response and "output" not in response and isinstance(nested, dict):
+                    response = {
+                        **response,
+                        **nested,
+                        "status": response.get("status"),
+                        "job_id": response.get("job_id", job_id),
+                    }
+    return response
 
 
 async def resize_service(
@@ -4069,6 +4112,8 @@ Examples:
                                 help="List all snapshots")
     snapshot_group.add_argument("--info", metavar="ID",
                                 help="Get snapshot details")
+    snapshot_group.add_argument("--restore", metavar="ID",
+                                help="Restore snapshot")
     snapshot_group.add_argument("--delete", metavar="ID",
                                 help="Delete snapshot")
     snapshot_group.add_argument("--lock", metavar="ID",
@@ -4619,8 +4664,12 @@ async def _handle_service_command(args, public_key: str, secret_key: str):
     elif args.execute:
         service_id, command = args.execute
         result = await execute_in_service(service_id, command, public_key=public_key, secret_key=secret_key)
-        # Handle async result
-        if result.get("job_id"):
+        # Handle async result if not already polled
+        status = result.get("status") if isinstance(result, dict) else None
+        if isinstance(result, dict) and result.get("job_id") and (
+            ("stdout" not in result and "output" not in result and status not in ("completed", "failed", "timeout", "cancelled"))
+            or status in ("pending", "running", "queued")
+        ):
             exec_result = await wait_for_job(result["job_id"], public_key, secret_key)
         else:
             exec_result = result
@@ -4803,6 +4852,11 @@ async def _handle_snapshot_command(args, public_key: str, secret_key: str):
         else:
             print(f"Error: Snapshot {args.info} not found", file=sys.stderr)
             sys.exit(1)
+    elif args.restore:
+        result = await restore_snapshot(args.restore, public_key, secret_key)
+        print(f"Snapshot {args.restore} restored")
+        if result:
+            print(json.dumps(result, indent=2))
     elif args.delete:
         result = await delete_snapshot(args.delete, public_key, secret_key)
         print(f"Snapshot {args.delete} deleted")

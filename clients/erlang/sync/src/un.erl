@@ -1203,7 +1203,8 @@ dispatch([]) ->
     io:format("  --account N    Use accounts.csv row N (bypasses env vars)~n"),
     io:format("  --os OS        Target OS: linux (default) or freebsd (execute, session, service)~n"),
     io:format("Session options: --list, --kill ID, --freeze ID, --unfreeze ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --snapshot ID, --restore ID~n"),
-    io:format("Service options: --list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID, --lock ID, --unlock ID, --name NAME~n"),
+    io:format("Service options: --list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID, --lock ID, --unlock ID, --dump-bootstrap ID [FILE], --dump-file FILE, --name NAME~n"),
+    io:format("Snapshot options: --list, --info ID, --delete ID, --restore ID, --lock ID, --unlock ID, --clone ID --type TYPE~n"),
     halt(1);
 
 dispatch(["session" | Rest]) ->
@@ -1816,26 +1817,48 @@ service_command(["--execute", ServiceId, "--command", Command | _]) ->
         _ -> halt(1)
     end;
 
-service_command(["--dump-bootstrap", ServiceId, File | _]) ->
-    ApiKey = get_api_key(),
-    io:format(standard_error, "Fetching bootstrap script from ~s...~n", [ServiceId]),
-    Json = "{\"command\":\"cat /tmp/bootstrap.sh\"}",
-    TmpFile = write_temp_file(Json),
-    Response = curl_post(ApiKey, "/services/" ++ rid(ServiceId) ++ "/execute", TmpFile),
-    file:delete(TmpFile),
-    case maps:get(stdout, cli_service_execute_result(Response)) of
+service_command(["--dump-bootstrap", ServiceId, "--dump-file", File | _]) ->
+    case File of
         "" ->
-            io:format(standard_error, "\033[31mError: Failed to fetch bootstrap (service not running or no bootstrap file)\033[0m~n", []),
+            io:format(standard_error, "\033[31mError: --dump-file requires a file path\033[0m~n", []),
             halt(1);
-        Script ->
-            case write_private_atomic(File, Script, 8#700) of
-                ok ->
-                    io:format("Bootstrap saved to ~s~n", [File]);
-                {error, Why} ->
-                    io:format(standard_error, "\033[31mError: cannot write ~s: ~p\033[0m~n", [File, Why]),
-                    halt(1)
-            end
+        [$- | _] ->
+            io:format(standard_error, "\033[31mError: --dump-file requires a file path\033[0m~n", []),
+            halt(1);
+        _ ->
+            dump_bootstrap_to_file(ServiceId, File)
     end;
+
+service_command(["--dump-bootstrap", _ServiceId, "--dump-file"]) ->
+    io:format(standard_error, "\033[31mError: --dump-file requires a file path\033[0m~n", []),
+    halt(1);
+
+service_command(["--dump-file", File, "--dump-bootstrap", ServiceId | _]) ->
+    case File of
+        "" ->
+            io:format(standard_error, "\033[31mError: --dump-file requires a file path\033[0m~n", []),
+            halt(1);
+        [$- | _] ->
+            io:format(standard_error, "\033[31mError: --dump-file requires a file path\033[0m~n", []),
+            halt(1);
+        _ ->
+            dump_bootstrap_to_file(ServiceId, File)
+    end;
+
+service_command(["--dump-file"]) ->
+    io:format(standard_error, "\033[31mError: --dump-file requires a file path\033[0m~n", []),
+    halt(1);
+
+service_command(["--dump-file", [$- | _] | _]) ->
+    io:format(standard_error, "\033[31mError: --dump-file requires a file path\033[0m~n", []),
+    halt(1);
+
+service_command(["--dump-file", _ | _]) ->
+    io:format(standard_error, "\033[31mError: --dump-file requires --dump-bootstrap ID\033[0m~n", []),
+    halt(1);
+
+service_command(["--dump-bootstrap", ServiceId, File | _]) ->
+    dump_bootstrap_to_file(ServiceId, File);
 
 service_command(["--dump-bootstrap", ServiceId | _]) ->
     ApiKey = get_api_key(),
@@ -2006,6 +2029,27 @@ service_command(Args) ->
     end.
 
 %% Snapshot command
+dump_bootstrap_to_file(ServiceId, File) ->
+    ApiKey = get_api_key(),
+    io:format(standard_error, "Fetching bootstrap script from ~s...~n", [ServiceId]),
+    Json = "{\"command\":\"cat /tmp/bootstrap.sh\"}",
+    TmpFile = write_temp_file(Json),
+    Response = curl_post(ApiKey, "/services/" ++ rid(ServiceId) ++ "/execute", TmpFile),
+    file:delete(TmpFile),
+    case maps:get(stdout, cli_service_execute_result(Response)) of
+        "" ->
+            io:format(standard_error, "\033[31mError: Failed to fetch bootstrap (service not running or no bootstrap file)\033[0m~n", []),
+            halt(1);
+        Script ->
+            case write_private_atomic(File, Script, 8#700) of
+                ok ->
+                    io:format("Bootstrap saved to ~s~n", [File]);
+                {error, Why} ->
+                    io:format(standard_error, "\033[31mError: cannot write ~s: ~p\033[0m~n", [File, Why]),
+                    halt(1)
+            end
+    end.
+
 snapshot_command(["--list" | _]) ->
     snapshot_command(["-l"]);
 snapshot_command(["-l" | _]) ->
@@ -2053,6 +2097,27 @@ snapshot_command(["--unlock", SnapshotId | _]) ->
             halt(1)
     end;
 
+snapshot_command(["--restore", SnapshotId | _]) ->
+    case SnapshotId of
+        "" ->
+            io:format(standard_error, "\033[31mError: --restore requires snapshot ID\033[0m~n", []),
+            halt(1);
+        [$- | _] ->
+            io:format(standard_error, "\033[31mError: --restore requires snapshot ID\033[0m~n", []),
+            halt(1);
+        _ ->
+            ApiKey = get_api_key(),
+            TmpFile = write_temp_file("{}"),
+            Response = curl_post(ApiKey, "/snapshots/" ++ rid(SnapshotId) ++ "/restore", TmpFile),
+            file:delete(TmpFile),
+            io:format("\033[32mSnapshot restored: ~s\033[0m~n", [SnapshotId]),
+            io:format("~s~n", [Response])
+    end;
+
+snapshot_command(["--restore"]) ->
+    io:format(standard_error, "\033[31mError: --restore requires snapshot ID\033[0m~n", []),
+    halt(1);
+
 snapshot_command(["--clone", SnapshotId | Rest]) ->
     ApiKey = get_api_key(),
     Type = get_clone_type(Rest),
@@ -2067,7 +2132,7 @@ snapshot_command(["--clone", SnapshotId | Rest]) ->
     io:format("~s~n", [Response]);
 
 snapshot_command(_) ->
-    io:format(standard_error, "Error: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, or --clone ID --type TYPE~n", []),
+    io:format(standard_error, "Error: Use --list, --info ID, --delete ID, --restore ID, --lock ID, --unlock ID, or --clone ID --type TYPE~n", []),
     halt(1).
 
 get_clone_type([]) -> undefined;

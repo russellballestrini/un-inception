@@ -1224,7 +1224,22 @@ class UnsandboxAsync {
     ): PromiseInterface {
         $sid = self::validatePathSegment($sessionId, 'sessionId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/sessions/{$sid}/execute", $publicKey, $secretKey, ['language' => 'bash', 'code' => $command]);
+        return $this->makeRequest('POST', "/sessions/{$sid}/execute", $publicKey, $secretKey, ['language' => 'bash', 'code' => $command])->then(
+            function (array $response) use ($publicKey, $secretKey) {
+                // If we got a job_id without inline output (or non-terminal status), poll until completion
+                $jobId = $response['job_id'] ?? null;
+                $status = $response['status'] ?? null;
+                $terminal = in_array($status, ['completed', 'failed', 'timeout', 'cancelled'], true);
+                if ($jobId && (
+                    (!array_key_exists('stdout', $response) && !array_key_exists('output', $response) && !$terminal)
+                    || in_array($status, ['pending', 'running', 'queued'], true)
+                )) {
+                    self::validatePathSegment((string)$jobId, 'jobId');
+                    return $this->waitForJob((string)$jobId, $publicKey, $secretKey);
+                }
+                return $response;
+            }
+        );
     }
 
     // =========================================================================
@@ -4228,6 +4243,15 @@ HELP;
             exit(4);
         }
 
+        if ($snapshotOpts['restore']) {
+            $result = $this->restoreSnapshot($snapshotOpts['restore'])->wait();
+            echo "Snapshot restored: " . $snapshotOpts['restore'] . "\n";
+            if (!empty($result)) {
+                echo json_encode($result, JSON_PRETTY_PRINT) . "\n";
+            }
+            return;
+        }
+
         if ($snapshotOpts['delete']) {
             if (!$opts['yes']) {
                 fwrite(STDERR, "Warning: This will permanently delete the snapshot. Use -y to confirm.\n");
@@ -4268,7 +4292,7 @@ HELP;
             return;
         }
 
-        $this->cliError("No action specified for snapshot command. Use --list, --info, --delete, --clone, etc.");
+        $this->cliError("No action specified for snapshot command. Use --list, --info, --restore, --delete, --clone, etc.");
         exit(2);
     }
 
@@ -4282,6 +4306,7 @@ HELP;
         $opts = [
             'list' => false,
             'info' => null,
+            'restore' => null,
             'delete' => null,
             'lock' => null,
             'unlock' => null,
@@ -4301,6 +4326,13 @@ HELP;
             } elseif ($arg === '--info') {
                 $i++;
                 $opts['info'] = $args[$i] ?? null;
+            } elseif ($arg === '--restore') {
+                $i++;
+                if ($i >= count($args) || $args[$i] === '' || $args[$i][0] === '-') {
+                    $this->cliError('--restore requires a snapshot ID');
+                    exit(1);
+                }
+                $opts['restore'] = $args[$i];
             } elseif ($arg === '--delete') {
                 $i++;
                 $opts['delete'] = $args[$i] ?? null;
@@ -5255,6 +5287,7 @@ SERVICE ENV SUBCOMMAND:
 SNAPSHOT OPTIONS:
     --list, -l              List all snapshots
     --info ID               Get snapshot details
+    --restore ID            Restore snapshot
     --delete ID             Delete snapshot (requires -y)
     --lock ID               Prevent snapshot deletion
     --unlock ID             Allow snapshot deletion

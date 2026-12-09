@@ -1087,33 +1087,18 @@ proc cmdSession(list: bool, kill, info, freeze, unfreeze, boost, unboost, execut
     let path = fmt"/sessions/{pathId(execute)}/execute"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
     let cmd = fmt"""curl -s -X POST {apiUrl("/sessions/" & pathId(execute) & "/execute")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
-    let result = execCurlBody(cmd, json)
-
-    let stdoutStart = result.find("\"stdout\":\"")
-    if stdoutStart >= 0:
-      let start = stdoutStart + 10
-      var endPos = start
-      while endPos < result.len:
-        if result[endPos] == '"' and (endPos == 0 or result[endPos-1] != '\\'):
-          break
-        inc endPos
-      if endPos > start:
-        var output = result[start..<endPos]
-        output = output.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t").replace("\\\"", "\"").replace("\\\\", "\\")
-        stdout.write(output)
-
-    let stderrStart = result.find("\"stderr\":\"")
-    if stderrStart >= 0:
-      let start = stderrStart + 10
-      var endPos = start
-      while endPos < result.len:
-        if result[endPos] == '"' and (endPos == 0 or result[endPos-1] != '\\'):
-          break
-        inc endPos
-      if endPos > start:
-        var errout = result[start..<endPos]
-        errout = errout.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t").replace("\\\"", "\"").replace("\\\\", "\\")
-        stderr.write(errout)
+    let response = execCurlBody(cmd, json)
+    let res = resolveServiceExec(response, publicKey, secretKey, "session execute")
+    stdout.write(jobOutStr(res, "stdout"))
+    stderr.write(jobOutStr(res, "stderr"))
+    var exitCode = jobExitCode(res)
+    let failedStatus = jobFailedStatus(res)
+    if exitCode == 0 and failedStatus != "":
+      stderr.writeLine(RED & "Error: job " & failedStatus & RESET)
+      exitCode = 1
+    let finalCode = if exitCode == 0: 0 elif exitCode >= 1 and exitCode <= 255: exitCode else: 1
+    if finalCode != 0:
+      quit(finalCode)
     return
 
   let shellName = if shell != "": shell else: "bash"

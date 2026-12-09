@@ -501,12 +501,13 @@ pub struct Snapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RestoreResult {
     /// New session or service ID
+    #[serde(default, alias = "service_id", alias = "session_id", deserialize_with = "null_default")]
     pub id: String,
     /// Type: "session" or "service"
-    #[serde(rename = "type")]
+    #[serde(default, rename = "type", deserialize_with = "null_default")]
     pub restore_type: String,
     /// Status message
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub message: String,
 }
 
@@ -2852,7 +2853,28 @@ pub async fn shell_session(session_id: &str, command: &str, creds: &Credentials)
         "language": "bash",
         "code": command
     });
-    make_request("POST", &path, creds, Some(&body)).await
+    // POST /sessions/:id/execute answers 202 {"job_id", "status": "pending"};
+    // poll our job to a terminal status so callers receive real output.
+    let raw: serde_json::Value = make_request("POST", &path, creds, Some(&body)).await?;
+    let has_output = ["stdout", "output"]
+        .iter()
+        .any(|k| raw.get(*k).map_or(false, |v| !v.is_null()));
+    let status = raw.get("status").and_then(|v| v.as_str()).unwrap_or("");
+    let is_pending = matches!(status, "pending" | "running" | "queued");
+    let job_id = raw
+        .get("job_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if !job_id.is_empty() && (!has_output || is_pending) {
+        validate_path_segment(&job_id, "job_id")?;
+        let exec = wait_for_job(&job_id, creds, None).await?;
+        return Ok(ShellResult {
+            output: exec.output,
+            exit_code: exec.exit_code,
+        });
+    }
+    Ok(serde_json::from_value(raw)?)
 }
 
 // =============================================================================
@@ -4338,6 +4360,8 @@ struct CliOptions {
     snapshot_delete: Option<String>,
     snapshot_lock: Option<String>,
     snapshot_unlock: Option<String>,
+    snapshot_restore: Option<String>,
+    snapshot_parse_error: Option<String>,
     snapshot_clone: Option<String>,
     clone_type: Option<String>,
     clone_name: Option<String>,
@@ -4443,6 +4467,7 @@ SNAPSHOT COMMANDS:
     un snapshot --delete ID        Delete snapshot
     un snapshot --lock ID          Prevent deletion
     un snapshot --unlock ID        Allow deletion
+    un snapshot --restore ID       Restore snapshot
     un snapshot --clone ID         Clone snapshot
 
 IMAGE COMMANDS:
@@ -4945,6 +4970,26 @@ fn parse_args(args: &[String]) -> CliOptions {
                 } else {
                     i += 1;
                 }
+            }
+            "--restore" => {
+                if i + 1 < args.len() && !args[i + 1].is_empty() && !args[i + 1].starts_with('-') {
+                    opts.snapshot_restore = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    opts.snapshot_parse_error =
+                        Some("--restore requires a snapshot ID".to_string());
+                    i += 1;
+                }
+            }
+            s if s.starts_with("--restore=") => {
+                let val = &s["--restore=".len()..];
+                if val.is_empty() {
+                    opts.snapshot_parse_error =
+                        Some("--restore requires a snapshot ID".to_string());
+                } else {
+                    opts.snapshot_restore = Some(val.to_string());
+                }
+                i += 1;
             }
             "--clone" => {
                 if i + 1 < args.len() {
@@ -5940,6 +5985,11 @@ async fn cmd_service_env(opts: &CliOptions, creds: &Credentials) -> i32 {
 }
 
 async fn cmd_snapshot(opts: &CliOptions) -> i32 {
+    if let Some(ref err) = opts.snapshot_parse_error {
+        eprintln!("Error: {}", err);
+        return EXIT_ERROR;
+    }
+
     let creds = match get_credentials(opts) {
         Ok(c) => c,
         Err(e) => {
@@ -6016,6 +6066,28 @@ async fn cmd_snapshot(opts: &CliOptions) -> i32 {
         match unlock_snapshot(id, &creds).await {
             Ok(snapshot) => {
                 println!("Snapshot {} unlocked.", snapshot.snapshot_id);
+                return EXIT_SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                return EXIT_API_ERROR;
+            }
+        }
+    }
+
+    if let Some(ref id) = opts.snapshot_restore {
+        match restore_snapshot(id, &creds).await {
+            Ok(res) => {
+                println!("Snapshot {} restored.", id);
+                if !res.id.is_empty() {
+                    println!("Restored ID: {}", res.id);
+                }
+                if !res.restore_type.is_empty() {
+                    println!("Type: {}", res.restore_type);
+                }
+                if !res.message.is_empty() {
+                    println!("{}", res.message);
+                }
                 return EXIT_SUCCESS;
             }
             Err(e) => {
@@ -6884,6 +6956,11 @@ async fn cli_main_async() -> i32 {
     if let Some(ref err) = opts.service_parse_error {
         eprintln!("Error: {}", err);
         return EXIT_INVALID_ARGS;
+    }
+
+    if let Some(ref err) = opts.snapshot_parse_error {
+        eprintln!("Error: {}", err);
+        return EXIT_ERROR;
     }
 
     // Dispatch based on command

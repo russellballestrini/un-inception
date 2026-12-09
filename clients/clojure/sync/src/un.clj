@@ -1213,17 +1213,18 @@
                               stdout-val (when (zero? (job-exit-code result 0))
                                            (non-empty-str (get result "stdout")))]
                           (if stdout-val
-                            (let [script stdout-val]
-                              (if service-type
+                            (let [script stdout-val
+                                  dump-file (or bootstrap-file service-type)]
+                              (if dump-file
                                 (do
                                   (try
-                                    (write-owner-only (java.nio.file.Paths/get service-type (make-array String 0))
+                                    (write-owner-only (java.nio.file.Paths/get dump-file (make-array String 0))
                                                       script "rwx------")
                                     (catch java.io.IOException e
                                       (binding [*out* *err*]
-                                        (println (str red "Error: cannot write " service-type ": " (.getMessage e) reset)))
+                                        (println (str red "Error: cannot write " dump-file ": " (.getMessage e) reset)))
                                       (System/exit 1)))
-                                  (println (str "Bootstrap saved to " service-type)))
+                                  (println (str "Bootstrap saved to " dump-file)))
                                 (print script)))
                             (do
                               (binding [*out* *err*]
@@ -2322,7 +2323,7 @@
                        (println "  --os OS        Target OS: linux (default) or freebsd (execute, session, service)")
                        (println "       un.clj languages [--json]")
                        (println "       un.clj session [options]  (--list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID)")
-                       (println "       un.clj service [options]  (--list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID)")
+                       (println "       un.clj service [options]  (--list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID, --dump-bootstrap ID [FILE], --dump-file FILE)")
                        (println "       un.clj service env <action> <service_id>")
                        (println "       un.clj image [options]")
                        (println "       un.clj key [options]")
@@ -2643,7 +2644,7 @@
         (recur (rest (rest (rest args))) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
                :execute v1 service-name service-ports v2 service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
-      (and (= mode :service) (= (first args) "--dump-bootstrap") (>= (count args) 3) (not (.startsWith (nth args 2) "-")))
+      (and (= mode :service) (= (first args) "--dump-bootstrap") (>= (count args) 3) (not (.startsWith ^String (nth args 2) "-")))
       (recur (rest (rest (rest args))) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
              :dump-bootstrap (second args) service-name service-ports service-bootstrap (nth args 2) service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
@@ -2651,6 +2652,15 @@
       (let [v (require-arg args)]
         (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
                :dump-bootstrap v service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
+      (and (= mode :service) (= (first args) "--dump-file"))
+      (if (or (< (count args) 2) (str/blank? (second args)) (.startsWith ^String (second args) "-"))
+        (do
+          (binding [*out* *err*]
+            (println (str red "Error: --dump-file requires a file path" reset)))
+          (System/exit 1))
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap (second args) service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--name"))
       (let [v (require-arg args)]

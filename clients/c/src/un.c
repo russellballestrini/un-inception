@@ -11017,6 +11017,7 @@ void print_usage(const char *prog) {
     fprintf(stderr, "  --execute ID CMD   Run a command in a running service (use -f to upload files first)\n");
     fprintf(stderr, "  -t, --timeout SEC  Timeout for --execute in seconds (default: 30, 0=unlimited)\n");
     fprintf(stderr, "  --dump-bootstrap ID [FILE]  Dump bootstrap script (for migrations)\n");
+    fprintf(stderr, "  --dump-file FILE   Save dumped bootstrap script to FILE (with --dump-bootstrap)\n");
     fprintf(stderr, "  --snapshot ID      Create snapshot of service (paid tiers only)\n");
     fprintf(stderr, "  --restore SNAPSHOT Restore service from snapshot\n");
     fprintf(stderr, "  --snapshot-name N  Name for the snapshot\n");
@@ -11044,6 +11045,7 @@ void print_usage(const char *prog) {
     fprintf(stderr, "  -l, --list         List all snapshots\n");
     fprintf(stderr, "  --info ID          Get snapshot details\n");
     fprintf(stderr, "  --delete ID        Delete a snapshot\n");
+    fprintf(stderr, "  --restore ID       Restore snapshot to its original session/service\n");
     fprintf(stderr, "  --lock ID          Lock a snapshot to prevent deletion\n");
     fprintf(stderr, "  --unlock ID        Unlock a snapshot to allow deletion\n");
     fprintf(stderr, "  --clone ID         Clone snapshot to new session/service\n");
@@ -14810,6 +14812,7 @@ int main(int argc, char *argv[]) {
         int do_list = 0;
         int do_info = 0;
         int do_delete = 0;
+        int do_restore = 0;
         int do_lock = 0;
         int do_unlock = 0;
         int do_clone = 0;
@@ -14838,6 +14841,14 @@ int main(int argc, char *argv[]) {
                 snapshot_id = argv[i];
             } else if (strcmp(argv[i], "--delete") == 0 && i + 1 < argc) {
                 do_delete = 1;
+                i++;
+                snapshot_id = argv[i];
+            } else if (strcmp(argv[i], "--restore") == 0) {
+                if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+                    fprintf(stderr, "Error: --restore requires a snapshot ID\n");
+                    return 1;
+                }
+                do_restore = 1;
                 i++;
                 snapshot_id = argv[i];
             } else if (strcmp(argv[i], "--lock") == 0 && i + 1 < argc) {
@@ -14898,6 +14909,8 @@ int main(int argc, char *argv[]) {
             ret = get_snapshot_info(creds, snapshot_id);
         } else if (do_delete) {
             ret = delete_snapshot(creds, snapshot_id);
+        } else if (do_restore) {
+            ret = restore_from_snapshot(creds, snapshot_id, "Snapshot");
         } else if (do_lock) {
             ret = lock_snapshot(creds, snapshot_id);
         } else if (do_unlock) {
@@ -14917,7 +14930,7 @@ int main(int argc, char *argv[]) {
             }
             ret = clone_snapshot(creds, snapshot_id, clone_type, clone_name, clone_shell, clone_ports);
         } else {
-            fprintf(stderr, "Error: No snapshot action specified. Use --list, --info, --delete, --lock, --unlock, or --clone\n");
+            fprintf(stderr, "Error: No snapshot action specified. Use --list, --info, --delete, --restore, --lock, --unlock, or --clone\n");
             print_usage(argv[0]);
             curl_global_cleanup();
             free_credentials(creds);
@@ -15571,6 +15584,13 @@ int main(int argc, char *argv[]) {
                     i++;
                     dump_bootstrap_file = argv[i];
                 }
+            } else if (strcmp(argv[i], "--dump-file") == 0) {
+                if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+                    fprintf(stderr, "Error: --dump-file requires a file path\n");
+                    return 1;
+                }
+                i++;
+                dump_bootstrap_file = argv[i];
             } else if ((strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--vcpu") == 0) && i + 1 < argc) {
                 i++;
                 if (un_parse_int_range(argv[i], 1, 8, &vcpu) != 0) {

@@ -1494,10 +1494,24 @@ async function unboostSession(sessionId, publicKey, secretKey) {
  */
 async function shellSession(sessionId, command, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/sessions/${validatePathSegment(sessionId, 'sessionId')}/execute`, publicKey, secretKey, {
+  const response = await makeRequest('POST', `/sessions/${validatePathSegment(sessionId, 'sessionId')}/execute`, publicKey, secretKey, {
     language: 'bash',
     code: command,
   });
+
+  // If we got a job_id without inline output (or non-terminal status), poll until completion
+  const jobId = response && response.job_id;
+  const status = response && response.status;
+  const terminal = ['completed', 'failed', 'timeout', 'cancelled'];
+  if (jobId && (
+    (response.stdout === undefined && response.output === undefined && !terminal.includes(status)) ||
+    ['pending', 'running', 'queued'].includes(status)
+  )) {
+    validatePathSegment(jobId, 'jobId');
+    return waitForJob(jobId, publicKey, secretKey);
+  }
+
+  return response;
 }
 
 // ============================================================================
@@ -2803,6 +2817,7 @@ SERVICE ENV COMMANDS:
 SNAPSHOT COMMANDS:
   node un_async.js snapshot --list             List all snapshots
   node un_async.js snapshot --info <id>        Get snapshot details
+  node un_async.js snapshot --restore <id>     Restore snapshot
   node un_async.js snapshot --delete <id>      Delete snapshot
   node un_async.js snapshot --lock <id>        Prevent deletion
   node un_async.js snapshot --unlock <id>      Allow deletion
@@ -2921,6 +2936,7 @@ function parseArgs(args) {
     dumpBootstrap: null,
     dumpFile: null,
     // Snapshot options
+    restore: null,
     delete: null,
     clone: null,
     // Image options
@@ -3165,6 +3181,9 @@ function parseArgs(args) {
         process.exit(2);
       }
       result.dumpFile = file;
+      i++;
+    } else if (arg === '--restore') {
+      result.restore = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--delete') {
       result.delete = requireArg(args, i++, arg);
@@ -3745,6 +3764,16 @@ async function handleSnapshot(opts) {
     return;
   }
 
+  // Restore snapshot
+  if (opts.restore) {
+    const result = await restoreSnapshot(opts.restore, pk, sk);
+    console.log(`Snapshot ${opts.restore} restored.`);
+    if (result && Object.keys(result).length > 0) {
+      console.log(JSON.stringify(result, null, 2));
+    }
+    return;
+  }
+
   // Delete snapshot
   if (opts.delete) {
     await deleteSnapshot(opts.delete, pk, sk);
@@ -3782,7 +3811,7 @@ async function handleSnapshot(opts) {
   }
 
   // No action specified
-  console.error('Error: No snapshot action specified. Use --list, --info, --delete, --clone, etc.');
+  console.error('Error: No snapshot action specified. Use --list, --info, --restore, --delete, --clone, etc.');
   process.exit(2);
 }
 

@@ -1534,7 +1534,25 @@ func ShellSession(creds *Credentials, sessionID, command string) <-chan SessionR
 			"code":     command,
 		}
 		response, err := makeRequest("POST", fmt.Sprintf("/sessions/%s/execute", id), creds, data)
-		resultChan <- SessionResult{Data: response, Err: err}
+		if err != nil {
+			resultChan <- SessionResult{Err: err}
+			return
+		}
+		// POST /sessions/:id/execute answers 202 {"job_id", "status": "pending"};
+		// poll our job to a terminal status so callers receive real output.
+		jobID, _ := response["job_id"].(string)
+		status, _ := response["status"].(string)
+		hasOutput := response["stdout"] != nil || response["output"] != nil
+		if jobID != "" && (!hasOutput || status == "pending" || status == "running" || status == "queued") {
+			if _, err := validatePathSegment(jobID, "jobID"); err != nil {
+				resultChan <- SessionResult{Err: err}
+				return
+			}
+			job := <-WaitForJob(creds, jobID, 0)
+			resultChan <- SessionResult{Data: job.Data, Err: job.Err}
+			return
+		}
+		resultChan <- SessionResult{Data: response}
 	}()
 
 	return resultChan
@@ -3350,6 +3368,7 @@ Usage:
   un snapshot --list                List all snapshots
   un snapshot --info ID             Get details
   un snapshot --delete ID           Delete snapshot
+  un snapshot --restore ID          Restore snapshot
   un snapshot --clone ID            Clone to new session/service
 
 Options:
@@ -3358,6 +3377,7 @@ Options:
   --delete ID            Delete snapshot
   --lock ID              Prevent deletion
   --unlock ID            Allow deletion
+  --restore ID           Restore snapshot
   --clone ID             Clone snapshot
   --type TYPE            Clone type: session or service
   --name NAME            Name for cloned service
@@ -3368,6 +3388,7 @@ Examples:
   un snapshot --list
   un snapshot --info abc123
   un snapshot --delete abc123
+  un snapshot --restore abc123
   un snapshot --clone abc123 --type service --name myapp --ports 80
 `)
 }
@@ -4628,6 +4649,10 @@ func runSnapshot(creds *Credentials, args []string, opts *CLIOptions) int {
 		return ExitSuccess
 	}
 
+	if fs.parseErr != "" {
+		return cliError(fs.parseErr, ExitGeneralError)
+	}
+
 	// List snapshots
 	if fs.list {
 		resultChan := ListSnapshots(creds)
@@ -4685,6 +4710,18 @@ func runSnapshot(creds *Credentials, args []string, opts *CLIOptions) int {
 		return ExitSuccess
 	}
 
+	// Restore snapshot
+	if fs.restore != "" {
+		resultChan := RestoreSnapshot(creds, fs.restore)
+		result := <-resultChan
+		if result.Err != nil {
+			return cliErrorFrom(result.Err, ExitAPIError)
+		}
+		jsonOut, _ := json.MarshalIndent(result.Data, "", "  ")
+		fmt.Println(string(jsonOut))
+		return ExitSuccess
+	}
+
 	// Clone snapshot
 	if fs.clone != "" {
 		cloneOpts := &CloneSnapshotOptions{}
@@ -4727,11 +4764,13 @@ type snapshotFlags struct {
 	deleteID  string
 	lock      string
 	unlock    string
+	restore   string
 	clone     string
 	cloneType string
 	name      string
 	shell     string
 	ports     string
+	parseErr  string
 	help      bool
 }
 
@@ -4761,6 +4800,13 @@ func parseSnapshotFlags(args []string, fs *snapshotFlags) {
 				fs.unlock = args[i+1]
 				i++
 			}
+		case "--restore":
+			if i+1 >= len(args) || args[i+1] == "" || strings.HasPrefix(args[i+1], "-") {
+				fs.parseErr = "--restore requires a snapshot ID"
+				return
+			}
+			fs.restore = args[i+1]
+			i++
 		case "--clone":
 			if i+1 < len(args) {
 				fs.clone = args[i+1]
@@ -4788,6 +4834,15 @@ func parseSnapshotFlags(args []string, fs *snapshotFlags) {
 			}
 		case "-h", "--help":
 			fs.help = true
+		default:
+			if strings.HasPrefix(arg, "--restore=") {
+				val := strings.TrimPrefix(arg, "--restore=")
+				if val == "" {
+					fs.parseErr = "--restore requires a snapshot ID"
+					return
+				}
+				fs.restore = val
+			}
 		}
 	}
 }
@@ -6062,6 +6117,14 @@ func CliMain() {
 		case "key", "languages", "execute", "":
 			printUsage()
 			os.Exit(ExitSuccess)
+		}
+	}
+
+	if command == "snapshot" {
+		fs := &snapshotFlags{}
+		parseSnapshotFlags(cmdArgs, fs)
+		if fs.parseErr != "" {
+			os.Exit(cliError(fs.parseErr, ExitGeneralError))
 		}
 	}
 
