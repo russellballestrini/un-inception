@@ -3093,6 +3093,7 @@ int main(string[] args) {
     if (args[1] == "session") {
         bool list = false;
         string kill, shell, network;
+        string freeze, unfreeze;
         string boost, unboost;
         string snapshot, snapshotName;
         bool hot = false;
@@ -3104,6 +3105,20 @@ int main(string[] args) {
         for (size_t i = 2; i < args.length; i++) {
             if (args[i] == "--list") list = true;
             else if (args[i] == "--kill" && i+1 < args.length) kill = args[++i];
+            else if (args[i] == "--freeze") {
+                if (i + 1 >= args.length) {
+                    stderr.writefln("%sError: --freeze requires a session ID%s", RED, RESET);
+                    return 1;
+                }
+                freeze = args[++i];
+            }
+            else if (args[i] == "--unfreeze") {
+                if (i + 1 >= args.length) {
+                    stderr.writefln("%sError: --unfreeze requires a session ID%s", RED, RESET);
+                    return 1;
+                }
+                unfreeze = args[++i];
+            }
             else if (args[i] == "--boost") {
                 if (i + 1 >= args.length) {
                     stderr.writefln("%sError: --boost requires a session ID%s", RED, RESET);
@@ -3146,6 +3161,14 @@ int main(string[] args) {
             else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
         }
 
+        if (!freeze.empty) {
+            writeln(sessionFreeze(freeze, publicKey, secretKey));
+            return 0;
+        }
+        if (!unfreeze.empty) {
+            writeln(sessionUnfreeze(unfreeze, publicKey, secretKey));
+            return 0;
+        }
         if (!boost.empty) {
             int boostVcpu = vcpuSet ? vcpu : 2;
             writeln(sessionBoost(boost, boostVcpu, publicKey, secretKey));

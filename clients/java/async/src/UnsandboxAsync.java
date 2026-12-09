@@ -3919,7 +3919,7 @@ public class UnsandboxAsync {
 
     /** Subcommands whose own options follow them on the command line. */
     private static final Set<String> SUBCOMMANDS = new HashSet<>(Arrays.asList(
-        "session", "service", "snapshot", "image"));
+        "session", "service", "snapshot", "image", "languages"));
 
     /**
      * CLI main implementation.
@@ -3944,6 +3944,7 @@ public class UnsandboxAsync {
         String networkMode = "zerotrust";
         String targetOs = null;
         int vcpu = 1;
+        int accountIndex = -1;
         List<String> envVars = new ArrayList<>();
         List<String> files = new ArrayList<>();
         List<String> positionalArgs = new ArrayList<>();
@@ -3971,6 +3972,22 @@ public class UnsandboxAsync {
                     files.add(args[++i]);
                 } else {
                     positionalArgs.add(arg);
+                }
+                i++;
+            } else if (arg.equals("--account")) {
+                if (i + 1 >= args.length) {
+                    System.err.println("Error: --account requires an argument");
+                    System.exit(2);
+                }
+                try {
+                    accountIndex = Integer.parseInt(args[++i]);
+                } catch (NumberFormatException e) {
+                    System.err.println("Error: --account requires an integer argument");
+                    System.exit(2);
+                }
+                if (accountIndex < 0) {
+                    System.err.println("Error: --account requires a non-negative integer argument");
+                    System.exit(2);
                 }
                 i++;
             } else if (arg.equals("-s") || arg.equals("--shell")) {
@@ -4062,10 +4079,11 @@ public class UnsandboxAsync {
                 i++;
             } else if (arg.equals("-o") || arg.equals("--output")) {
                 if (i + 1 >= args.length) {
-                    System.err.println("Error: -o/--output requires an argument");
+                    System.err.println("Error: -o/--output requires a directory");
                     System.exit(2);
                 }
                 artifactDir = args[++i];
+                wantArtifacts = true;
                 i++;
             } else if (arg.equals("--otp") && !positionalArgs.isEmpty() && positionalArgs.get(0).equals("key")) {
                 if (i + 1 >= args.length) {
@@ -4096,7 +4114,29 @@ public class UnsandboxAsync {
 
         String command = positionalArgs.get(0);
 
+        String cliPublicKey = publicKey;
+        String cliSecretKey = secretKey;
+
         try {
+            // Pre-resolve credentials so --account N is honoured by all subcommands.
+            // Only resolve if explicit keys were not supplied via -p/-k flags.
+            boolean isBuyCredit = command.equals("key") && buyCreditKey && !rotateKey;
+            if (publicKey == null || publicKey.isEmpty() || secretKey == null || secretKey.isEmpty()) {
+                if (!isBuyCredit) {
+                    String[] creds = resolveCredentials(publicKey, secretKey, accountIndex);
+                    publicKey = creds[0];
+                    secretKey = creds[1];
+                } else if (accountIndex >= 0) {
+                    try {
+                        String[] creds = resolveCredentials(publicKey, secretKey, accountIndex);
+                        publicKey = creds[0];
+                        secretKey = creds[1];
+                    } catch (RuntimeException e) {
+                        // Missing credentials are not fatal for --buy-credit
+                    }
+                }
+            }
+
             // Route to subcommand handlers
             switch (command) {
                 case "session":
@@ -4113,14 +4153,16 @@ public class UnsandboxAsync {
                     break;
                 case "key":
                     if (rotateKey) {
-                        String[] creds = resolveCredentials(publicKey, secretKey);
-                        handleKeyRotate(creds[0], creds[1], otpCode, credentialsCsvPath(publicKey, secretKey, -1));
+                        handleKeyRotate(publicKey, secretKey, otpCode, credentialsCsvPath(cliPublicKey, cliSecretKey, accountIndex));
                     } else if (buyCreditKey) {
                         // Before key validation: a portal link needs no API round trip
                         handleKeyBuyCredit(buyCreditPublicKey(publicKey, secretKey));
                     } else {
                         handleKey(publicKey, secretKey);
                     }
+                    break;
+                case "languages":
+                    handleLanguages(positionalArgs, publicKey, secretKey);
                     break;
                 default:
                     // Default: execute code
@@ -4146,12 +4188,16 @@ public class UnsandboxAsync {
         System.out.println("  java UnsandboxAsync key                            Check API key");
         System.out.println("  java UnsandboxAsync key --rotate [--otp CODE]      Rotate API key secret (emailed OTP)");
         System.out.println("  java UnsandboxAsync key --buy-credit               Open portal to buy credit");
+        System.out.println("  java UnsandboxAsync languages [--json]             List supported languages");
         System.out.println("  java UnsandboxAsync paas logs [options]            Fetch or stream PaaS logs (paas logs -h)");
         System.out.println();
         System.out.println("Global Options:");
+        System.out.println("  --account N           Account index in accounts.csv");
         System.out.println("  -s, --shell LANG      Language for inline code");
         System.out.println("  -e, --env KEY=VAL     Set environment variable");
         System.out.println("  -f, --file FILE       Add input file to /tmp/");
+        System.out.println("  -a, --artifacts       Return artifacts");
+        System.out.println("  -o, --output DIR      Output directory for artifacts (implies -a)");
         System.out.println("  -p, --public-key KEY  API public key");
         System.out.println("  -k, --secret-key KEY  API secret key");
         System.out.println("  -n, --network MODE    Network: zerotrust or semitrusted");
@@ -5895,6 +5941,39 @@ public class UnsandboxAsync {
         } else {
             System.out.println("New secret (shown once, store it now): " + newSecret);
             System.out.println("Warning: UNSANDBOX_SECRET_KEY / -k still hold the old, now invalid, secret.");
+        }
+    }
+
+    private static void handleLanguages(List<String> args, String publicKey, String secretKey) throws Exception {
+        boolean jsonOutput = false;
+
+        // Parse options
+        int i = 1; // Skip "languages" command
+        while (i < args.size()) {
+            String arg = args.get(i);
+            if (arg.equals("--json")) {
+                jsonOutput = true;
+            }
+            i++;
+        }
+
+        List<String> languages = getLanguages(publicKey, secretKey).get();
+
+        if (jsonOutput) {
+            // Output as JSON array
+            StringBuilder sb = new StringBuilder();
+            sb.append("[");
+            for (int j = 0; j < languages.size(); j++) {
+                if (j > 0) sb.append(",");
+                sb.append("\"").append(escapeJsonString(languages.get(j))).append("\"");
+            }
+            sb.append("]");
+            System.out.println(sb.toString());
+        } else {
+            // Output one language per line
+            for (String lang : languages) {
+                System.out.println(lang);
+            }
         }
     }
 

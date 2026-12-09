@@ -2282,6 +2282,8 @@ sub cmd-session(@args, Int :$account-index = -1) {
     my ($public-key, $secret-key) = get-credentials(:$account-index);
     my $list-mode = False;
     my $kill-id = '';
+    my $freeze-id = '';
+    my $unfreeze-id = '';
     my $boost-id = '';
     my $unboost-id = '';
     my $snapshot-id = '';
@@ -2301,8 +2303,28 @@ sub cmd-session(@args, Int :$account-index = -1) {
                 $list-mode = True;
             }
             when '--kill' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --kill requires a session ID{$RESET}";
+                    exit 1;
+                }
                 $i++;
                 $kill-id = @args[$i];
+            }
+            when '--freeze' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --freeze requires a session ID{$RESET}";
+                    exit 1;
+                }
+                $i++;
+                $freeze-id = @args[$i];
+            }
+            when '--unfreeze' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --unfreeze requires a session ID{$RESET}";
+                    exit 1;
+                }
+                $i++;
+                $unfreeze-id = @args[$i];
             }
             when '--boost' {
                 if $i + 1 >= @args.elems {
@@ -2340,10 +2362,18 @@ sub cmd-session(@args, Int :$account-index = -1) {
                 $hot = True;
             }
             when '--shell' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --shell requires a shell name{$RESET}";
+                    exit 1;
+                }
                 $i++;
                 $shell = @args[$i];
             }
             when '-n' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: -n requires a network mode{$RESET}";
+                    exit 1;
+                }
                 $i++;
                 $network = @args[$i];
             }
@@ -2353,6 +2383,10 @@ sub cmd-session(@args, Int :$account-index = -1) {
                 $i++;
             }
             when '-f' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: -f requires a file path{$RESET}";
+                    exit 1;
+                }
                 $i++;
                 @input-files.push(@args[$i]);
             }
@@ -2378,6 +2412,18 @@ sub cmd-session(@args, Int :$account-index = -1) {
     if $kill-id {
         api-request("/sessions/{cli-path-id($kill-id)}", 'DELETE', :$public-key, :$secret-key);
         say "{$GREEN}Session terminated: $kill-id{$RESET}";
+        return;
+    }
+
+    if $freeze-id {
+        session-freeze(cli-path-id($freeze-id), :$public-key, :$secret-key);
+        say "{$GREEN}Session frozen: $freeze-id{$RESET}";
+        return;
+    }
+
+    if $unfreeze-id {
+        session-unfreeze(cli-path-id($unfreeze-id), :$public-key, :$secret-key);
+        say "{$GREEN}Session unfreezing: $unfreeze-id{$RESET}";
         return;
     }
 
@@ -2469,14 +2515,26 @@ sub cmd-service(@args, Int :$account-index = -1) {
                 $list-mode = True;
             }
             when '--domains' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --domains requires a value{$RESET}";
+                    exit 1;
+                }
                 $i++;
                 $domains = @args[$i] // '';
             }
             when '--info' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --info requires a service ID{$RESET}";
+                    exit 1;
+                }
                 $i++;
                 $info-id = @args[$i];
             }
             when '--logs' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --logs requires a service ID{$RESET}";
+                    exit 1;
+                }
                 $i++;
                 $logs-id = @args[$i];
             }
@@ -2495,14 +2553,26 @@ sub cmd-service(@args, Int :$account-index = -1) {
                 }
             }
             when '--freeze' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --freeze requires a service ID{$RESET}";
+                    exit 1;
+                }
                 $i++;
                 $sleep-id = @args[$i];
             }
             when '--unfreeze' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --unfreeze requires a service ID{$RESET}";
+                    exit 1;
+                }
                 $i++;
                 $wake-id = @args[$i];
             }
             when '--destroy' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --destroy requires a service ID{$RESET}";
+                    exit 1;
+                }
                 $i++;
                 $destroy-id = @args[$i];
             }
@@ -2523,10 +2593,18 @@ sub cmd-service(@args, Int :$account-index = -1) {
                 $unlock-id = @args[$i];
             }
             when '--redeploy' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --redeploy requires a service ID{$RESET}";
+                    exit 1;
+                }
                 $i++;
                 $redeploy-id = @args[$i];
             }
             when '--resize' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --resize requires a service ID{$RESET}";
+                    exit 1;
+                }
                 $i++;
                 $resize-id = @args[$i];
             }
@@ -2550,6 +2628,10 @@ sub cmd-service(@args, Int :$account-index = -1) {
                 $hot = True;
             }
             when '--set-unfreeze-on-demand' {
+                if $i + 2 >= @args.elems {
+                    note "{$RED}Error: --set-unfreeze-on-demand requires service ID and true|false{$RESET}";
+                    exit 1;
+                }
                 $i++;
                 $set-unfreeze-on-demand-id = @args[$i];
                 $i++;
@@ -2560,26 +2642,50 @@ sub cmd-service(@args, Int :$account-index = -1) {
                 $unfreeze-on-demand = True;
             }
             when '--name' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --name requires a service name{$RESET}";
+                    exit 1;
+                }
                 $i++;
                 $name = @args[$i];
             }
             when '--ports' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --ports requires port numbers{$RESET}";
+                    exit 1;
+                }
                 $i++;
                 $ports = @args[$i];
             }
             when '--type' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --type requires a service type{$RESET}";
+                    exit 1;
+                }
                 $i++;
                 $type = @args[$i];
             }
             when '--bootstrap' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --bootstrap requires a bootstrap command{$RESET}";
+                    exit 1;
+                }
                 $i++;
                 $bootstrap = @args[$i];
             }
             when '--bootstrap-file' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --bootstrap-file requires a file path{$RESET}";
+                    exit 1;
+                }
                 $i++;
                 $bootstrap-file = @args[$i];
             }
             when '-n' | '--network' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: {@args[$i]} requires a network mode{$RESET}";
+                    exit 1;
+                }
                 $i++;
                 $network = @args[$i];
             }
@@ -2616,6 +2722,10 @@ sub cmd-service(@args, Int :$account-index = -1) {
                 }
             }
             when '-f' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: -f requires a file path{$RESET}";
+                    exit 1;
+                }
                 $i++;
                 @input-files.push(@args[$i]);
             }

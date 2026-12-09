@@ -3416,7 +3416,7 @@ def cmdService(args) {
     }
 
     if (args.serviceResize) {
-        if (args.vcpu <= 0) {
+        if (args.vcpu < 1 || args.vcpu > 8) {
             System.err.println("${RED}Error: --resize requires --vcpu N (1-8)${RESET}")
             System.exit(1)
         }
@@ -3549,8 +3549,16 @@ def parseOsFlag(value) {
 def parseArgs(argv) {
     def args = new Args()
     def i = 0
+    def requireArg = { flagName ->
+        if (i + 1 >= argv.size()) {
+            System.err.println("${RED}Error: ${flagName} requires a value${RESET}")
+            System.exit(1)
+        }
+        return argv[++i]
+    }
     while (i < argv.size()) {
-        switch (argv[i]) {
+        def curFlag = argv[i]
+        switch (curFlag) {
             case 'languages':
                 args.command = 'languages'
                 break
@@ -3576,27 +3584,32 @@ def parseArgs(argv) {
                 args.command = 'key'
                 break
             case '-s':
-                args.inlineLang = argv[++i]
+                args.inlineLang = requireArg(curFlag)
                 break
             case '-k':
             case '--api-key':
-                args.apiKey = argv[++i]
+                args.apiKey = requireArg(curFlag)
                 break
             case '-p':
             case '--public-key':
-                args.apiKey = argv[++i]  // For compatibility
+                args.apiKey = requireArg(curFlag)  // For compatibility
                 break
             case '--account':
-                args.accountIndex = argv[++i].toInteger()
+                def rawAcct = requireArg(curFlag)
+                if (!rawAcct.isInteger() || rawAcct.toInteger() < 0) {
+                    System.err.println("${RED}Error: --account must be a non-negative integer${RESET}")
+                    System.exit(1)
+                }
+                args.accountIndex = rawAcct.toInteger()
                 break
             case '-n':
             case '--network':
-                args.network = argv[++i]
+                args.network = requireArg(curFlag)
                 break
             case '-v':
             case '--vcpu':
                 if (i + 1 >= argv.size()) {
-                    System.err.println("${RED}Error: ${argv[i]} requires a vCPU count (1-8)${RESET}")
+                    System.err.println("${RED}Error: ${curFlag} requires a vCPU count (1-8)${RESET}")
                     System.exit(1)
                 }
                 def rawVcpu = argv[++i]
@@ -3604,23 +3617,28 @@ def parseArgs(argv) {
                     System.err.println("${RED}Error: vCPU must be an integer between 1 and 8${RESET}")
                     System.exit(1)
                 }
-                args.vcpu = rawVcpu.toInteger()
+                def parsedVcpu = rawVcpu.toInteger()
+                if (parsedVcpu < 1 || parsedVcpu > 8) {
+                    System.err.println("${RED}Error: vCPU must be an integer between 1 and 8${RESET}")
+                    System.exit(1)
+                }
+                args.vcpu = parsedVcpu
                 args.vcpuSpecified = true
                 break
             case '-e':
             case '--env':
-                def envVal = argv[++i]
+                def envVal = requireArg(curFlag)
                 args.env << envVal
                 if (args.command == 'service') {
                     args.svcEnvs << envVal
                 }
                 break
             case '--env-file':
-                args.svcEnvFile = argv[++i]
+                args.svcEnvFile = requireArg(curFlag)
                 break
             case '-f':
             case '--files':
-                args.files << argv[++i]
+                args.files << requireArg(curFlag)
                 break
             case '-a':
             case '--artifacts':
@@ -3629,7 +3647,7 @@ def parseArgs(argv) {
             case '-o':
             case '--output':
             case '--output-dir':
-                args.outputDir = argv[++i]
+                args.outputDir = requireArg(curFlag)
                 break
             case '-l':
             case '--list':
@@ -3639,11 +3657,12 @@ def parseArgs(argv) {
                 else if (args.command == 'image') args.imageList = true
                 break
             case '--shell':
-                if (args.command == 'snapshot') args.snapshotShell = argv[++i]
-                else args.sessionShell = argv[++i]
+                def shellVal = requireArg(curFlag)
+                if (args.command == 'snapshot') args.snapshotShell = shellVal
+                else args.sessionShell = shellVal
                 break
             case '--kill':
-                args.sessionKill = argv[++i]
+                args.sessionKill = requireArg(curFlag)
                 break
             case '--boost':
                 if (i + 1 >= argv.size()) {
@@ -3660,37 +3679,44 @@ def parseArgs(argv) {
                 args.sessionUnboost = argv[++i]
                 break
             case '--snapshot':
-                if (args.command == 'session') args.sessionSnapshot = argv[++i]
-                else if (args.command == 'service') args.serviceSnapshot = argv[++i]
+                def snapId = requireArg(curFlag)
+                if (args.command == 'session') args.sessionSnapshot = snapId
+                else if (args.command == 'service') args.serviceSnapshot = snapId
                 break
             case '--restore':
-                if (args.command == 'session') args.sessionRestore = argv[++i]
-                else if (args.command == 'service') args.serviceRestore = argv[++i]
+                def restoreId = requireArg(curFlag)
+                if (args.command == 'session') args.sessionRestore = restoreId
+                else if (args.command == 'service') args.serviceRestore = restoreId
                 break
             case '--from':
-                if (args.command == 'session') args.sessionFrom = argv[++i]
-                else if (args.command == 'service') args.serviceFrom = argv[++i]
+                def fromId = requireArg(curFlag)
+                if (args.command == 'session') args.sessionFrom = fromId
+                else if (args.command == 'service') args.serviceFrom = fromId
                 break
             case '--snapshot-name':
-                if (args.command == 'session') args.sessionSnapshotName = argv[++i]
-                else if (args.command == 'service') args.serviceSnapshotName = argv[++i]
+                def snapName = requireArg(curFlag)
+                if (args.command == 'session') args.sessionSnapshotName = snapName
+                else if (args.command == 'service') args.serviceSnapshotName = snapName
                 break
             case '--hot':
                 if (args.command == 'session') args.sessionHot = true
                 else if (args.command == 'service') args.serviceHot = true
                 break
             case '--info':
-                if (args.command == 'snapshot') args.snapshotInfo = argv[++i]
-                else if (args.command == 'image') args.imageInfo = argv[++i]
-                else args.serviceInfo = argv[++i]
+                def infoId = requireArg(curFlag)
+                if (args.command == 'snapshot') args.snapshotInfo = infoId
+                else if (args.command == 'image') args.imageInfo = infoId
+                else args.serviceInfo = infoId
                 break
             case '--delete':
-                if (args.command == 'snapshot') args.snapshotDelete = argv[++i]
-                else if (args.command == 'image') args.imageDelete = argv[++i]
+                def deleteId = requireArg(curFlag)
+                if (args.command == 'snapshot') args.snapshotDelete = deleteId
+                else if (args.command == 'image') args.imageDelete = deleteId
                 break
             case '--clone':
-                if (args.command == 'image') args.imageClone = argv[++i]
-                else args.snapshotClone = argv[++i]
+                def cloneId = requireArg(curFlag)
+                if (args.command == 'image') args.imageClone = cloneId
+                else args.snapshotClone = cloneId
                 break
             case '--lock':
                 if (i + 1 >= argv.size()) {
@@ -3713,110 +3739,112 @@ def parseArgs(argv) {
                 else if (args.command == 'image') args.imageUnlock = unlockId
                 break
             case '--publish':
-                if (args.command == 'image') args.imagePublish = argv[++i]
+                if (args.command == 'image') args.imagePublish = requireArg(curFlag)
                 break
             case '--source-type':
-                args.imageSourceType = argv[++i]
+                args.imageSourceType = requireArg(curFlag)
                 break
             case '--visibility':
                 if (args.command == 'image') {
-                    args.imageVisibility = argv[++i]
+                    args.imageVisibility = requireArg(curFlag)
                     if (i + 1 < argv.size() && !argv[i + 1].startsWith('-')) {
                         args.imageVisibilityMode = argv[++i]
                     }
                 }
                 break
             case '--spawn':
-                if (args.command == 'image') args.imageSpawn = argv[++i]
+                if (args.command == 'image') args.imageSpawn = requireArg(curFlag)
                 break
             case '--owned':
             case '--shared':
             case '--public':
-                if (args.command == 'image') args.imageFilter = argv[i].substring(2)
+                if (args.command == 'image') args.imageFilter = curFlag.substring(2)
                 break
             case '--description':
-                args.imageDescription = argv[++i]
+                args.imageDescription = requireArg(curFlag)
                 break
             case '--grant':
             case '--revoke':
             case '--transfer':
-                def flag = argv[i]
                 if (i + 2 >= argv.size()) {
-                    System.err.println("${RED}Error: ${flag} requires ID and API key${RESET}")
+                    System.err.println("${RED}Error: ${curFlag} requires ID and API key${RESET}")
                     System.exit(1)
                 }
                 def imgId = argv[++i]
                 def imgKey = argv[++i]
                 if (args.command == 'image') {
-                    if (flag == '--grant') { args.imageGrant = imgId; args.imageGrantKey = imgKey }
-                    else if (flag == '--revoke') { args.imageRevoke = imgId; args.imageRevokeKey = imgKey }
+                    if (curFlag == '--grant') { args.imageGrant = imgId; args.imageGrantKey = imgKey }
+                    else if (curFlag == '--revoke') { args.imageRevoke = imgId; args.imageRevokeKey = imgKey }
                     else { args.imageTransfer = imgId; args.imageTransferKey = imgKey }
                 }
                 break
             case '--trusted':
-                if (args.command == 'image') args.imageTrusted = argv[++i]
+                if (args.command == 'image') args.imageTrusted = requireArg(curFlag)
                 break
             case '--type':
-                if (args.command == 'snapshot') args.snapshotType = argv[++i]
-                else args.serviceType = argv[++i]
+                def typeVal = requireArg(curFlag)
+                if (args.command == 'snapshot') args.snapshotType = typeVal
+                else args.serviceType = typeVal
                 break
             case '--name':
-                if (args.command == 'snapshot') args.snapshotName = argv[++i]
-                else if (args.command == 'image') args.imageName = argv[++i]
-                else args.serviceName = argv[++i]
+                def nameVal = requireArg(curFlag)
+                if (args.command == 'snapshot') args.snapshotName = nameVal
+                else if (args.command == 'image') args.imageName = nameVal
+                else args.serviceName = nameVal
                 break
             case '--ports':
-                if (args.command == 'snapshot') args.snapshotPorts = argv[++i]
-                else if (args.command == 'image') args.imagePorts = argv[++i]
-                else args.servicePorts = argv[++i]
+                def portsVal = requireArg(curFlag)
+                if (args.command == 'snapshot') args.snapshotPorts = portsVal
+                else if (args.command == 'image') args.imagePorts = portsVal
+                else args.servicePorts = portsVal
                 break
             case '--domains':
-                args.serviceDomains = argv[++i]
+                args.serviceDomains = requireArg(curFlag)
                 break
             case '--bootstrap':
-                args.serviceBootstrap = argv[++i]
+                args.serviceBootstrap = requireArg(curFlag)
                 break
             case '--bootstrap-file':
-                args.serviceBootstrapFile = argv[++i]
+                args.serviceBootstrapFile = requireArg(curFlag)
                 break
             case '--logs':
-                args.serviceLogs = argv[++i]
+                args.serviceLogs = requireArg(curFlag)
                 break
             case '--tail':
-                args.serviceTail = argv[++i]
+                args.serviceTail = requireArg(curFlag)
                 break
             case '--freeze':
-                args.serviceSleep = argv[++i]
+                args.serviceSleep = requireArg(curFlag)
                 break
             case '--unfreeze':
-                args.serviceWake = argv[++i]
+                args.serviceWake = requireArg(curFlag)
                 break
             case '--destroy':
-                args.serviceDestroy = argv[++i]
+                args.serviceDestroy = requireArg(curFlag)
                 break
             case '--redeploy':
-                args.serviceRedeploy = argv[++i]
+                args.serviceRedeploy = requireArg(curFlag)
                 break
             case '--resize':
-                args.serviceResize = argv[++i]
+                args.serviceResize = requireArg(curFlag)
                 break
             case '--set-unfreeze-on-demand':
-                args.serviceSetUnfreezeOnDemand = argv[++i]
+                args.serviceSetUnfreezeOnDemand = requireArg(curFlag)
                 if (i + 1 < argv.size() && !argv[i + 1].startsWith('-')) {
                     args.serviceUnfreezeOnDemandValue = argv[++i]
                 }
                 break
             case '--execute':
-                args.serviceExecute = argv[++i]
+                args.serviceExecute = requireArg(curFlag)
                 break
             case '--command':
-                args.serviceCommand = argv[++i]
+                args.serviceCommand = requireArg(curFlag)
                 break
             case '--dump-bootstrap':
-                args.serviceDumpBootstrap = argv[++i]
+                args.serviceDumpBootstrap = requireArg(curFlag)
                 break
             case '--dump-file':
-                args.serviceDumpFile = argv[++i]
+                args.serviceDumpFile = requireArg(curFlag)
                 break
             case '--buy-credit':
                 args.keyBuyCredit = true
@@ -3825,7 +3853,7 @@ def parseArgs(argv) {
                 args.keyRotate = true
                 break
             case '--otp':
-                args.keyOtp = argv[++i]
+                args.keyOtp = requireArg(curFlag)
                 break
             case '--json':
                 args.jsonOutput = true
@@ -3834,13 +3862,13 @@ def parseArgs(argv) {
                 args.targetOs = parseOsFlag(i + 1 < argv.size() ? argv[++i] : null)
                 break
             default:
-                if (argv[i].startsWith('--os=')) {
-                    args.targetOs = parseOsFlag(argv[i].substring('--os='.length()))
-                } else if (argv[i].startsWith('-')) {
-                    System.err.println("${RED}Unknown option: ${argv[i]}${RESET}")
+                if (curFlag.startsWith('--os=')) {
+                    args.targetOs = parseOsFlag(curFlag.substring('--os='.length()))
+                } else if (curFlag.startsWith('-')) {
+                    System.err.println("${RED}Unknown option: ${curFlag}${RESET}")
                     System.exit(1)
                 } else {
-                    args.sourceFile = argv[i]
+                    args.sourceFile = curFlag
                 }
         }
         i++

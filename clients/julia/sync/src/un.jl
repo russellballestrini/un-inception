@@ -883,6 +883,18 @@ function cmd_session(args)
         return
     end
 
+    if args["freeze"] !== nothing
+        session_freeze(String(args["freeze"]); public_key=public_key, secret_key=secret_key)
+        println("$(GREEN)Session frozen: $(args["freeze"])$(RESET)")
+        return
+    end
+
+    if args["unfreeze"] !== nothing
+        session_unfreeze(String(args["unfreeze"]); public_key=public_key, secret_key=secret_key)
+        println("$(GREEN)Session unfreezing: $(args["unfreeze"])$(RESET)")
+        return
+    end
+
     if args["boost"] !== nothing
         vcpu = args["vcpu"] !== nothing ? args["vcpu"] : 2
         if vcpu < 1 || vcpu > 8
@@ -1808,6 +1820,10 @@ function main()
             help = "Shell for session (default: bash)"
         "--kill"
             help = "Terminate session"
+        "--freeze"
+            help = "Freeze (pause) session"
+        "--unfreeze"
+            help = "Unfreeze (resume) session"
         "--boost"
             help = "Boost session vCPU (1-8, default 2; combine with --vcpu/-v)"
         "--unboost"

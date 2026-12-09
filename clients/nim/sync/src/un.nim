@@ -2375,6 +2375,13 @@ proc parseVcpuArg(args: seq[string], i: var int): int =
     quit(1)
   return val
 
+proc requireArg(args: seq[string], i: var int, flag: string): string =
+  if i + 1 >= args.len:
+    stderr.writeLine(RED & "Error: " & flag & " requires a value" & RESET)
+    quit(1)
+  inc i
+  return args[i]
+
 proc main() =
   let cliParams = extractOsFlag(commandLineParams())
   var argPublicKey = ""
@@ -2464,9 +2471,8 @@ proc main() =
       case args[i]
       of "--json": jsonOutput = true
       of "-k":
-        if i + 1 < args.len:
-          if secretKey == "": publicKey = args[i+1]
-          inc i
+        let val = requireArg(args, i, args[i])
+        if secretKey == "": publicKey = val
       else: discard
       inc i
     cmdLanguages(jsonOutput, publicKey, secretKey)
@@ -2485,31 +2491,33 @@ proc main() =
       of "--owned": listFilter = "owned"
       of "--shared": listFilter = "shared"
       of "--public": listFilter = "public"
-      of "--description": description = args[i+1]; inc i
-      of "--info": infoId = args[i+1]; inc i
-      of "--delete": deleteId = args[i+1]; inc i
-      of "--lock": lockId = args[i+1]; inc i
-      of "--unlock": unlockId = args[i+1]; inc i
-      of "--publish": publishId = args[i+1]; inc i
-      of "--source-type": sourceType = args[i+1]; inc i
+      of "--description": description = requireArg(args, i, args[i])
+      of "--info": infoId = requireArg(args, i, args[i])
+      of "--delete": deleteId = requireArg(args, i, args[i])
+      of "--lock": lockId = requireArg(args, i, args[i])
+      of "--unlock": unlockId = requireArg(args, i, args[i])
+      of "--publish": publishId = requireArg(args, i, args[i])
+      of "--source-type": sourceType = requireArg(args, i, args[i])
       of "--visibility":
-        visibilityId = args[i+1]
-        visibilityMode = args[i+2]
-        inc i, 2
-      of "--spawn": spawnId = args[i+1]; inc i
-      of "--clone": cloneId = args[i+1]; inc i
-      of "--name": name = args[i+1]; inc i
-      of "--ports": ports = args[i+1]; inc i
-      of "--grant": grantId = args[i+1]; inc i
-      of "--revoke": revokeId = args[i+1]; inc i
-      of "--trusted": trustedId = args[i+1]; inc i
-      of "--trusted-key": trustedKey = args[i+1]; inc i
-      of "--transfer": transferId = args[i+1]; inc i
-      of "--to-key": toKey = args[i+1]; inc i
+        let flag = args[i]
+        if i + 2 >= args.len:
+          stderr.writeLine(RED & "Error: " & flag & " requires ID and MODE" & RESET)
+          quit(1)
+        visibilityId = requireArg(args, i, flag)
+        visibilityMode = requireArg(args, i, flag)
+      of "--spawn": spawnId = requireArg(args, i, args[i])
+      of "--clone": cloneId = requireArg(args, i, args[i])
+      of "--name": name = requireArg(args, i, args[i])
+      of "--ports": ports = requireArg(args, i, args[i])
+      of "--grant": grantId = requireArg(args, i, args[i])
+      of "--revoke": revokeId = requireArg(args, i, args[i])
+      of "--trusted": trustedId = requireArg(args, i, args[i])
+      of "--trusted-key": trustedKey = requireArg(args, i, args[i])
+      of "--transfer": transferId = requireArg(args, i, args[i])
+      of "--to-key": toKey = requireArg(args, i, args[i])
       of "-k":
-        if i + 1 < args.len:
-          if secretKey == "": publicKey = args[i+1]
-          inc i
+        let val = requireArg(args, i, args[i])
+        if secretKey == "": publicKey = val
       else: discard
       inc i
     cmdImage(list, listFilter, infoId, deleteId, lockId, unlockId, publishId, sourceType, visibilityId, visibilityMode, spawnId, cloneId, name, ports, grantId, revokeId, trustedId, trustedKey, transferId, toKey, description, publicKey, secretKey)
@@ -2524,23 +2532,22 @@ proc main() =
     while i < args.len:
       case args[i]
       of "--list", "-l": list = true
-      of "--info": infoId = args[i+1]; inc i
-      of "--session": sessionId = args[i+1]; inc i
-      of "--service": serviceId = args[i+1]; inc i
-      of "--restore": restoreId = args[i+1]; inc i
-      of "--delete": deleteId = args[i+1]; inc i
-      of "--lock": lockId = args[i+1]; inc i
-      of "--unlock": unlockId = args[i+1]; inc i
-      of "--clone": cloneId = args[i+1]; inc i
-      of "--type", "--clone-type": cloneType = args[i+1]; inc i
-      of "--name": name = args[i+1]; inc i
-      of "--ports": ports = args[i+1]; inc i
-      of "--shell", "-s": shell = args[i+1]; inc i
+      of "--info": infoId = requireArg(args, i, args[i])
+      of "--session": sessionId = requireArg(args, i, args[i])
+      of "--service": serviceId = requireArg(args, i, args[i])
+      of "--restore": restoreId = requireArg(args, i, args[i])
+      of "--delete": deleteId = requireArg(args, i, args[i])
+      of "--lock": lockId = requireArg(args, i, args[i])
+      of "--unlock": unlockId = requireArg(args, i, args[i])
+      of "--clone": cloneId = requireArg(args, i, args[i])
+      of "--type", "--clone-type": cloneType = requireArg(args, i, args[i])
+      of "--name": name = requireArg(args, i, args[i])
+      of "--ports": ports = requireArg(args, i, args[i])
+      of "--shell", "-s": shell = requireArg(args, i, args[i])
       of "--hot": hot = true
       of "-k":
-        if i + 1 < args.len:
-          if secretKey == "": publicKey = args[i+1]
-          inc i
+        let val = requireArg(args, i, args[i])
+        if secretKey == "": publicKey = val
       else: discard
       inc i
     cmdSnapshot(list, infoId, sessionId, serviceId, restoreId, deleteId, lockId, unlockId, cloneId, cloneType, name, ports, shell, hot, publicKey, secretKey)
@@ -2576,14 +2583,11 @@ proc main() =
       case args[i]
       of "--buy-credit": buyCredit = true
       of "--rotate": rotate = true
-      of "--otp":
-        if i + 1 < args.len:
-          otpFlag = args[i+1]
-          inc i
+      of "--otp": otpFlag = requireArg(args, i, args[i])
       of "-k":
-        if i + 1 < args.len:
-          if secretKey == "": publicKey = args[i+1]
-          inc i
+        let val = requireArg(args, i, args[i])
+        if secretKey == "": publicKey = val
+      else: discard
       inc i
     if rotate:
       cmdKeyRotate(otpFlag, publicKey, secretKey, credsCsv)
@@ -2603,36 +2607,32 @@ proc main() =
     while i < args.len:
       case args[i]
       of "--list": list = true
-      of "--kill": kill = args[i+1]; inc i
-      of "--info": info = args[i+1]; inc i
-      of "--freeze": freeze = args[i+1]; inc i
-      of "--unfreeze": unfreeze = args[i+1]; inc i
-      of "--boost": boost = args[i+1]; inc i
-      of "--unboost": unboost = args[i+1]; inc i
-      of "--execute": execute = args[i+1]; inc i
-      of "--command": command = args[i+1]; inc i
-      of "--snapshot":
-        if i + 1 < args.len: snapshotId = args[i+1]; inc i
-      of "--snapshot-name":
-        if i + 1 < args.len: snapshotName = args[i+1]; inc i
+      of "--kill": kill = requireArg(args, i, args[i])
+      of "--info": info = requireArg(args, i, args[i])
+      of "--freeze": freeze = requireArg(args, i, args[i])
+      of "--unfreeze": unfreeze = requireArg(args, i, args[i])
+      of "--boost": boost = requireArg(args, i, args[i])
+      of "--unboost": unboost = requireArg(args, i, args[i])
+      of "--execute": execute = requireArg(args, i, args[i])
+      of "--command": command = requireArg(args, i, args[i])
+      of "--snapshot": snapshotId = requireArg(args, i, args[i])
+      of "--snapshot-name": snapshotName = requireArg(args, i, args[i])
       of "--hot": hot = true
-      of "--shell": shell = args[i+1]; inc i
-      of "-n", "--network": network = args[i+1]; inc i
+      of "--shell": shell = requireArg(args, i, args[i])
+      of "-n", "--network": network = requireArg(args, i, args[i])
       of "-v", "--vcpu": vcpu = parseVcpuArg(args, i)
       of "--tmux": tmux = true
       of "--screen": screen = true
       of "-k":
-        if i + 1 < args.len:
-          if secretKey == "": publicKey = args[i+1]
-          inc i
+        let val = requireArg(args, i, args[i])
+        if secretKey == "": publicKey = val
       of "-f":
-        let file = args[i+1]
+        let file = requireArg(args, i, args[i])
         if fileExists(file):
           inputFiles.add(file)
         else:
           stderr.writeLine("Error: File not found: " & file)
           quit(1)
-        inc i
       else: discard
       inc i
     if snapshotId != "":
@@ -2668,12 +2668,11 @@ proc main() =
       i = 4
       while i < args.len:
         case args[i]
-        of "-e", "--env": svcEnvs.add(args[i+1]); inc i
-        of "--env-file": svcEnvFile = args[i+1]; inc i
+        of "-e", "--env": svcEnvs.add(requireArg(args, i, args[i]))
+        of "--env-file": svcEnvFile = requireArg(args, i, args[i])
         of "-k":
-          if i + 1 < args.len:
-            if secretKey == "": publicKey = args[i+1]
-            inc i
+          let val = requireArg(args, i, args[i])
+          if secretKey == "": publicKey = val
         else: discard
         inc i
       cmdService(name, ports, bootstrap, bootstrapFile, serviceType, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, network, vcpu, unfreezeOnDemand, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey)
@@ -2681,53 +2680,52 @@ proc main() =
 
     while i < args.len:
       case args[i]
-      of "--name": name = args[i+1]; inc i
-      of "--ports": ports = args[i+1]; inc i
-      of "--domains": domains = args[i+1]; inc i
-      of "--bootstrap": bootstrap = args[i+1]; inc i
-      of "--bootstrap-file": bootstrapFile = args[i+1]; inc i
-      of "--type": serviceType = args[i+1]; inc i
+      of "--name": name = requireArg(args, i, args[i])
+      of "--ports": ports = requireArg(args, i, args[i])
+      of "--domains": domains = requireArg(args, i, args[i])
+      of "--bootstrap": bootstrap = requireArg(args, i, args[i])
+      of "--bootstrap-file": bootstrapFile = requireArg(args, i, args[i])
+      of "--type": serviceType = requireArg(args, i, args[i])
       of "--list": list = true
-      of "--info": info = args[i+1]; inc i
-      of "--logs": logs = args[i+1]; inc i
-      of "--tail": tail = args[i+1]; inc i
-      of "--freeze": sleep = args[i+1]; inc i
-      of "--unfreeze": wake = args[i+1]; inc i
-      of "--destroy": destroy = args[i+1]; inc i
-      of "--resize": resize = args[i+1]; inc i
-      of "--execute": execute = args[i+1]; inc i
-      of "--command": command = args[i+1]; inc i
-      of "--dump-bootstrap": dumpBootstrap = args[i+1]; inc i
-      of "--dump-file": dumpFile = args[i+1]; inc i
-      of "--lock": lock = args[i+1]; inc i
-      of "--unlock": unlock = args[i+1]; inc i
-      of "--redeploy": redeploy = args[i+1]; inc i
-      of "--snapshot":
-        if i + 1 < args.len: snapshotId = args[i+1]; inc i
-      of "--snapshot-name":
-        if i + 1 < args.len: snapshotName = args[i+1]; inc i
+      of "--info": info = requireArg(args, i, args[i])
+      of "--logs": logs = requireArg(args, i, args[i])
+      of "--tail": tail = requireArg(args, i, args[i])
+      of "--freeze": sleep = requireArg(args, i, args[i])
+      of "--unfreeze": wake = requireArg(args, i, args[i])
+      of "--destroy": destroy = requireArg(args, i, args[i])
+      of "--resize": resize = requireArg(args, i, args[i])
+      of "--execute": execute = requireArg(args, i, args[i])
+      of "--command": command = requireArg(args, i, args[i])
+      of "--dump-bootstrap": dumpBootstrap = requireArg(args, i, args[i])
+      of "--dump-file": dumpFile = requireArg(args, i, args[i])
+      of "--lock": lock = requireArg(args, i, args[i])
+      of "--unlock": unlock = requireArg(args, i, args[i])
+      of "--redeploy": redeploy = requireArg(args, i, args[i])
+      of "--snapshot": snapshotId = requireArg(args, i, args[i])
+      of "--snapshot-name": snapshotName = requireArg(args, i, args[i])
       of "--hot": hot = true
-      of "-n", "--network": network = args[i+1]; inc i
+      of "-n", "--network": network = requireArg(args, i, args[i])
       of "-v", "--vcpu": vcpu = parseVcpuArg(args, i); resizeVcpu = vcpu
       of "-k":
-        if i + 1 < args.len:
-          if secretKey == "": publicKey = args[i+1]
-          inc i
-      of "-e", "--env": svcEnvs.add(args[i+1]); inc i
-      of "--env-file": svcEnvFile = args[i+1]; inc i
+        let val = requireArg(args, i, args[i])
+        if secretKey == "": publicKey = val
+      of "-e", "--env": svcEnvs.add(requireArg(args, i, args[i]))
+      of "--env-file": svcEnvFile = requireArg(args, i, args[i])
       of "--unfreeze-on-demand": unfreezeOnDemand = true
       of "--set-unfreeze-on-demand":
-        setUnfreezeOnDemand = args[i+1]
-        setUnfreezeOnDemandEnabled = args[i+2]
-        inc i, 2
+        let flag = args[i]
+        if i + 2 >= args.len:
+          stderr.writeLine(RED & "Error: " & flag & " requires ID and ENABLED" & RESET)
+          quit(1)
+        setUnfreezeOnDemand = requireArg(args, i, flag)
+        setUnfreezeOnDemandEnabled = requireArg(args, i, flag)
       of "-f":
-        let file = args[i+1]
+        let file = requireArg(args, i, args[i])
         if fileExists(file):
           inputFiles.add(file)
         else:
           stderr.writeLine("Error: File not found: " & file)
           quit(1)
-        inc i
       else: discard
       inc i
     if snapshotId != "":
@@ -2745,19 +2743,20 @@ proc main() =
   i = 0
   while i < args.len:
     case args[i]
-    of "-e", "--env": envs.add(args[i+1]); inc i
+    of "-e", "--env": envs.add(requireArg(args, i, args[i]))
     of "-a", "--artifacts": artifacts = true
     of "-o", "--output":
       if i + 1 >= args.len:
         stderr.writeLine(RED & "Error: " & args[i] & " requires a directory" & RESET)
         quit(1)
-      outDir = args[i+1]; artifacts = true; inc i
-    of "-n", "--network": network = args[i+1]; inc i
+      inc i
+      outDir = args[i]
+      artifacts = true
+    of "-n", "--network": network = requireArg(args, i, args[i])
     of "-v", "--vcpu": vcpu = parseVcpuArg(args, i)
     of "-k":
-      if i + 1 < args.len:
-        if secretKey == "": publicKey = args[i+1]
-        inc i
+      let val = requireArg(args, i, args[i])
+      if secretKey == "": publicKey = val
     of "-p": inc i  # already handled in pre-scan
     of "--account": inc i  # already handled in pre-scan
     else:

@@ -1657,6 +1657,16 @@ string NormalizeOs(string? os)
     throw new ArgumentException($"invalid --os '{os}' (expected linux or freebsd)");
 }
 
+static string RequireArg(string[] args, ref int i, string flag)
+{
+    if (i + 1 >= args.Length)
+    {
+        Console.Error.WriteLine($"{RED}Error: {flag} requires a value{RESET}");
+        Environment.Exit(1);
+    }
+    return args[++i];
+}
+
 Args ParseArgs(string[] args)
 {
     var result = new Args();
@@ -1679,8 +1689,8 @@ Args ParseArgs(string[] args)
                 if (i + 1 < args.Length && !args[i + 1].StartsWith("-")) result.EnvTarget = args[++i];
             }
         }
-        else if (arg == "-k" || arg == "--api-key") result.ApiKey = args[++i];
-        else if (arg == "-n" || arg == "--network") result.Network = args[++i];
+        else if (arg == "-k" || arg == "--api-key") result.ApiKey = RequireArg(args, ref i, arg);
+        else if (arg == "-n" || arg == "--network") result.Network = RequireArg(args, ref i, arg);
         else if (arg == "--os") result.Os = NormalizeOs(i + 1 < args.Length ? args[++i] : "");
         else if (arg.StartsWith("--os=")) result.Os = NormalizeOs(arg[5..]);
         else if (arg == "-v" || arg == "--vcpu")
@@ -1692,9 +1702,9 @@ Args ParseArgs(string[] args)
                 Environment.Exit(1);
             }
         }
-        else if (arg == "-e" || arg == "--env") result.Env.Add(args[++i]);
-        else if (arg == "--env-file") result.EnvFile = args[++i];
-        else if (arg == "-f" || arg == "--file" || arg == "--files") result.Files.Add(args[++i]);
+        else if (arg == "-e" || arg == "--env") result.Env.Add(RequireArg(args, ref i, arg));
+        else if (arg == "--env-file") result.EnvFile = RequireArg(args, ref i, arg);
+        else if (arg == "-f" || arg == "--file" || arg == "--files") result.Files.Add(RequireArg(args, ref i, arg));
         else if (arg == "-a" || arg == "--artifacts") result.Artifacts = true;
         else if (arg == "-o" || arg == "--output" || arg == "--output-dir")
         {
@@ -1714,105 +1724,113 @@ Args ParseArgs(string[] args)
             else if (result.Command == "snapshot") result.SnapshotList = true;
             else if (result.Command == "image") result.ImageList = true;
         }
-        else if (arg == "-s" || arg == "--shell") result.SessionShell = args[++i];
-        else if (arg == "--kill") result.SessionKill = args[++i];
-        else if (arg == "--name") result.ServiceName = args[++i];
-        else if (arg == "--snapshot-name") result.SnapshotName = args[++i];
+        else if (arg == "-s" || arg == "--shell") result.SessionShell = RequireArg(args, ref i, arg);
+        else if (arg == "--kill") result.SessionKill = RequireArg(args, ref i, arg);
+        else if (arg == "--name") result.ServiceName = RequireArg(args, ref i, arg);
+        else if (arg == "--snapshot-name") result.SnapshotName = RequireArg(args, ref i, arg);
         else if (arg == "--hot") result.SnapshotHot = true;
-        else if (arg == "--ports") result.ServicePorts = args[++i];
-        else if (arg == "--domains") result.ServiceDomains = args[++i];
+        else if (arg == "--ports") result.ServicePorts = RequireArg(args, ref i, arg);
+        else if (arg == "--domains") result.ServiceDomains = RequireArg(args, ref i, arg);
         else if (arg == "--type")
         {
-            var val = args[++i];
+            var val = RequireArg(args, ref i, arg);
             if (result.Command == "snapshot") result.SnapshotCloneType = val;
             else result.ServiceType = val;
         }
-        else if (arg == "--bootstrap") result.ServiceBootstrap = args[++i];
-        else if (arg == "--bootstrap-file") result.ServiceBootstrapFile = args[++i];
+        else if (arg == "--bootstrap") result.ServiceBootstrap = RequireArg(args, ref i, arg);
+        else if (arg == "--bootstrap-file") result.ServiceBootstrapFile = RequireArg(args, ref i, arg);
         else if (arg == "--info")
         {
-            var val = args[++i];
+            var val = RequireArg(args, ref i, arg);
             if (result.Command == "service") result.ServiceInfo = val;
             else if (result.Command == "snapshot") result.SnapshotInfo = val;
             else if (result.Command == "image") result.ImageInfo = val;
         }
-        else if (arg == "--logs") result.ServiceLogs = args[++i];
-        else if (arg == "--tail") result.ServiceTail = args[++i];
+        else if (arg == "--logs") result.ServiceLogs = RequireArg(args, ref i, arg);
+        else if (arg == "--tail") result.ServiceTail = RequireArg(args, ref i, arg);
         else if (arg == "--freeze")
         {
-            var val = args[++i];
+            var val = RequireArg(args, ref i, arg);
             if (result.Command == "session") result.SessionFreeze = val;
             else result.ServiceSleep = val;
         }
         else if (arg == "--unfreeze")
         {
-            var val = args[++i];
+            var val = RequireArg(args, ref i, arg);
             if (result.Command == "session") result.SessionUnfreeze = val;
             else result.ServiceWake = val;
         }
-        else if (arg == "--boost") result.SessionBoost = args[++i];
-        else if (arg == "--unboost") result.SessionUnboost = args[++i];
+        else if (arg == "--boost") result.SessionBoost = RequireArg(args, ref i, arg);
+        else if (arg == "--unboost") result.SessionUnboost = RequireArg(args, ref i, arg);
         else if (arg == "--snapshot")
         {
-            var val = args[++i];
+            var val = RequireArg(args, ref i, arg);
             if (result.Command == "session") result.SessionSnapshot = val;
             else if (result.Command == "service") result.ServiceSnapshot = val;
         }
-        else if (arg == "--destroy") result.ServiceDestroy = args[++i];
+        else if (arg == "--destroy") result.ServiceDestroy = RequireArg(args, ref i, arg);
         else if (arg == "--lock")
         {
-            var val = args[++i];
+            var val = RequireArg(args, ref i, arg);
             if (result.Command == "service") result.ServiceLock = val;
             else if (result.Command == "snapshot") result.SnapshotLock = val;
             else if (result.Command == "image") result.ImageLock = val;
         }
         else if (arg == "--unlock")
         {
-            var val = args[++i];
+            var val = RequireArg(args, ref i, arg);
             if (result.Command == "service") result.ServiceUnlock = val;
             else if (result.Command == "snapshot") result.SnapshotUnlock = val;
             else if (result.Command == "image") result.ImageUnlock = val;
         }
-        else if (arg == "--resize") result.ServiceResize = args[++i];
-        else if (arg == "--redeploy") result.ServiceRedeploy = args[++i];
-        else if (arg == "--execute") result.ServiceExecute = args[++i];
-        else if (arg == "--command") result.ServiceCommand = args[++i];
-        else if (arg == "--dump-bootstrap") result.ServiceDumpBootstrap = args[++i];
-        else if (arg == "--dump-file") result.ServiceDumpFile = args[++i];
-        else if (arg == "--unfreeze-on-demand") result.ServiceUnfreezeOnDemand = args[++i];
-        else if (arg == "--unfreeze-on-demand-enabled") result.ServiceUnfreezeOnDemandEnabled = args[++i].ToLower() == "true";
+        else if (arg == "--resize") result.ServiceResize = RequireArg(args, ref i, arg);
+        else if (arg == "--redeploy") result.ServiceRedeploy = RequireArg(args, ref i, arg);
+        else if (arg == "--execute") result.ServiceExecute = RequireArg(args, ref i, arg);
+        else if (arg == "--command") result.ServiceCommand = RequireArg(args, ref i, arg);
+        else if (arg == "--dump-bootstrap") result.ServiceDumpBootstrap = RequireArg(args, ref i, arg);
+        else if (arg == "--dump-file") result.ServiceDumpFile = RequireArg(args, ref i, arg);
+        else if (arg == "--unfreeze-on-demand") result.ServiceUnfreezeOnDemand = RequireArg(args, ref i, arg);
+        else if (arg == "--unfreeze-on-demand-enabled") result.ServiceUnfreezeOnDemandEnabled = RequireArg(args, ref i, arg).ToLower() == "true";
         else if (arg == "--with-unfreeze-on-demand") result.ServiceCreateUnfreezeOnDemand = true;
-        else if (arg == "--show-freeze-page") result.ServiceShowFreezePage = args[++i];
-        else if (arg == "--show-freeze-page-enabled") result.ServiceShowFreezePageEnabled = args[++i].ToLower() == "true";
+        else if (arg == "--show-freeze-page") result.ServiceShowFreezePage = RequireArg(args, ref i, arg);
+        else if (arg == "--show-freeze-page-enabled") result.ServiceShowFreezePageEnabled = RequireArg(args, ref i, arg).ToLower() == "true";
         else if (arg == "--buy-credit") result.KeyBuyCredit = true;
         else if (arg == "--rotate") result.KeyRotate = true;
-        else if (arg == "--otp") result.KeyOtp = args[++i];
-        else if (arg == "--account") result.Account = int.Parse(args[++i]);
+        else if (arg == "--otp") result.KeyOtp = RequireArg(args, ref i, arg);
+        else if (arg == "--account")
+        {
+            if (!int.TryParse(RequireArg(args, ref i, arg), out var acct) || acct < 0)
+            {
+                Console.Error.WriteLine($"{RED}Error: --account must be a non-negative integer{RESET}");
+                Environment.Exit(1);
+            }
+            result.Account = acct;
+        }
         // Snapshot options
         else if (arg == "--delete")
         {
-            var val = args[++i];
+            var val = RequireArg(args, ref i, arg);
             if (result.Command == "snapshot") result.SnapshotDelete = val;
             else if (result.Command == "image") result.ImageDelete = val;
         }
         else if (arg == "--clone")
         {
-            var val = args[++i];
+            var val = RequireArg(args, ref i, arg);
             if (result.Command == "snapshot") result.SnapshotClone = val;
             else if (result.Command == "image") result.ImageClone = val;
         }
-        else if (arg == "--clone-type") result.SnapshotCloneType = args[++i];
-        else if (arg == "--restore" && result.Command == "snapshot") result.SnapshotRestore = args[++i];
+        else if (arg == "--clone-type") result.SnapshotCloneType = RequireArg(args, ref i, arg);
+        else if (arg == "--restore" && result.Command == "snapshot") result.SnapshotRestore = RequireArg(args, ref i, arg);
         // Image options
-        else if (arg == "--publish") result.ImagePublish = args[++i];
-        else if (arg == "--source-type") result.ImageSourceType = args[++i];
-        else if (arg == "--description") result.ImageDescription = args[++i];
+        else if (arg == "--publish") result.ImagePublish = RequireArg(args, ref i, arg);
+        else if (arg == "--source-type") result.ImageSourceType = RequireArg(args, ref i, arg);
+        else if (arg == "--description") result.ImageDescription = RequireArg(args, ref i, arg);
         else if (arg == "--visibility")
         {
-            result.ImageVisibility = args[++i];
+            result.ImageVisibility = RequireArg(args, ref i, arg);
             if (i + 1 < args.Length && !args[i + 1].StartsWith("-")) result.ImageVisibilityMode = args[++i];
         }
-        else if (arg == "--spawn") result.ImageSpawn = args[++i];
+        else if (arg == "--spawn") result.ImageSpawn = RequireArg(args, ref i, arg);
         else if (result.Command == "image" && (arg == "--owned" || arg == "--shared" || arg == "--public"))
             result.ImageFilter = arg.Substring(2);
         else if (result.Command == "image" && (arg == "--grant" || arg == "--revoke" || arg == "--transfer"))
@@ -1828,7 +1846,7 @@ Args ParseArgs(string[] args)
             else if (arg == "--revoke") result.ImageRevoke = imgId;
             else result.ImageTransfer = imgId;
         }
-        else if (result.Command == "image" && arg == "--trusted") result.ImageTrusted = args[++i];
+        else if (result.Command == "image" && arg == "--trusted") result.ImageTrusted = RequireArg(args, ref i, arg);
         // Languages options
         else if (arg == "--json") result.LanguagesJson = true;
         else if (!arg.StartsWith("-")) result.SourceFile = arg;

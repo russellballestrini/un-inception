@@ -1202,7 +1202,7 @@ dispatch([]) ->
     io:format("~nGlobal options:~n"),
     io:format("  --account N    Use accounts.csv row N (bypasses env vars)~n"),
     io:format("  --os OS        Target OS: linux (default) or freebsd (execute, session, service)~n"),
-    io:format("Session options: --list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --snapshot ID, --restore ID~n"),
+    io:format("Session options: --list, --kill ID, --freeze ID, --unfreeze ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --snapshot ID, --restore ID~n"),
     halt(1);
 
 dispatch(["session" | Rest]) ->
@@ -1512,6 +1512,20 @@ session_command(["--kill", SessionId | _]) ->
     _ = curl_delete(ApiKey, "/sessions/" ++ rid(SessionId)),
     io:format("\033[32mSession terminated: ~s\033[0m~n", [SessionId]);
 
+session_command(["--freeze", SessionId | _]) ->
+    cli_session_freeze(SessionId);
+
+session_command(["--freeze"]) ->
+    io:format(standard_error, "\033[31mError: --freeze requires session ID\033[0m~n", []),
+    halt(1);
+
+session_command(["--unfreeze", SessionId | _]) ->
+    cli_session_unfreeze(SessionId);
+
+session_command(["--unfreeze"]) ->
+    io:format(standard_error, "\033[31mError: --unfreeze requires session ID\033[0m~n", []),
+    halt(1);
+
 session_command(["--boost", SessionId | Rest]) ->
     Vcpu = parse_boost_vcpu(Rest, 2),
     ApiKey = get_api_key(),
@@ -1559,26 +1573,51 @@ session_command(["--restore", SnapshotId | _Rest]) ->
 
 session_command(Args) ->
     validate_session_args(Args),
+    case {get_session_flag_opt("--freeze", Args), get_session_flag_opt("--unfreeze", Args)} of
+        {FreezeId, _} when FreezeId =/= undefined ->
+            cli_session_freeze(FreezeId);
+        {_, UnfreezeId} when UnfreezeId =/= undefined ->
+            cli_session_unfreeze(UnfreezeId);
+        _ ->
+            ApiKey = get_api_key(),
+            Shell = get_shell_opt(Args, "bash"),
+            Network = get_network_opt(Args),
+            Vcpu = get_vcpu_opt(Args),
+            NetworkJson = case Network of
+                undefined -> "";
+                N -> ",\"network_mode\":\"" ++ escape_json(N) ++ "\""
+            end,
+            VcpuJson = case Vcpu of
+                undefined -> "";
+                V -> ",\"vcpu\":" ++ integer_to_list(V)
+            end,
+            InputFiles = get_input_files(Args),
+            InputFilesJson = build_input_files_json(InputFiles),
+            Json = "{\"shell\":\"" ++ escape_json(Shell) ++ "\"" ++ NetworkJson ++ VcpuJson ++ InputFilesJson ++ cli_os_json() ++ "}",
+            TmpFile = write_temp_file(Json),
+            Response = curl_post(ApiKey, "/sessions", TmpFile),
+            file:delete(TmpFile),
+            io:format("\033[33mSession created (WebSocket required)\033[0m~n"),
+            io:format("~s~n", [Response])
+    end.
+
+cli_session_freeze(SessionId) ->
     ApiKey = get_api_key(),
-    Shell = get_shell_opt(Args, "bash"),
-    Network = get_network_opt(Args),
-    Vcpu = get_vcpu_opt(Args),
-    NetworkJson = case Network of
-        undefined -> "";
-        N -> ",\"network_mode\":\"" ++ escape_json(N) ++ "\""
-    end,
-    VcpuJson = case Vcpu of
-        undefined -> "";
-        V -> ",\"vcpu\":" ++ integer_to_list(V)
-    end,
-    InputFiles = get_input_files(Args),
-    InputFilesJson = build_input_files_json(InputFiles),
-    Json = "{\"shell\":\"" ++ escape_json(Shell) ++ "\"" ++ NetworkJson ++ VcpuJson ++ InputFilesJson ++ cli_os_json() ++ "}",
-    TmpFile = write_temp_file(Json),
-    Response = curl_post(ApiKey, "/sessions", TmpFile),
+    TmpFile = write_temp_file("{}"),
+    _ = curl_post(ApiKey, "/sessions/" ++ rid(SessionId) ++ "/freeze", TmpFile),
     file:delete(TmpFile),
-    io:format("\033[33mSession created (WebSocket required)\033[0m~n"),
-    io:format("~s~n", [Response]).
+    io:format("\033[32mSession frozen: ~s\033[0m~n", [SessionId]).
+
+cli_session_unfreeze(SessionId) ->
+    ApiKey = get_api_key(),
+    TmpFile = write_temp_file("{}"),
+    _ = curl_post(ApiKey, "/sessions/" ++ rid(SessionId) ++ "/unfreeze", TmpFile),
+    file:delete(TmpFile),
+    io:format("\033[32mSession unfreezing: ~s\033[0m~n", [SessionId]).
+
+get_session_flag_opt(_Flag, []) -> undefined;
+get_session_flag_opt(Flag, [Flag, Val | _]) -> Val;
+get_session_flag_opt(Flag, [_ | Rest]) -> get_session_flag_opt(Flag, Rest).
 
 validate_session_args([]) -> ok;
 validate_session_args(["--shell", _ | Rest]) -> validate_session_args(Rest);
@@ -1588,6 +1627,15 @@ validate_session_args(["-n", _ | Rest]) -> validate_session_args(Rest);
 validate_session_args(["--network", _ | Rest]) -> validate_session_args(Rest);
 validate_session_args(["-v", _ | Rest]) -> validate_session_args(Rest);
 validate_session_args(["--vcpu", _ | Rest]) -> validate_session_args(Rest);
+validate_session_args(["-k", _ | Rest]) -> validate_session_args(Rest);
+validate_session_args(["--freeze", _ | Rest]) -> validate_session_args(Rest);
+validate_session_args(["--freeze"]) ->
+    io:format(standard_error, "\033[31mError: --freeze requires session ID\033[0m~n", []),
+    halt(1);
+validate_session_args(["--unfreeze", _ | Rest]) -> validate_session_args(Rest);
+validate_session_args(["--unfreeze"]) ->
+    io:format(standard_error, "\033[31mError: --unfreeze requires session ID\033[0m~n", []),
+    halt(1);
 validate_session_args(["--boost", _ | Rest]) -> validate_session_args(Rest);
 validate_session_args(["--unboost", _ | Rest]) -> validate_session_args(Rest);
 validate_session_args(["--snapshot", _ | Rest]) -> validate_session_args(Rest);

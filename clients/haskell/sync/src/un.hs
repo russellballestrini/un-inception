@@ -272,6 +272,7 @@ data SessionOpts = SessionOpts
   }
 
 data SessionAction = SessionList | SessionKill String | SessionCreate
+                   | SessionFreeze String | SessionUnfreeze String
                    | SessionSnapshot String | SessionRestore String
                    | SessionBoost String | SessionUnboost String
 
@@ -428,6 +429,10 @@ parseSession args = case parseSessionArgs args defaultSessionOpts of
     parseSessionArgs [] opts = Right opts
     parseSessionArgs ("--list":rest) opts = parseSessionArgs rest opts { sessAction = SessionList }
     parseSessionArgs ("--kill":id:rest) opts = parseSessionArgs rest opts { sessAction = SessionKill id }
+    parseSessionArgs ("--freeze":sid:rest) opts = parseSessionArgs rest opts { sessAction = SessionFreeze sid }
+    parseSessionArgs ("--freeze":[]) _ = Left "Error: --freeze requires a session ID"
+    parseSessionArgs ("--unfreeze":sid:rest) opts = parseSessionArgs rest opts { sessAction = SessionUnfreeze sid }
+    parseSessionArgs ("--unfreeze":[]) _ = Left "Error: --unfreeze requires a session ID"
     parseSessionArgs ("--boost":id:rest) opts = parseSessionArgs rest opts { sessAction = SessionBoost id }
     parseSessionArgs ("--unboost":id:rest) opts = parseSessionArgs rest opts { sessAction = SessionUnboost id }
     parseSessionArgs ("--snapshot":id:rest) opts = parseSessionArgs rest opts { sessAction = SessionSnapshot id }
@@ -1624,6 +1629,12 @@ sessionCommand opts = do
     SessionKill sid -> do
       (_, stdout, _) <- curlDelete apiKey ((apiBase ++ "/sessions/") ++ validateResourceId sid)
       putStrLn $ green ++ "Session terminated: " ++ sid ++ reset
+    SessionFreeze sid -> do
+      (_, _, _) <- curlPost apiKey ((apiBase ++ "/sessions/") ++ validateResourceId sid ++ "/freeze") "{}"
+      putStrLn $ green ++ "Session frozen: " ++ sid ++ reset
+    SessionUnfreeze sid -> do
+      (_, _, _) <- curlPost apiKey ((apiBase ++ "/sessions/") ++ validateResourceId sid ++ "/unfreeze") "{}"
+      putStrLn $ green ++ "Session unfreezing: " ++ sid ++ reset
     SessionBoost sid -> do
       let vcpu = maybe 2 id (sessVcpu opts)
       when (vcpu < 1 || vcpu > 8) $ do

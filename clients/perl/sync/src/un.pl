@@ -2391,6 +2391,14 @@ sub main {
     }
 
     my $i = 0;
+    my $require_arg = sub {
+        my ($flag) = @_;
+        if ($i + 1 >= @ARGV) {
+            print STDERR "${RED}Error: $flag requires a value${RESET}\n";
+            exit 1;
+        }
+        return $ARGV[++$i];
+    };
     while ($i < @ARGV) {
         my $arg = $ARGV[$i];
 
@@ -2398,15 +2406,15 @@ sub main {
             $arg eq 'image' || $arg eq 'key' || $arg eq 'languages') {
             $options{command} = $arg;
         } elsif ($arg eq '-e' || $arg eq '--env') {
-            push @{$options{env}}, $ARGV[++$i];
+            push @{$options{env}}, $require_arg->($arg);
         } elsif ($arg eq '-f') {
-            push @{$options{files}}, $ARGV[++$i];
+            push @{$options{files}}, $require_arg->($arg);
         } elsif ($arg eq '-a' || $arg eq '--artifacts') {
             $options{artifacts} = 1;
         } elsif ($arg eq '-o' || $arg eq '--output') {
-            $options{output_dir} = $ARGV[++$i];
+            $options{output_dir} = $require_arg->($arg);
         } elsif ($arg eq '-n' || $arg eq '--network') {
-            $options{network} = $ARGV[++$i];
+            $options{network} = $require_arg->($arg);
         } elsif ($arg eq '-v' || $arg eq '--vcpu') {
             if ($i + 1 >= @ARGV) {
                 print STDERR "${RED}Error: $arg requires an integer value (1-8)${RESET}\n";
@@ -2419,100 +2427,104 @@ sub main {
             }
             $options{vcpu} = int($raw);
         } elsif ($arg eq '-s' || $arg eq '--shell') {
-            ++$i;
-            $options{language} = $ARGV[$i] if !$options{command};
-            $options{shell} = $ARGV[$i] if $options{command} && ($options{command} eq 'session' || $options{command} eq 'snapshot');
+            my $val = $require_arg->($arg);
+            $options{language} = $val if !$options{command};
+            $options{shell} = $val if $options{command} && ($options{command} eq 'session' || $options{command} eq 'snapshot');
         } elsif ($arg eq '-l' || $arg eq '--list') {
             $options{list} = 1;
         } elsif ($arg eq '--info') {
-            $options{info} = $ARGV[++$i];
+            $options{info} = $require_arg->($arg);
         } elsif ($arg eq '--kill') {
-            $options{kill} = $ARGV[++$i];
+            $options{kill} = $require_arg->($arg);
         } elsif ($arg eq '--freeze') {
-            $options{freeze} = $ARGV[++$i];
+            $options{freeze} = $require_arg->($arg);
         } elsif ($arg eq '--unfreeze') {
-            $options{unfreeze} = $ARGV[++$i];
+            $options{unfreeze} = $require_arg->($arg);
         } elsif ($arg eq '--lock') {
-            $options{lock} = $ARGV[++$i];
+            $options{lock} = $require_arg->($arg);
         } elsif ($arg eq '--unlock') {
-            $options{unlock} = $ARGV[++$i];
+            $options{unlock} = $require_arg->($arg);
         } elsif ($arg eq '--boost') {
-            $options{boost} = $ARGV[++$i];
+            $options{boost} = $require_arg->($arg);
         } elsif ($arg eq '--unboost') {
-            $options{unboost} = $ARGV[++$i];
+            $options{unboost} = $require_arg->($arg);
         } elsif ($arg eq '--destroy') {
-            $options{destroy} = $ARGV[++$i];
+            $options{destroy} = $require_arg->($arg);
         } elsif ($arg eq '--resize') {
-            $options{resize} = $ARGV[++$i];
+            $options{resize} = $require_arg->($arg);
         } elsif ($arg eq '--redeploy') {
-            $options{redeploy} = $ARGV[++$i];
+            $options{redeploy} = $require_arg->($arg);
         } elsif ($arg eq '--logs') {
-            $options{logs} = $ARGV[++$i];
+            $options{logs} = $require_arg->($arg);
         } elsif ($arg eq '--lines') {
-            $options{lines} = $ARGV[++$i];
+            $options{lines} = $require_arg->($arg);
         } elsif ($arg eq '--execute') {
-            $options{execute} = $ARGV[++$i];
+            $options{execute} = $require_arg->($arg);
         } elsif ($arg eq '--command') {
-            $options{command_str} = $ARGV[++$i];
+            $options{command_str} = $require_arg->($arg);
         } elsif ($arg eq '--name') {
-            $options{name} = $ARGV[++$i];
+            $options{name} = $require_arg->($arg);
         } elsif ($arg eq '--ports') {
-            $options{ports} = $ARGV[++$i];
+            $options{ports} = $require_arg->($arg);
         } elsif ($arg eq '--domains') {
-            $options{domains} = $ARGV[++$i];
+            $options{domains} = $require_arg->($arg);
         } elsif ($arg eq '--type') {
-            $options{type} = $ARGV[++$i];
+            $options{type} = $require_arg->($arg);
         } elsif ($arg eq '--bootstrap') {
-            $options{bootstrap} = $ARGV[++$i];
+            $options{bootstrap} = $require_arg->($arg);
         } elsif ($arg eq '--bootstrap-file') {
-            $options{bootstrap_file} = $ARGV[++$i];
+            $options{bootstrap_file} = $require_arg->($arg);
         } elsif ($arg eq '--env-file') {
-            $options{env_file} = $ARGV[++$i];
+            $options{env_file} = $require_arg->($arg);
         } elsif ($arg eq '--snapshot') {
-            $options{snapshot} = $ARGV[++$i];
+            $options{snapshot} = $require_arg->($arg);
         } elsif ($arg eq '--snapshot-name') {
-            $options{snapshot_name} = $ARGV[++$i];
+            $options{snapshot_name} = $require_arg->($arg);
         } elsif ($arg eq '--hot') {
             $options{hot} = 1;
         } elsif ($arg eq '--restore') {
-            $options{restore} = $ARGV[++$i];
+            $options{restore} = $require_arg->($arg);
         } elsif ($arg eq '--delete') {
-            $options{delete} = $ARGV[++$i];
+            $options{delete} = $require_arg->($arg);
         } elsif ($arg eq '--clone') {
-            $options{clone} = $ARGV[++$i];
+            $options{clone} = $require_arg->($arg);
         } elsif ($arg eq '--clone-type') {
-            $options{clone_type} = $ARGV[++$i];
+            $options{clone_type} = $require_arg->($arg);
         } elsif ($arg eq '--clone-name') {
-            $options{clone_name} = $ARGV[++$i];
+            $options{clone_name} = $require_arg->($arg);
         } elsif ($arg eq '--publish') {
-            $options{publish} = $ARGV[++$i];
+            $options{publish} = $require_arg->($arg);
         } elsif ($arg eq '--source-type') {
-            $options{source_type} = $ARGV[++$i];
+            $options{source_type} = $require_arg->($arg);
         } elsif ($arg eq '--visibility') {
-            $options{visibility_id} = $ARGV[++$i];
-            $options{visibility_mode} = $ARGV[++$i];
+            if ($i + 2 >= @ARGV) {
+                print STDERR "${RED}Error: --visibility requires ID and MODE${RESET}\n";
+                exit 1;
+            }
+            $options{visibility_id} = $require_arg->($arg);
+            $options{visibility_mode} = $require_arg->($arg);
         } elsif ($arg eq '--spawn') {
-            $options{spawn} = $ARGV[++$i];
+            $options{spawn} = $require_arg->($arg);
         } elsif ($arg eq '--grant-access' || $arg eq '--grant') {
-            $options{grant_access} = $ARGV[++$i];
+            $options{grant_access} = $require_arg->($arg);
         } elsif ($arg eq '--revoke-access' || $arg eq '--revoke') {
-            $options{revoke_access} = $ARGV[++$i];
+            $options{revoke_access} = $require_arg->($arg);
         } elsif ($arg eq '--list-trusted' || $arg eq '--trusted') {
-            $options{list_trusted} = $ARGV[++$i];
+            $options{list_trusted} = $require_arg->($arg);
         } elsif ($arg eq '--trusted-key') {
-            $options{trusted_key} = $ARGV[++$i];
+            $options{trusted_key} = $require_arg->($arg);
         } elsif ($arg eq '--transfer') {
-            $options{transfer} = $ARGV[++$i];
+            $options{transfer} = $require_arg->($arg);
         } elsif ($arg eq '--to-key') {
-            $options{to_key} = $ARGV[++$i];
+            $options{to_key} = $require_arg->($arg);
         } elsif ($arg eq '--filter') {
-            $options{filter} = $ARGV[++$i];
+            $options{filter} = $require_arg->($arg);
         } elsif ($arg eq '--owned' || $arg eq '--shared' || $arg eq '--public') {
             # Image list filters: GET /images/{owned,shared,public}
             $options{list} = 1;
             ($options{filter} = $arg) =~ s/^--//;
         } elsif ($arg eq '--description') {
-            $options{description} = $ARGV[++$i];
+            $options{description} = $require_arg->($arg);
         } elsif ($arg eq '--tmux') {
             $options{tmux} = 1;
         } elsif ($arg eq '--screen') {
@@ -2520,8 +2532,12 @@ sub main {
         } elsif ($arg eq '--unfreeze-on-demand') {
             $options{unfreeze_on_demand} = 1;
         } elsif ($arg eq '--set-unfreeze-on-demand') {
-            $options{set_unfreeze_on_demand} = $ARGV[++$i];
-            $options{set_unfreeze_on_demand_value} = ($ARGV[++$i] =~ /^(true|1)$/i);
+            if ($i + 2 >= @ARGV) {
+                print STDERR "${RED}Error: --set-unfreeze-on-demand requires ID and ENABLED${RESET}\n";
+                exit 1;
+            }
+            $options{set_unfreeze_on_demand} = $require_arg->($arg);
+            $options{set_unfreeze_on_demand_value} = ($require_arg->($arg) =~ /^(true|1)$/i);
         } elsif ($arg eq '--json') {
             $options{json} = 1;
         } elsif ($arg eq '--buy-credit') {
@@ -2529,12 +2545,17 @@ sub main {
         } elsif ($arg eq '--rotate') {
             $options{rotate} = 1;
         } elsif ($arg eq '--otp') {
-            $options{otp} = $ARGV[++$i];
+            $options{otp} = $require_arg->($arg);
         } elsif ($arg eq 'env' && $options{command} && $options{command} eq 'service') {
-            $options{env_action} = $ARGV[++$i];
-            $options{env_target} = $ARGV[++$i] if defined $ARGV[$i+1] && $ARGV[$i+1] !~ /^-/;
+            $options{env_action} = $require_arg->($arg);
+            $options{env_target} = $ARGV[++$i] if $i + 1 < @ARGV && defined $ARGV[$i+1] && $ARGV[$i+1] !~ /^-/;
         } elsif ($arg eq '--account') {
-            $Un::ACCOUNT_INDEX = int($ARGV[++$i]);
+            my $raw = $require_arg->($arg);
+            if ($raw !~ /^\d+$/) {
+                print STDERR "${RED}Error: --account must be a non-negative integer${RESET}\n";
+                exit 1;
+            }
+            $Un::ACCOUNT_INDEX = int($raw);
         } elsif ($arg eq '--os' || $arg =~ /^--os=/) {
             my $value;
             if ($arg eq '--os') {

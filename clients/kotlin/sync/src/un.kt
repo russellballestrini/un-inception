@@ -702,7 +702,7 @@ fun cmdService(args: Args) {
     }
 
     if (args.serviceResize != null) {
-        if (args.vcpu <= 0) {
+        if (args.vcpu < 1 || args.vcpu > 8) {
             System.err.println("${RED}Error: --resize requires --vcpu N (1-8)${RESET}")
             exitProcess(1)
         }
@@ -2183,8 +2183,16 @@ fun parseJsonValue(json: String, start: Int): Pair<Any, Int> {
 fun parseArgs(args: Array<String>): Args {
     val result = Args()
     var i = 0
+    fun requireArg(flag: String): String {
+        if (i + 1 >= args.size) {
+            System.err.println("${RED}Error: $flag requires a value${RESET}")
+            exitProcess(1)
+        }
+        return args[++i]
+    }
     while (i < args.size) {
-        when (args[i]) {
+        val flag = args[i]
+        when (flag) {
             "session" -> result.command = "session"
             "service" -> result.command = "service"
             "snapshot" -> result.command = "snapshot"
@@ -2192,27 +2200,27 @@ fun parseArgs(args: Array<String>): Args {
             "key" -> result.command = "key"
             "image" -> result.command = "image"
             "--json" -> result.jsonOutput = true
-            "-k", "--api-key" -> result.apiKey = args[++i]
-            "-n", "--network" -> result.network = args[++i]
+            "-k", "--api-key" -> result.apiKey = requireArg(flag)
+            "-n", "--network" -> result.network = requireArg(flag)
             "-v", "--vcpu" -> {
                 if (i + 1 >= args.size) {
-                    System.err.println("${RED}Error: ${args[i]} requires a vCPU count (1-8)${RESET}")
+                    System.err.println("${RED}Error: $flag requires a vCPU count (1-8)${RESET}")
                     exitProcess(1)
                 }
                 val parsedVcpu = args[++i].toIntOrNull()
-                if (parsedVcpu == null) {
+                if (parsedVcpu == null || parsedVcpu < 1 || parsedVcpu > 8) {
                     System.err.println("${RED}Error: vCPU must be an integer between 1 and 8${RESET}")
                     exitProcess(1)
                 }
                 result.vcpu = parsedVcpu
                 result.vcpuSpecified = true
             }
-            "-e", "--env" -> result.env.add(args[++i])
-            "-f", "--files" -> result.files.add(args[++i])
+            "-e", "--env" -> result.env.add(requireArg(flag))
+            "-f", "--files" -> result.files.add(requireArg(flag))
             "-a", "--artifacts" -> result.artifacts = true
             "-o", "--output", "--output-dir" -> {
                 if (i + 1 >= args.size) {
-                    System.err.println("Error: ${args[i]} requires a directory argument")
+                    System.err.println("Error: $flag requires a directory argument")
                     exitProcess(2)
                 }
                 result.outputDir = args[++i]
@@ -2229,14 +2237,14 @@ fun parseArgs(args: Array<String>): Args {
             }
             "-s", "--shell" -> {
                 if (i + 1 >= args.size) {
-                    System.err.println("${RED}Error: ${args[i]} requires a shell name${RESET}")
+                    System.err.println("${RED}Error: $flag requires a shell name${RESET}")
                     exitProcess(1)
                 }
                 val v = args[++i]
                 if (result.command == "snapshot") result.snapshotShell = v
                 else result.sessionShell = v
             }
-            "--kill" -> result.sessionKill = args[++i]
+            "--kill" -> result.sessionKill = requireArg(flag)
             "--boost" -> {
                 if (i + 1 >= args.size) {
                     System.err.println("${RED}Error: --boost requires a session ID${RESET}")
@@ -2294,47 +2302,54 @@ fun parseArgs(args: Array<String>): Args {
                     else -> result.servicePorts = v
                 }
             }
-            "--domains" -> result.serviceDomains = args[++i]
+            "--domains" -> result.serviceDomains = requireArg(flag)
             "--type", "--clone-type" -> {
                 if (i + 1 >= args.size) {
-                    System.err.println("${RED}Error: ${args[i]} requires a type${RESET}")
+                    System.err.println("${RED}Error: $flag requires a type${RESET}")
                     exitProcess(1)
                 }
                 val v = args[++i]
                 if (result.command == "snapshot") result.snapshotType = v
                 else result.serviceType = v
             }
-            "--bootstrap" -> result.serviceBootstrap = args[++i]
-            "--bootstrap-file" -> result.serviceBootstrapFile = args[++i]
-            "--logs" -> result.serviceLogs = args[++i]
-            "--tail" -> result.serviceTail = args[++i]
-            "--freeze" -> result.serviceSleep = args[++i]
-            "--unfreeze" -> result.serviceWake = args[++i]
-            "--destroy" -> result.serviceDestroy = args[++i]
-            "--redeploy" -> result.serviceRedeploy = args[++i]
-            "--resize" -> result.serviceResize = args[++i]
+            "--bootstrap" -> result.serviceBootstrap = requireArg(flag)
+            "--bootstrap-file" -> result.serviceBootstrapFile = requireArg(flag)
+            "--logs" -> result.serviceLogs = requireArg(flag)
+            "--tail" -> result.serviceTail = requireArg(flag)
+            "--freeze" -> result.serviceSleep = requireArg(flag)
+            "--unfreeze" -> result.serviceWake = requireArg(flag)
+            "--destroy" -> result.serviceDestroy = requireArg(flag)
+            "--redeploy" -> result.serviceRedeploy = requireArg(flag)
+            "--resize" -> result.serviceResize = requireArg(flag)
             "--unfreeze-on-demand" -> {
-                result.serviceUnfreezeOnDemand = args[++i]
+                result.serviceUnfreezeOnDemand = requireArg(flag)
                 if (i + 1 < args.size && (args[i + 1] == "true" || args[i + 1] == "false")) {
                     result.serviceUnfreezeOnDemandValue = args[++i].toBoolean()
                 }
             }
             "--show-freeze-page" -> {
-                result.serviceShowFreezePage = args[++i]
+                result.serviceShowFreezePage = requireArg(flag)
                 if (i + 1 < args.size && (args[i + 1] == "true" || args[i + 1] == "false")) {
                     result.serviceshowFreezePageValue = args[++i].toBoolean()
                 }
             }
-            "--execute" -> result.serviceExecute = args[++i]
-            "--command" -> result.serviceCommand = args[++i]
-            "--dump-bootstrap" -> result.serviceDumpBootstrap = args[++i]
-            "--dump-file" -> result.serviceDumpFile = args[++i]
+            "--execute" -> result.serviceExecute = requireArg(flag)
+            "--command" -> result.serviceCommand = requireArg(flag)
+            "--dump-bootstrap" -> result.serviceDumpBootstrap = requireArg(flag)
+            "--dump-file" -> result.serviceDumpFile = requireArg(flag)
             "--buy-credit" -> result.keyBuyCredit = true
             "--rotate" -> result.keyRotate = true
-            "--otp" -> result.keyOtp = args[++i]
-            "--account" -> result.accountIndex = args[++i].toInt()
+            "--otp" -> result.keyOtp = requireArg(flag)
+            "--account" -> {
+                val parsedAccount = requireArg(flag).toIntOrNull()
+                if (parsedAccount == null || parsedAccount < 0) {
+                    System.err.println("${RED}Error: --account must be a non-negative integer${RESET}")
+                    exitProcess(1)
+                }
+                result.accountIndex = parsedAccount
+            }
             "--os" -> result.targetOs = parseOsFlag(if (i + 1 < args.size) args[++i] else null)
-            "--env-file" -> result.envFile = args[++i]
+            "--env-file" -> result.envFile = requireArg(flag)
             "--info" -> {
                 if (i + 1 >= args.size) {
                     System.err.println("${RED}Error: --info requires an ID${RESET}")
@@ -2391,19 +2406,19 @@ fun parseArgs(args: Array<String>): Args {
                 if (result.command == "snapshot") result.snapshotRestore = v
             }
             "--publish" -> {
-                if (result.command == "image") result.imagePublish = args[++i]
+                if (result.command == "image") result.imagePublish = requireArg(flag)
             }
-            "--source-type" -> result.imageSourceType = args[++i]
+            "--source-type" -> result.imageSourceType = requireArg(flag)
             "--visibility" -> {
                 if (result.command == "image") {
-                    result.imageVisibility = args[++i]
+                    result.imageVisibility = requireArg(flag)
                     if (i + 1 < args.size && !args[i + 1].startsWith("-")) {
                         result.imageVisibilityMode = args[++i]
                     }
                 }
             }
             "--spawn" -> {
-                if (result.command == "image") result.imageSpawn = args[++i]
+                if (result.command == "image") result.imageSpawn = requireArg(flag)
             }
             "--clone" -> {
                 if (i + 1 >= args.size) {
@@ -2417,11 +2432,10 @@ fun parseArgs(args: Array<String>): Args {
                 }
             }
             "--owned", "--shared", "--public" -> {
-                if (result.command == "image") result.imageFilter = args[i].substring(2)
+                if (result.command == "image") result.imageFilter = flag.substring(2)
             }
-            "--description" -> result.imageDescription = args[++i]
+            "--description" -> result.imageDescription = requireArg(flag)
             "--grant", "--revoke", "--transfer" -> {
-                val flag = args[i]
                 if (i + 2 >= args.size) {
                     System.err.println("${RED}Error: $flag requires ID and API key${RESET}")
                     kotlin.system.exitProcess(1)
@@ -2437,7 +2451,7 @@ fun parseArgs(args: Array<String>): Args {
                 }
             }
             "--trusted" -> {
-                if (result.command == "image") result.imageTrusted = args[++i]
+                if (result.command == "image") result.imageTrusted = requireArg(flag)
             }
             "env" -> {
                 if (result.command == "service" && i + 1 < args.size) {
@@ -2448,13 +2462,13 @@ fun parseArgs(args: Array<String>): Args {
                 }
             }
             else -> {
-                if (args[i].startsWith("--os=")) {
-                    result.targetOs = parseOsFlag(args[i].substring("--os=".length))
-                } else if (args[i].startsWith("-")) {
-                    System.err.println("${RED}Unknown option: ${args[i]}${RESET}")
+                if (flag.startsWith("--os=")) {
+                    result.targetOs = parseOsFlag(flag.substring("--os=".length))
+                } else if (flag.startsWith("-")) {
+                    System.err.println("${RED}Unknown option: $flag${RESET}")
                     kotlin.system.exitProcess(1)
                 } else {
-                    result.sourceFile = args[i]
+                    result.sourceFile = flag
                 }
             }
         }

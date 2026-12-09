@@ -2589,8 +2589,17 @@ String normalizeTargetOs(String value) {
 Args parseArgs(List<String> argv) {
   final args = Args();
   var i = 0;
+  String requireArg(String flag) {
+    if (i + 1 >= argv.length) {
+      stderr.writeln('${red}Error: $flag requires a value$reset');
+      exit(1);
+    }
+    return argv[++i];
+  }
+
   while (i < argv.length) {
-    switch (argv[i]) {
+    final flag = argv[i];
+    switch (flag) {
       case 'session':
         args.command = 'session';
         break;
@@ -2616,27 +2625,33 @@ Args parseArgs(List<String> argv) {
         break;
       case '-k':
       case '--api-key':
-        args.apiKey = argv[++i];
+        args.apiKey = requireArg(flag);
         break;
       case '-p':
       case '--public-key':
-        args.publicKey = argv[++i];
+        args.publicKey = requireArg(flag);
         break;
       case '--account':
-        args.account = int.parse(argv[++i]);
+        final rawAcct = requireArg(flag);
+        final parsedAcct = int.tryParse(rawAcct);
+        if (parsedAcct == null || parsedAcct < 0) {
+          stderr.writeln('${red}Error: --account must be a non-negative integer$reset');
+          exit(1);
+        }
+        args.account = parsedAcct;
         break;
       case '-n':
       case '--network':
-        args.network = argv[++i];
+        args.network = requireArg(flag);
         break;
       case '-v':
       case '--vcpu':
         if (i + 1 >= argv.length) {
-          stderr.writeln('${red}Error: ${argv[i]} requires a vCPU count (1-8)$reset');
+          stderr.writeln('${red}Error: $flag requires a vCPU count (1-8)$reset');
           exit(1);
         }
         final parsedVcpu = int.tryParse(argv[++i]);
-        if (parsedVcpu == null) {
+        if (parsedVcpu == null || parsedVcpu < 1 || parsedVcpu > 8) {
           stderr.writeln('${red}Error: vCPU must be an integer between 1 and 8$reset');
           exit(1);
         }
@@ -2646,11 +2661,11 @@ Args parseArgs(List<String> argv) {
         break;
       case '-e':
       case '--env':
-        args.env.add(argv[++i]);
+        args.env.add(requireArg(flag));
         break;
       case '-f':
       case '--files':
-        args.files.add(argv[++i]);
+        args.files.add(requireArg(flag));
         break;
       case '-a':
       case '--artifacts':
@@ -2660,7 +2675,7 @@ Args parseArgs(List<String> argv) {
       case '--output':
       case '--output-dir':
         if (i + 1 >= argv.length) {
-          stderr.writeln('Error: ${argv[i]} requires a directory argument');
+          stderr.writeln('Error: $flag requires a directory argument');
           exit(2);
         }
         args.outputDir = argv[++i];
@@ -2681,14 +2696,15 @@ Args parseArgs(List<String> argv) {
         break;
       case '-s':
       case '--shell':
+        final shellVal = requireArg(flag);
         if (args.command == 'snapshot') {
-          args.snapshotShell = argv[++i];
+          args.snapshotShell = shellVal;
         } else {
-          args.sessionShell = argv[++i];
+          args.sessionShell = shellVal;
         }
         break;
       case '--kill':
-        args.sessionKill = argv[++i];
+        args.sessionKill = requireArg(flag);
         break;
       case '--boost':
         if (i + 1 >= argv.length) {
@@ -2705,87 +2721,90 @@ Args parseArgs(List<String> argv) {
         args.sessionUnboost = argv[++i];
         break;
       case '--name':
+        final nameVal = requireArg(flag);
         if (args.command == 'image') {
-          args.imageName = argv[++i];
+          args.imageName = nameVal;
         } else if (args.command == 'snapshot') {
-          args.snapshotName = argv[++i];
+          args.snapshotName = nameVal;
         } else {
-          args.serviceName = argv[++i];
+          args.serviceName = nameVal;
         }
         break;
       case '--ports':
+        final portsVal = requireArg(flag);
         if (args.command == 'image') {
-          args.imagePorts = argv[++i];
+          args.imagePorts = portsVal;
         } else if (args.command == 'snapshot') {
-          args.snapshotPorts = argv[++i];
+          args.snapshotPorts = portsVal;
         } else {
-          args.servicePorts = argv[++i];
+          args.servicePorts = portsVal;
         }
         break;
       case '--domains':
-        args.serviceDomains = argv[++i];
+        args.serviceDomains = requireArg(flag);
         break;
       case '--type':
+        final typeVal = requireArg(flag);
         if (args.command == 'snapshot') {
-          args.snapshotCloneType = argv[++i];
+          args.snapshotCloneType = typeVal;
         } else {
-          args.serviceType = argv[++i];
+          args.serviceType = typeVal;
         }
         break;
       case '--bootstrap':
-        args.serviceBootstrap = argv[++i];
+        args.serviceBootstrap = requireArg(flag);
         break;
       case '--bootstrap-file':
-        args.serviceBootstrapFile = argv[++i];
+        args.serviceBootstrapFile = requireArg(flag);
         break;
       // --info handled below in the image command section
       case '--logs':
-        args.serviceLogs = argv[++i];
+        args.serviceLogs = requireArg(flag);
         break;
       case '--tail':
-        args.serviceTail = argv[++i];
+        args.serviceTail = requireArg(flag);
         break;
       case '--freeze':
-        args.serviceSleep = argv[++i];
+        args.serviceSleep = requireArg(flag);
         break;
       case '--unfreeze':
-        args.serviceWake = argv[++i];
+        args.serviceWake = requireArg(flag);
         break;
       case '--destroy':
-        args.serviceDestroy = argv[++i];
+        args.serviceDestroy = requireArg(flag);
         break;
       case '--redeploy':
-        args.serviceRedeploy = argv[++i];
+        args.serviceRedeploy = requireArg(flag);
         break;
       case '--resize':
-        args.serviceResize = argv[++i];
+        args.serviceResize = requireArg(flag);
         break;
       case '--execute':
-        args.serviceExecute = argv[++i];
+        args.serviceExecute = requireArg(flag);
         break;
       case '--command':
-        args.serviceCommand = argv[++i];
+        args.serviceCommand = requireArg(flag);
         break;
       case '--dump-bootstrap':
-        args.serviceDumpBootstrap = argv[++i];
+        args.serviceDumpBootstrap = requireArg(flag);
         break;
       case '--dump-file':
-        args.serviceDumpFile = argv[++i];
+        args.serviceDumpFile = requireArg(flag);
         break;
       case '--unfreeze-on-demand':
-        args.serviceUnfreezeOnDemand = argv[++i];
+        args.serviceUnfreezeOnDemand = requireArg(flag);
         break;
       case '--unfreeze-on-demand-enabled':
-        args.serviceUnfreezeOnDemandEnabled = argv[++i].toLowerCase() == 'true';
+        args.serviceUnfreezeOnDemandEnabled = requireArg(flag).toLowerCase() == 'true';
         break;
       case '--with-unfreeze-on-demand':
         args.serviceCreateUnfreezeOnDemand = true;
         break;
       case '--show-freeze-page':
-        args.serviceShowFreezePage = argv[++i];
+        args.serviceShowFreezePage = requireArg(flag);
         break;
       case '--show-freeze-page-enabled':
-        args.serviceShowFreezePageEnabled = argv[++i].toLowerCase() == 'true';
+        args.serviceShowFreezePageEnabled = requireArg(flag).toLowerCase() == 'true';
         break;
       case '--buy-credit':
         args.keyBuyCredit = true;
@@ -2794,25 +2813,27 @@ Args parseArgs(List<String> argv) {
         args.keyRotate = true;
         break;
       case '--otp':
-        args.keyOtp = argv[++i];
+        args.keyOtp = requireArg(flag);
         break;
       case '--env-file':
-        args.envFile = argv[++i];
+        args.envFile = requireArg(flag);
         break;
       case '--info':
+        final infoVal = requireArg(flag);
         if (args.command == 'service') {
-          args.serviceInfo = argv[++i];
+          args.serviceInfo = infoVal;
         } else if (args.command == 'image') {
-          args.imageInfo = argv[++i];
+          args.imageInfo = infoVal;
         } else if (args.command == 'snapshot') {
-          args.snapshotInfo = argv[++i];
+          args.snapshotInfo = infoVal;
         }
         break;
       case '--delete':
+        final deleteVal = requireArg(flag);
         if (args.command == 'image') {
-          args.imageDelete = argv[++i];
+          args.imageDelete = deleteVal;
         } else if (args.command == 'snapshot') {
-          args.snapshotDelete = argv[++i];
+          args.snapshotDelete = deleteVal;
         }
         break;
       case '--lock':
@@ -2845,11 +2866,11 @@ Args parseArgs(List<String> argv) {
         break;
       case '--publish':
         if (args.command == 'image') {
-          args.imagePublish = argv[++i];
+          args.imagePublish = requireArg(flag);
         }
         break;
       case '--source-type':
-        args.imageSourceType = argv[++i];
+        args.imageSourceType = requireArg(flag);
         break;
       case '--owned':
         args.imageFilter = 'owned';
@@ -2877,7 +2898,7 @@ Args parseArgs(List<String> argv) {
         args.imageRevokeKey = argv[++i];
         break;
       case '--trusted':
-        args.imageTrusted = argv[++i];
+        args.imageTrusted = requireArg(flag);
         break;
       case '--transfer':
         if (i + 2 >= argv.length) {
@@ -2888,11 +2909,11 @@ Args parseArgs(List<String> argv) {
         args.imageTransferKey = argv[++i];
         break;
       case '--description':
-        args.imageDescription = argv[++i];
+        args.imageDescription = requireArg(flag);
         break;
       case '--visibility':
         if (args.command == 'image') {
-          args.imageVisibility = argv[++i];
+          args.imageVisibility = requireArg(flag);
           if (i + 1 < argv.length && !argv[i + 1].startsWith('-')) {
             args.imageVisibilityMode = argv[++i];
           }
@@ -2900,34 +2921,35 @@ Args parseArgs(List<String> argv) {
         break;
       case '--spawn':
         if (args.command == 'image') {
-          args.imageSpawn = argv[++i];
+          args.imageSpawn = requireArg(flag);
         }
         break;
       case '--clone':
+        final cloneVal = requireArg(flag);
         if (args.command == 'image') {
-          args.imageClone = argv[++i];
+          args.imageClone = cloneVal;
         } else if (args.command == 'snapshot') {
-          args.snapshotClone = argv[++i];
+          args.snapshotClone = cloneVal;
         }
         break;
       case '--session':
         if (args.command == 'snapshot') {
-          args.snapshotSession = argv[++i];
+          args.snapshotSession = requireArg(flag);
         }
         break;
       case '--service':
         if (args.command == 'snapshot') {
-          args.snapshotService = argv[++i];
+          args.snapshotService = requireArg(flag);
         }
         break;
       case '--restore':
         if (args.command == 'snapshot') {
-          args.snapshotRestore = argv[++i];
+          args.snapshotRestore = requireArg(flag);
         }
         break;
       case '--clone-type':
         if (args.command == 'snapshot') {
-          args.snapshotCloneType = argv[++i];
+          args.snapshotCloneType = requireArg(flag);
         }
         break;
       case '--snapshot':
@@ -2963,13 +2985,13 @@ Args parseArgs(List<String> argv) {
         args.targetOs = normalizeTargetOs(argv[++i]);
         break;
       default:
-        if (argv[i].startsWith('--os=')) {
-          args.targetOs = normalizeTargetOs(argv[i].substring(5));
-        } else if (argv[i].startsWith('-')) {
-          stderr.writeln('${red}Unknown option: ${argv[i]}$reset');
+        if (flag.startsWith('--os=')) {
+          args.targetOs = normalizeTargetOs(flag.substring(5));
+        } else if (flag.startsWith('-')) {
+          stderr.writeln('${red}Unknown option: $flag$reset');
           exit(1);
         } else {
-          args.sourceFile = argv[i];
+          args.sourceFile = flag;
         }
     }
     i++;

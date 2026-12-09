@@ -1781,7 +1781,7 @@ defmodule Un do
     IO.puts("  --os OS        Target OS: linux (default) or freebsd (execute, session, service)")
     IO.puts("")
     IO.puts("Execute options: -a/--artifacts, -o/--output DIR (implies -a), -e KEY=VALUE, -f FILE, -n MODE, -v N")
-    IO.puts("Session options: --list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --snapshot ID, --restore ID")
+    IO.puts("Session options: --list, --kill ID, --freeze ID, --unfreeze ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --snapshot ID, --restore ID")
     IO.puts("Service options: --name, --ports, --domains, --bootstrap, -e KEY=VALUE, --env-file FILE")
     IO.puts("                --set-unfreeze-on-demand ID true|false")
     IO.puts("Service env commands: status, set, export, delete")
@@ -2056,6 +2056,24 @@ defmodule Un do
     IO.puts("#{@green}Session terminated: #{session_id}#{@reset}")
   end
 
+  defp session_command(["--freeze", session_id | _]) do
+    cli_session_freeze(session_id)
+  end
+
+  defp session_command(["--freeze"]) do
+    IO.puts(:stderr, "#{@red}Error: --freeze requires session ID#{@reset}")
+    System.halt(1)
+  end
+
+  defp session_command(["--unfreeze", session_id | _]) do
+    cli_session_unfreeze(session_id)
+  end
+
+  defp session_command(["--unfreeze"]) do
+    IO.puts(:stderr, "#{@red}Error: --unfreeze requires session ID#{@reset}")
+    System.halt(1)
+  end
+
   defp session_command(["--boost", session_id | rest]) do
     cli_session_boost(session_id, get_opt(rest, "--vcpu", "-v", nil))
   end
@@ -2096,11 +2114,19 @@ defmodule Un do
 
   defp session_command(args) do
     validate_session_args(args)
+    freeze_id = get_opt(args, "--freeze", nil, nil)
+    unfreeze_id = get_opt(args, "--unfreeze", nil, nil)
     boost_id = get_opt(args, "--boost", nil, nil)
     unboost_id = get_opt(args, "--unboost", nil, nil)
     vcpu = get_opt(args, "--vcpu", "-v", nil)
 
     cond do
+      not is_nil(freeze_id) ->
+        cli_session_freeze(freeze_id)
+
+      not is_nil(unfreeze_id) ->
+        cli_session_unfreeze(unfreeze_id)
+
       not is_nil(boost_id) ->
         cli_session_boost(boost_id, vcpu)
 
@@ -2124,6 +2150,18 @@ defmodule Un do
         IO.puts("#{@yellow}Session created (WebSocket required)#{@reset}")
         IO.puts(response)
     end
+  end
+
+  defp cli_session_freeze(session_id) do
+    api_key = get_api_key()
+    curl_post(api_key, "/sessions/#{cli_resource_id(session_id)}/freeze", "{}")
+    IO.puts("#{@green}Session frozen: #{session_id}#{@reset}")
+  end
+
+  defp cli_session_unfreeze(session_id) do
+    api_key = get_api_key()
+    curl_post(api_key, "/sessions/#{cli_resource_id(session_id)}/unfreeze", "{}")
+    IO.puts("#{@green}Session unfreezing: #{session_id}#{@reset}")
   end
 
   defp cli_session_boost(session_id, vcpu_raw) do
@@ -2159,6 +2197,17 @@ defmodule Un do
   defp validate_session_args(["--network", _ | rest]), do: validate_session_args(rest)
   defp validate_session_args(["-v", _ | rest]), do: validate_session_args(rest)
   defp validate_session_args(["--vcpu", _ | rest]), do: validate_session_args(rest)
+  defp validate_session_args(["-k", _ | rest]), do: validate_session_args(rest)
+  defp validate_session_args(["--freeze", _ | rest]), do: validate_session_args(rest)
+  defp validate_session_args(["--freeze"]) do
+    IO.puts(:stderr, "#{@red}Error: --freeze requires session ID#{@reset}")
+    System.halt(1)
+  end
+  defp validate_session_args(["--unfreeze", _ | rest]), do: validate_session_args(rest)
+  defp validate_session_args(["--unfreeze"]) do
+    IO.puts(:stderr, "#{@red}Error: --unfreeze requires session ID#{@reset}")
+    System.halt(1)
+  end
   defp validate_session_args(["--boost", _ | rest]), do: validate_session_args(rest)
   defp validate_session_args(["--unboost", _ | rest]), do: validate_session_args(rest)
   defp validate_session_args(["--snapshot", _ | rest]), do: validate_session_args(rest)

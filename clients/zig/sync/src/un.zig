@@ -2705,6 +2705,8 @@ pub fn main() !u8 {
     if (mem.eql(u8, args[1], "session")) {
         var list = false;
         var kill: ?[]const u8 = null;
+        var freeze_id: ?[]const u8 = null;
+        var unfreeze_id: ?[]const u8 = null;
         var boost_id: ?[]const u8 = null;
         var unboost_id: ?[]const u8 = null;
         var shell: ?[]const u8 = null;
@@ -2741,6 +2743,20 @@ pub fn main() !u8 {
             } else if (mem.eql(u8, args[i], "--kill") and i + 1 < args.len) {
                 i += 1;
                 kill = args[i];
+            } else if (mem.eql(u8, args[i], "--freeze")) {
+                if (i + 1 >= args.len) {
+                    std.debug.print("{s}Error: --freeze requires a session ID{s}\n", .{ RED, RESET });
+                    return 1;
+                }
+                i += 1;
+                freeze_id = args[i];
+            } else if (mem.eql(u8, args[i], "--unfreeze")) {
+                if (i + 1 >= args.len) {
+                    std.debug.print("{s}Error: --unfreeze requires a session ID{s}\n", .{ RED, RESET });
+                    return 1;
+                }
+                i += 1;
+                unfreeze_id = args[i];
             } else if (mem.eql(u8, args[i], "--boost")) {
                 if (i + 1 >= args.len) {
                     std.debug.print("{s}Error: --boost requires a session ID{s}\n", .{ RED, RESET });
@@ -2787,6 +2803,24 @@ pub fn main() !u8 {
             const body = try snapshotBody(allocator, snapshot_name, snapshot_hot);
             defer allocator.free(body);
             if (!try cliCall(allocator, "POST", path, body, public_key, secret_key)) return 1;
+            return 0;
+        }
+
+        if (freeze_id) |fid| {
+            if (!cliRequirePathId(fid)) return 1;
+            const resp = sessionFreeze(allocator, fid, public_key, secret_key) catch return 1;
+            defer allocator.free(resp);
+            const out = std.io.getStdOut().writer();
+            out.print("{s}\n", .{resp}) catch {};
+            return 0;
+        }
+
+        if (unfreeze_id) |ufid| {
+            if (!cliRequirePathId(ufid)) return 1;
+            const resp = sessionUnfreeze(allocator, ufid, public_key, secret_key) catch return 1;
+            defer allocator.free(resp);
+            const out = std.io.getStdOut().writer();
+            out.print("{s}\n", .{resp}) catch {};
             return 0;
         }
 

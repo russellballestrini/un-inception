@@ -2250,6 +2250,24 @@
                (image-list-trusted id)
                (image-usage-error "--trusted requires ID"))))
 
+(defn- require-arg
+  [args]
+  (if (< (count args) 2)
+    (do
+      (binding [*out* *err*]
+        (println (str red "Error: " (first args) " requires a value" reset)))
+      (System/exit 1))
+    (second args)))
+
+(defn- require-two-args
+  [args]
+  (if (< (count args) 3)
+    (do
+      (binding [*out* *err*]
+        (println (str red "Error: " (first args) " requires 2 arguments" reset)))
+      (System/exit 1))
+    [(second args) (nth args 2)]))
+
 (defn parse-args [args]
   (loop [args args
          file nil
@@ -2374,14 +2392,14 @@
           (empty? rest-args) (do (snapshot-list) (System/exit 0))
           (= (first rest-args) "--list") (do (snapshot-list) (System/exit 0))
           (= (first rest-args) "-l") (do (snapshot-list) (System/exit 0))
-          (= (first rest-args) "--info") (do (snapshot-info (second rest-args)) (System/exit 0))
-          (= (first rest-args) "--session") (do (snapshot-session (second rest-args) snap-name snap-hot) (System/exit 0))
-          (= (first rest-args) "--service") (do (snapshot-service (second rest-args) snap-name snap-hot) (System/exit 0))
-          (= (first rest-args) "--restore") (do (snapshot-restore (second rest-args)) (System/exit 0))
-          (= (first rest-args) "--delete") (do (snapshot-delete (second rest-args)) (System/exit 0))
-          (= (first rest-args) "--lock") (do (snapshot-lock (second rest-args)) (System/exit 0))
-          (= (first rest-args) "--unlock") (do (snapshot-unlock (second rest-args)) (System/exit 0))
-          (= (first rest-args) "--clone") (do (snapshot-clone (second rest-args) snap-type snap-name snap-ports snap-shell) (System/exit 0))
+          (= (first rest-args) "--info") (do (snapshot-info (require-arg rest-args)) (System/exit 0))
+          (= (first rest-args) "--session") (do (snapshot-session (require-arg rest-args) snap-name snap-hot) (System/exit 0))
+          (= (first rest-args) "--service") (do (snapshot-service (require-arg rest-args) snap-name snap-hot) (System/exit 0))
+          (= (first rest-args) "--restore") (do (snapshot-restore (require-arg rest-args)) (System/exit 0))
+          (= (first rest-args) "--delete") (do (snapshot-delete (require-arg rest-args)) (System/exit 0))
+          (= (first rest-args) "--lock") (do (snapshot-lock (require-arg rest-args)) (System/exit 0))
+          (= (first rest-args) "--unlock") (do (snapshot-unlock (require-arg rest-args)) (System/exit 0))
+          (= (first rest-args) "--clone") (do (snapshot-clone (require-arg rest-args) snap-type snap-name snap-ports snap-shell) (System/exit 0))
           :else (do (println "Error: Unknown snapshot action") (System/exit 1))))
 
       ;; Image options
@@ -2390,72 +2408,88 @@
              service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :list image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
       (and (= mode :image) (= (first args) "--info"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :info (second args) image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :info v image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :image) (= (first args) "--delete"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :delete (second args) image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :delete v image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :image) (= (first args) "--lock"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :lock (second args) image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :lock v image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :image) (= (first args) "--unlock"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :unlock (second args) image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :unlock v image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :image) (= (first args) "--publish"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :publish (second args) image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :publish v image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :image) (= (first args) "--source-type"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id (second args) image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id v image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :image) (= (first args) "--visibility"))
-      (recur (rest (rest (rest args))) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :visibility (second args) image-source-type (nth args 2) image-name image-ports image-description image-key mode)
+      (let [[v1 v2] (require-two-args args)]
+        (recur (rest (rest (rest args))) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :visibility v1 image-source-type v2 image-name image-ports image-description image-key mode))
 
       (and (= mode :image) (= (first args) "--spawn"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :spawn (second args) image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :spawn v image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :image) (= (first args) "--clone"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :clone (second args) image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :clone v image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :image) (= (first args) "--name"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility (second args) image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility v image-ports image-description image-key mode))
 
       (and (= mode :image) (= (first args) "--ports"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name (second args) image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name v image-description image-key mode))
 
       (and (= mode :image) (#{"--owned" "--shared" "--public"} (first args)))
       (recur (rest args) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
              service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit (keyword (subs (first args) 2)) image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
       (and (= mode :image) (= (first args) "--grant"))
-      (recur (drop 3 args) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :grant (second args) image-source-type image-visibility image-name image-ports image-description (nth args 2 nil) mode)
+      (let [[v1 v2] (require-two-args args)]
+        (recur (drop 3 args) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :grant v1 image-source-type image-visibility image-name image-ports image-description v2 mode))
 
       (and (= mode :image) (= (first args) "--revoke"))
-      (recur (drop 3 args) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :revoke (second args) image-source-type image-visibility image-name image-ports image-description (nth args 2 nil) mode)
+      (let [[v1 v2] (require-two-args args)]
+        (recur (drop 3 args) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :revoke v1 image-source-type image-visibility image-name image-ports image-description v2 mode))
 
       (and (= mode :image) (= (first args) "--transfer"))
-      (recur (drop 3 args) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :transfer (second args) image-source-type image-visibility image-name image-ports image-description (nth args 2 nil) mode)
+      (let [[v1 v2] (require-two-args args)]
+        (recur (drop 3 args) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :transfer v1 image-source-type image-visibility image-name image-ports image-description v2 mode))
 
       (and (= mode :image) (= (first args) "--trusted"))
-      (recur (drop 2 args) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :trusted (second args) image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (drop 2 args) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit :trusted v image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :image) (= (first args) "--description"))
-      (recur (drop 2 args) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports (second args) image-key mode)
+      (let [v (require-arg args)]
+        (recur (drop 2 args) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports v image-key mode))
 
       (and (= mode :image) (#{"--help" "-h"} (first args)))
       (do
@@ -2479,8 +2513,9 @@
              service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
       (and (= mode :session) (= (first args) "--kill"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu :kill (second args) session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu :kill v session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :session) (= (first args) "--freeze"))
       (if (or (< (count args) 2) (str/blank? (second args)) (.startsWith ^String (second args) "-"))
@@ -2519,12 +2554,14 @@
                service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :session) (or (= (first args) "--shell") (= (first args) "-s")))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id (second args) session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id v session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :session) (= (first args) "-f"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell (conj session-input-files (second args))
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell (conj session-input-files v)
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       ;; Service options
       (and (= mode :service) (= (first args) "--list"))
@@ -2532,24 +2569,29 @@
              :list service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
       (and (= mode :service) (= (first args) "--info"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             :info (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               :info v service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--logs"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             :logs (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               :logs v service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--freeze"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             :sleep (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               :sleep v service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--unfreeze"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             :wake (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               :wake v service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--destroy"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             :destroy (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               :destroy v service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--lock"))
       (if (or (< (count args) 2) (str/blank? (second args)) (.startsWith ^String (second args) "-"))
@@ -2570,58 +2612,69 @@
                :unlock (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--redeploy"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             :redeploy (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               :redeploy v service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--resize"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             :resize (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               :resize v service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--set-unfreeze-on-demand"))
-      (recur (rest (rest (rest args))) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             :set-unfreeze-on-demand (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file (= (nth args 2) "true") key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [[v1 v2] (require-two-args args)]
+        (recur (rest (rest (rest args))) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               :set-unfreeze-on-demand v1 service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file (= v2 "true") key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--execute"))
-      (recur (rest (rest (rest args))) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             :execute (second args) service-name service-ports (nth args 2) service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [[v1 v2] (require-two-args args)]
+        (recur (rest (rest (rest args))) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               :execute v1 service-name service-ports v2 service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--dump-bootstrap") (>= (count args) 3) (not (.startsWith (nth args 2) "-")))
       (recur (rest (rest (rest args))) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
              :dump-bootstrap (second args) service-name service-ports service-bootstrap (nth args 2) service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
       (and (= mode :service) (= (first args) "--dump-bootstrap"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             :dump-bootstrap (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               :dump-bootstrap v service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--name"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             :create service-id (second args) service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               :create service-id v service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--domains"))
-      (do
-        (reset! service-custom-domains (second args))
+      (let [v (require-arg args)]
+        (reset! service-custom-domains v)
         (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
                service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--ports"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name (second args) service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name v service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--bootstrap"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports (second args) service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports v service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--bootstrap-file"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap (second args) service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap v service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--type"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file (second args) service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file v service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "-f"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type (conj service-input-files (second args)) service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type (conj service-input-files v) service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "env") (>= (count args) 2))
       (let [env-action (second args)
@@ -2631,21 +2684,25 @@
                :env env-action env-target service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (#{"-e" "--env"} (first args)))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files (conj service-envs (second args)) service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files (conj service-envs v) service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--env-file"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs (second args) service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs v service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--unfreeze-on-demand"))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file (= (second args) "true") key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file (= v "true") key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       ;; Execute options
       (#{"-e" "--env"} (first args))
-      (let [[k v] (str/split (second args) #"=" 2)]
-        (recur (rest (rest args)) file (conj env-vars [k v]) artifacts out-dir network vcpu
+      (let [v (require-arg args)
+            [k val] (str/split v #"=" 2)]
+        (recur (rest (rest args)) file (conj env-vars [k val]) artifacts out-dir network vcpu
                session-action session-id session-shell session-input-files service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (#{"-a" "--artifacts"} (first args))
@@ -2653,12 +2710,14 @@
              service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
       (#{"-o" "--output" "--output-dir"} (first args))
-      (recur (rest (rest args)) file env-vars artifacts (second args) network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts v network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (#{"-n" "--network"} (first args))
-      (recur (rest (rest args)) file env-vars artifacts out-dir (second args) vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir v vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (#{"-v" "--vcpu"} (first args))
       (if (< (count args) 2)

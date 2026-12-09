@@ -4842,5 +4842,381 @@ if [ -n "$w54_rc_hits" ]; then
     fail=1
 fi
 
+# Wave 55-1: all 7 U1 SDKs (D, Zig, Elixir, Erlang, Haskell, Raku, Julia) must
+# parse and dispatch --freeze and --unfreeze inside their session CLI block.
+w55_sess_hits=""
+if [ -f clients/d/sync/src/un.d ]; then
+    w55_d_sess=$(w39_brace_body clients/d/sync/src/un.d 'if \(args\[1\] == "session"\)' | grep -vE '^[[:space:]]*(//|\*)')
+    if [ -z "$w55_d_sess" ]; then
+        w55_sess_hits="${w55_sess_hits}clients/d/sync/src/un.d: session CLI block not found
+"
+    else
+        printf '%s\n' "$w55_d_sess" | grep -qF -- '"--freeze"' \
+            || w55_sess_hits="${w55_sess_hits}clients/d/sync/src/un.d: session CLI missing --freeze parse
+"
+        printf '%s\n' "$w55_d_sess" | grep -qF -- '"--unfreeze"' \
+            || w55_sess_hits="${w55_sess_hits}clients/d/sync/src/un.d: session CLI missing --unfreeze parse
+"
+        printf '%s\n' "$w55_d_sess" | grep -qE '(sessionFreeze|/freeze)' \
+            || w55_sess_hits="${w55_sess_hits}clients/d/sync/src/un.d: session CLI missing sessionFreeze dispatch
+"
+        printf '%s\n' "$w55_d_sess" | grep -qE '(sessionUnfreeze|/unfreeze)' \
+            || w55_sess_hits="${w55_sess_hits}clients/d/sync/src/un.d: session CLI missing sessionUnfreeze dispatch
+"
+    fi
+fi
+if [ -f clients/zig/sync/src/un.zig ]; then
+    w55_zig_sess=$(w39_brace_body clients/zig/sync/src/un.zig 'if \(mem\.eql\(u8, args\[1\], "session"\)\)' | grep -vE '^[[:space:]]*//')
+    if [ -z "$w55_zig_sess" ]; then
+        w55_sess_hits="${w55_sess_hits}clients/zig/sync/src/un.zig: session CLI block not found
+"
+    else
+        printf '%s\n' "$w55_zig_sess" | grep -qF -- '"--freeze"' \
+            || w55_sess_hits="${w55_sess_hits}clients/zig/sync/src/un.zig: session CLI missing --freeze parse
+"
+        printf '%s\n' "$w55_zig_sess" | grep -qF -- '"--unfreeze"' \
+            || w55_sess_hits="${w55_sess_hits}clients/zig/sync/src/un.zig: session CLI missing --unfreeze parse
+"
+        printf '%s\n' "$w55_zig_sess" | grep -qE '(sessionFreeze|/freeze)' \
+            || w55_sess_hits="${w55_sess_hits}clients/zig/sync/src/un.zig: session CLI missing sessionFreeze dispatch
+"
+        printf '%s\n' "$w55_zig_sess" | grep -qE '(sessionUnfreeze|/unfreeze)' \
+            || w55_sess_hits="${w55_sess_hits}clients/zig/sync/src/un.zig: session CLI missing sessionUnfreeze dispatch
+"
+    fi
+fi
+if [ -f "$ex_src" ]; then
+    w55_ex_sess=$(awk '
+        /^[[:space:]]*defp?[[:space:]]+session_command\(/ { on = 1; print; next }
+        on && /^[[:space:]]*defp?[[:space:]]+/ && $0 !~ /session_command\(/ { on = 0 }
+        on { print }
+    ' "$ex_src" 2>/dev/null | grep -vE '^[[:space:]]*#')
+    if [ -z "$w55_ex_sess" ]; then
+        w55_sess_hits="${w55_sess_hits}${ex_src}: session_command not found
+"
+    else
+        printf '%s\n' "$w55_ex_sess" | grep -qF -- '"--freeze"' \
+            || w55_sess_hits="${w55_sess_hits}${ex_src}: session_command missing --freeze parse
+"
+        printf '%s\n' "$w55_ex_sess" | grep -qF -- '"--unfreeze"' \
+            || w55_sess_hits="${w55_sess_hits}${ex_src}: session_command missing --unfreeze parse
+"
+        printf '%s\n' "$w55_ex_sess" | grep -qE '((cli_)?session_freeze|/freeze)' \
+            || w55_sess_hits="${w55_sess_hits}${ex_src}: session_command missing session_freeze dispatch
+"
+        printf '%s\n' "$w55_ex_sess" | grep -qE '((cli_)?session_unfreeze|/unfreeze)' \
+            || w55_sess_hits="${w55_sess_hits}${ex_src}: session_command missing session_unfreeze dispatch
+"
+    fi
+fi
+if [ -f "$erl_src" ]; then
+    w55_erl_sess=$(awk '
+        /^session_command\(/ { on = 1; print; next }
+        on && /^[a-z][a-zA-Z0-9_]*\(/ && !/^session_command\(/ { on = 0 }
+        on { print }
+    ' "$erl_src" 2>/dev/null | grep -vE '^[[:space:]]*%')
+    if [ -z "$w55_erl_sess" ]; then
+        w55_sess_hits="${w55_sess_hits}${erl_src}: session_command not found
+"
+    else
+        printf '%s\n' "$w55_erl_sess" | grep -qF -- '"--freeze"' \
+            || w55_sess_hits="${w55_sess_hits}${erl_src}: session_command missing --freeze parse
+"
+        printf '%s\n' "$w55_erl_sess" | grep -qF -- '"--unfreeze"' \
+            || w55_sess_hits="${w55_sess_hits}${erl_src}: session_command missing --unfreeze parse
+"
+        printf '%s\n' "$w55_erl_sess" | grep -qE '((cli_)?session_freeze|/freeze)' \
+            || w55_sess_hits="${w55_sess_hits}${erl_src}: session_command missing session_freeze dispatch
+"
+        printf '%s\n' "$w55_erl_sess" | grep -qE '((cli_)?session_unfreeze|/unfreeze)' \
+            || w55_sess_hits="${w55_sess_hits}${erl_src}: session_command missing session_unfreeze dispatch
+"
+    fi
+fi
+if [ -f "$hs_src" ]; then
+    grep -qE 'parseSessionArgs[[:space:]]+\("--freeze"' "$hs_src" \
+        || w55_sess_hits="${w55_sess_hits}${hs_src}: parseSessionArgs missing --freeze
+"
+    grep -qE 'parseSessionArgs[[:space:]]+\("--unfreeze"' "$hs_src" \
+        || w55_sess_hits="${w55_sess_hits}${hs_src}: parseSessionArgs missing --unfreeze
+"
+    w55_hs_sess=$(awk '
+        /^sessionCommand[[:space:]]/ { on = 1; print; next }
+        on && /^[a-z][a-zA-Z0-9_]*([[:space:]]+::|[[:space:]])/ && !/^sessionCommand[[:space:]]/ { exit }
+        on { print }
+    ' "$hs_src" 2>/dev/null | grep -vE '^[[:space:]]*--')
+    printf '%s\n' "$w55_hs_sess" | grep -qE 'SessionFreeze[[:space:]]' \
+        && printf '%s\n' "$w55_hs_sess" | grep -qE '(/freeze|sessionFreeze)' \
+        || w55_sess_hits="${w55_sess_hits}${hs_src}: sessionCommand missing SessionFreeze dispatch
+"
+    printf '%s\n' "$w55_hs_sess" | grep -qE 'SessionUnfreeze[[:space:]]' \
+        && printf '%s\n' "$w55_hs_sess" | grep -qE '(/unfreeze|sessionUnfreeze)' \
+        || w55_sess_hits="${w55_sess_hits}${hs_src}: sessionCommand missing SessionUnfreeze dispatch
+"
+fi
+if [ -f clients/raku/sync/src/un.raku ]; then
+    w55_rk_sess=$(w39_brace_body clients/raku/sync/src/un.raku '^sub[[:space:]]+cmd-session\(' | grep -vE '^[[:space:]]*#')
+    if [ -z "$w55_rk_sess" ]; then
+        w55_sess_hits="${w55_sess_hits}clients/raku/sync/src/un.raku: cmd-session not found
+"
+    else
+        printf '%s\n' "$w55_rk_sess" | grep -qE "['\"]--freeze['\"]" \
+            || w55_sess_hits="${w55_sess_hits}clients/raku/sync/src/un.raku: cmd-session missing --freeze parse
+"
+        printf '%s\n' "$w55_rk_sess" | grep -qE "['\"]--unfreeze['\"]" \
+            || w55_sess_hits="${w55_sess_hits}clients/raku/sync/src/un.raku: cmd-session missing --unfreeze parse
+"
+        printf '%s\n' "$w55_rk_sess" | grep -qE '(session-freeze|/freeze)' \
+            || w55_sess_hits="${w55_sess_hits}clients/raku/sync/src/un.raku: cmd-session missing session-freeze dispatch
+"
+        printf '%s\n' "$w55_rk_sess" | grep -qE '(session-unfreeze|/unfreeze)' \
+            || w55_sess_hits="${w55_sess_hits}clients/raku/sync/src/un.raku: cmd-session missing session-unfreeze dispatch
+"
+    fi
+fi
+if [ -f clients/julia/sync/src/un.jl ]; then
+    w55_jl_tbl=$(awk '
+        /@add_arg_table![[:space:]]+s\["session"\][[:space:]]+begin/ { on = 1; print; next }
+        on && /^[[:space:]]*end[[:space:]]*$/ { exit }
+        on { print }
+    ' clients/julia/sync/src/un.jl 2>/dev/null | grep -vE '^[[:space:]]*#')
+    w55_jl_sess=$(awk '
+        /^function[[:space:]]+cmd_session\(/ { on = 1; print; next }
+        on && /^end[[:space:]]*$/ { print; exit }
+        on { print }
+    ' clients/julia/sync/src/un.jl 2>/dev/null | grep -vE '^[[:space:]]*#')
+    printf '%s\n' "$w55_jl_tbl" | grep -qF -- '"--freeze"' \
+        || w55_sess_hits="${w55_sess_hits}clients/julia/sync/src/un.jl: session arg table missing --freeze
+"
+    printf '%s\n' "$w55_jl_tbl" | grep -qF -- '"--unfreeze"' \
+        || w55_sess_hits="${w55_sess_hits}clients/julia/sync/src/un.jl: session arg table missing --unfreeze
+"
+    printf '%s\n' "$w55_jl_sess" | grep -qE '(session_freeze|/freeze)' \
+        || w55_sess_hits="${w55_sess_hits}clients/julia/sync/src/un.jl: cmd_session missing session_freeze dispatch
+"
+    printf '%s\n' "$w55_jl_sess" | grep -qE '(session_unfreeze|/unfreeze)' \
+        || w55_sess_hits="${w55_sess_hits}clients/julia/sync/src/un.jl: cmd_session missing session_unfreeze dispatch
+"
+fi
+if [ -n "$w55_sess_hits" ]; then
+    echo "FAIL: session CLI --freeze/--unfreeze parse or dispatch missing (Wave 55-1)"
+    printf '%s' "$w55_sess_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 55-2: C#, Dart, Kotlin, and Groovy must enforce < 1 and > 8 bounds
+# directly inside their --vcpu parse handler; reject args.vcpu <= 0-only
+# --resize checks in Kotlin and Groovy.
+w55_vcpu_hits=""
+if [ -f clients/csharp/sync/src/Un.cs ]; then
+    w55_cs_vcpu=$(w39_brace_body clients/csharp/sync/src/Un.cs 'arg == "-v" \|\| arg == "--vcpu"' | grep -vE '^[[:space:]]*//')
+    if ! printf '%s\n' "$w55_cs_vcpu" | grep -qE '<[[:space:]]*1' || ! printf '%s\n' "$w55_cs_vcpu" | grep -qE '>[[:space:]]*8'; then
+        w55_vcpu_hits="${w55_vcpu_hits}clients/csharp/sync/src/Un.cs: --vcpu parse handler missing < 1 / > 8 bounds check
+"
+    fi
+fi
+if [ -f clients/dart/sync/src/un.dart ]; then
+    w55_dt_vcpu=$(awk '
+        !on && /case[[:space:]]+[\x27"]--vcpu[\x27"][[:space:]]*:/ { on = 1; print; next }
+        on && /^[[:space:]]*break;/ { print; exit }
+        on { print }
+    ' clients/dart/sync/src/un.dart 2>/dev/null | grep -vE '^[[:space:]]*//')
+    if ! printf '%s\n' "$w55_dt_vcpu" | grep -qE '<[[:space:]]*1' || ! printf '%s\n' "$w55_dt_vcpu" | grep -qE '>[[:space:]]*8'; then
+        w55_vcpu_hits="${w55_vcpu_hits}clients/dart/sync/src/un.dart: --vcpu parse handler missing < 1 / > 8 bounds check
+"
+    fi
+fi
+if [ -f clients/kotlin/sync/src/un.kt ]; then
+    w55_kt_vcpu=$(w39_brace_body clients/kotlin/sync/src/un.kt '"-v",[[:space:]]*"--vcpu"[[:space:]]*->' | grep -vE '^[[:space:]]*//')
+    if ! printf '%s\n' "$w55_kt_vcpu" | grep -qE '<[[:space:]]*1' || ! printf '%s\n' "$w55_kt_vcpu" | grep -qE '>[[:space:]]*8'; then
+        w55_vcpu_hits="${w55_vcpu_hits}clients/kotlin/sync/src/un.kt: --vcpu parse handler missing < 1 / > 8 bounds check
+"
+    fi
+    w55_kt_rz=$(grep -nHE 'if[[:space:]]*\([[:space:]]*args\.vcpu[[:space:]]*<=[[:space:]]*0[[:space:]]*\)' \
+        clients/kotlin/sync/src/un.kt 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w55_kt_rz" ] && w55_vcpu_hits="${w55_vcpu_hits}${w55_kt_rz}
+"
+fi
+if [ -f "$gr_src" ]; then
+    w55_gr_vcpu=$(awk '
+        !on && /case[[:space:]]+[\x27"]--vcpu[\x27"][[:space:]]*:/ { on = 1; print; next }
+        on && /^[[:space:]]*break([[:space:]]|$)/ { print; exit }
+        on { print }
+    ' "$gr_src" 2>/dev/null | grep -vE '^[[:space:]]*//')
+    if ! printf '%s\n' "$w55_gr_vcpu" | grep -qE '<[[:space:]]*1' || ! printf '%s\n' "$w55_gr_vcpu" | grep -qE '>[[:space:]]*8'; then
+        w55_vcpu_hits="${w55_vcpu_hits}${gr_src}: --vcpu parse handler missing < 1 / > 8 bounds check
+"
+    fi
+    w55_gr_rz=$(grep -nHE 'if[[:space:]]*\([[:space:]]*args\.vcpu[[:space:]]*<=[[:space:]]*0[[:space:]]*\)' \
+        "$gr_src" 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w55_gr_rz" ] && w55_vcpu_hits="${w55_vcpu_hits}${w55_gr_rz}
+"
+fi
+if [ -n "$w55_vcpu_hits" ]; then
+    echo "FAIL: --vcpu bounds check or --resize validation regression (Wave 55-2)"
+    printf '%s' "$w55_vcpu_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 55-3: reject unguarded CLI argv indexing outside RequireArg/requireArg
+# helpers or explicit bounds checks across C#, .NET sync+async, Dart, Kotlin,
+# Groovy, F#, Nim, Perl, and Clojure.
+w55_oob_hits=""
+for f in \
+    clients/csharp/sync/src/Un.cs \
+    clients/dotnet/sync/src/Un.cs \
+    clients/dotnet/async/src/Un.cs \
+    clients/dart/sync/src/un.dart \
+    clients/kotlin/sync/src/un.kt \
+    clients/groovy/sync/src/un.groovy; do
+    [ -f "$f" ] || continue
+    w55_h=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                if (L[i] !~ /(args|argv)\[\+\+i\]/) continue
+                guarded = 0
+                lo = (i - 12 > 1) ? i - 12 : 1
+                for (j = i; j >= lo; j--) {
+                    if (L[j] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                    if (L[j] ~ /(RequireArg|requireArg)[[:space:]]*\(/ ||
+                        L[j] ~ /i[[:space:]]*\+[[:space:]]*[12][[:space:]]*(<|>=)/ ||
+                        L[j] ~ /&&[[:space:]]*more([^A-Za-z0-9_]|$)/) {
+                        guarded = 1; break
+                    }
+                    if (j < i && L[j] ~ /^[[:space:]]*(case[[:space:]]|else[[:space:]]+if[[:space:]]*\(|"[^"]+"([[:space:]]*,[[:space:]]*"[^"]+")*[[:space:]]*->)/) {
+                        break
+                    }
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' "$f" 2>/dev/null)
+    [ -n "$w55_h" ] && w55_oob_hits="${w55_oob_hits}${w55_h}
+"
+done
+if [ -f "$fs_src" ]; then
+    w55_fs_h=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*\/\//) continue
+                if (L[i] !~ /argv\.\[(i|i\.Value)\]/) continue
+                if (L[i] ~ /^[[:space:]]*match[[:space:]]+argv\.\[(i|i\.Value)\][[:space:]]+with/) continue
+                guarded = 0
+                lo = (i - 10 > 1) ? i - 10 : 1
+                for (j = i; j >= lo; j--) {
+                    if (L[j] ~ /^[[:space:]]*\/\//) continue
+                    if (L[j] ~ /let[[:space:]]+requireArg[[:space:]]*\(/ ||
+                        L[j] ~ /(i|i\.Value)[[:space:]]*\+[[:space:]]*[12][[:space:]]*(<|>=)/) {
+                        guarded = 1; break
+                    }
+                    if (j < i && L[j] ~ /^[[:space:]]*\|[[:space:]]*"/) break
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' "$fs_src" 2>/dev/null)
+    [ -n "$w55_fs_h" ] && w55_oob_hits="${w55_oob_hits}${w55_fs_h}
+"
+fi
+if [ -f clients/nim/sync/src/un.nim ]; then
+    w55_nim_h=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*#/) continue
+                if (L[i] !~ /args\[i[[:space:]]*\+[[:space:]]*[12]\]/) continue
+                guarded = 0
+                lo = (i - 10 > 1) ? i - 10 : 1
+                for (j = i; j >= lo; j--) {
+                    if (L[j] ~ /^[[:space:]]*#/) continue
+                    if (L[j] ~ /proc[[:space:]]+requireArg\(/ ||
+                        L[j] ~ /i[[:space:]]*\+[[:space:]]*[12][[:space:]]*(<|>=)/ ||
+                        L[j] ~ /(^|[^A-Za-z0-9_])hasNext([^A-Za-z0-9_]|$)/) {
+                        guarded = 1; break
+                    }
+                    if (j < i && L[j] ~ /^[[:space:]]*(of[[:space:]]|elif[[:space:]]|else:)/) break
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' clients/nim/sync/src/un.nim 2>/dev/null)
+    [ -n "$w55_nim_h" ] && w55_oob_hits="${w55_oob_hits}${w55_nim_h}
+"
+fi
+if [ -f clients/perl/sync/src/un.pl ]; then
+    w55_pl_h=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*#/) continue
+                if (L[i] !~ /\$ARGV\[\+\+\$i\]/) continue
+                guarded = 0
+                lo = (i - 10 > 1) ? i - 10 : 1
+                for (j = i; j >= lo; j--) {
+                    if (L[j] ~ /^[[:space:]]*#/) continue
+                    if (L[j] ~ /(\$require_arg[[:space:]]*=|sub[[:space:]]+require_arg)/ ||
+                        L[j] ~ /\$i[[:space:]]*\+[[:space:]]*[12][[:space:]]*(<=|>|<|>=)/ ||
+                        L[j] ~ /\$#ARGV|scalar[[:space:]]*\(?@ARGV/) {
+                        guarded = 1; break
+                    }
+                    if (j < i && L[j] ~ /^[[:space:]]*(if|elsif)[[:space:]]*\(/) break
+                }
+                if (!guarded) print FILENAME ":" i ":" L[i]
+            }
+        }
+    ' clients/perl/sync/src/un.pl 2>/dev/null)
+    [ -n "$w55_pl_h" ] && w55_oob_hits="${w55_oob_hits}${w55_pl_h}
+"
+fi
+if [ -f "$clj_src" ]; then
+    w55_clj_h=$(grep -nHE '\(str/split[[:space:]]+\(second[[:space:]]+args\)' \
+        "$clj_src" 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w55_clj_h" ] && w55_oob_hits="${w55_oob_hits}${w55_clj_h}
+"
+fi
+if [ -n "$w55_oob_hits" ]; then
+    echo "FAIL: unguarded CLI argv indexing or Clojure (str/split (second args)) (Wave 55-3)"
+    printf '%s' "$w55_oob_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 55-4: Java async CLI must set wantArtifacts = true inside -o/--output,
+# dispatch case "languages":, and parse "--account" in cliMain().
+w55_java_hits=""
+if [ -f clients/java/async/src/UnsandboxAsync.java ]; then
+    w55_ja_main=$(w39_brace_body clients/java/async/src/UnsandboxAsync.java 'public static void cliMain\(' | grep -vE '^[[:space:]]*(//|\*)')
+    if [ -z "$w55_ja_main" ]; then
+        w55_java_hits="clients/java/async/src/UnsandboxAsync.java: cliMain() not found
+"
+    else
+        w55_ja_out=$(printf '%s\n' "$w55_ja_main" | awk '
+            !on && /arg\.equals\("-o"\)[[:space:]]*\|\|[[:space:]]*arg\.equals\("--output"\)/ { on = 1; d = 0; seen = 0; sub(/^[[:space:]]*\}/, "") }
+            on {
+                print
+                t = $0; o = gsub(/\{/, "", t); t = $0; c = gsub(/\}/, "", t)
+                d += o - c; if (o > 0) seen = 1
+                if (seen && d <= 0) exit
+            }
+        ')
+        printf '%s\n' "$w55_ja_out" | grep -qE 'wantArtifacts[[:space:]]*=[[:space:]]*true' \
+            || w55_java_hits="${w55_java_hits}clients/java/async/src/UnsandboxAsync.java: -o/--output branch missing wantArtifacts = true
+"
+        printf '%s\n' "$w55_ja_main" | grep -qE 'case[[:space:]]+"languages"[[:space:]]*:' \
+            || w55_java_hits="${w55_java_hits}clients/java/async/src/UnsandboxAsync.java: cliMain missing case \"languages\":
+"
+        printf '%s\n' "$w55_ja_main" | grep -qF '"--account"' \
+            || w55_java_hits="${w55_java_hits}clients/java/async/src/UnsandboxAsync.java: cliMain missing \"--account\" parsing
+"
+    fi
+fi
+if [ -n "$w55_java_hits" ]; then
+    echo "FAIL: Java async -o wantArtifacts, languages subcommand, or --account regression (Wave 55-4)"
+    printf '%s' "$w55_java_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

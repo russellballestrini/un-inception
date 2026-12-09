@@ -2483,9 +2483,17 @@ let parseArgs (argv: string[]) =
         ImageTransfer = None
     }
 
-    let mutable i = 0
-    while i < argv.Length do
-        match argv.[i] with
+    let i = ref 0
+    let requireArg (flag: string) =
+        if i.Value + 1 >= argv.Length then
+            eprintfn "%sError: %s requires a value%s" red flag reset
+            exit 1
+        else
+            i.Value <- i.Value + 1
+            argv.[i.Value]
+
+    while i.Value < argv.Length do
+        match argv.[i.Value] with
         | "session" -> args.Command <- Some "session"
         | "service" -> args.Command <- Some "service"
         | "snapshot" -> args.Command <- Some "snapshot"
@@ -2495,29 +2503,34 @@ let parseArgs (argv: string[]) =
         | "--json" when args.Command = Some "languages" -> args.LanguagesJson <- true
         | "env" when args.Command = Some "service" ->
             // Parse: service env <action> <target>
-            if i + 1 < argv.Length && not (argv.[i + 1].StartsWith("-")) then
-                i <- i + 1
-                args.EnvAction <- Some argv.[i]
-                if i + 1 < argv.Length && not (argv.[i + 1].StartsWith("-")) then
-                    i <- i + 1
-                    args.EnvTarget <- Some argv.[i]
-        | "-k" | "--api-key" -> i <- i + 1; args.ApiKey <- Some argv.[i]
+            if i.Value + 1 < argv.Length && not (argv.[i.Value + 1].StartsWith("-")) then
+                i.Value <- i.Value + 1
+                args.EnvAction <- Some argv.[i.Value]
+                if i.Value + 1 < argv.Length && not (argv.[i.Value + 1].StartsWith("-")) then
+                    i.Value <- i.Value + 1
+                    args.EnvTarget <- Some argv.[i.Value]
+        | ("-k" | "--api-key") as flag -> args.ApiKey <- Some (requireArg flag)
         | "--account" ->
-            i <- i + 1
-            match System.Int32.TryParse(argv.[i]) with
-            | (true, n) -> args.AccountIndex <- Some n
+            let raw = requireArg "--account"
+            match System.Int32.TryParse(raw) with
+            | (true, n) when n >= 0 -> args.AccountIndex <- Some n
             | _ ->
-                eprintfn "Error: --account requires an integer argument"
+                eprintfn "%sError: --account requires a non-negative integer argument%s" red reset
                 Environment.Exit(1)
-        | "-n" | "--network" -> i <- i + 1; args.Network <- Some argv.[i]
+        | ("-n" | "--network") as flag -> args.Network <- Some (requireArg flag)
         | "--os" ->
-            i <- i + 1
-            args.Os <- Some (normalizeOs (if i < argv.Length then argv.[i] else ""))
+            let raw =
+                if i.Value + 1 < argv.Length then
+                    i.Value <- i.Value + 1
+                    argv.[i.Value]
+                else
+                    ""
+            args.Os <- Some (normalizeOs raw)
         | arg when arg.StartsWith("--os=") -> args.Os <- Some (normalizeOs (arg.Substring(5)))
         | "-v" | "--vcpu" ->
-            if i + 1 < argv.Length then
-                i <- i + 1
-                let raw = argv.[i]
+            if i.Value + 1 < argv.Length then
+                i.Value <- i.Value + 1
+                let raw = argv.[i.Value]
                 let isAsciiDigit (c: char) = c >= '0' && c <= '9'
                 if String.IsNullOrEmpty(raw) || not (Seq.forall isAsciiDigit raw) then
                     eprintfn "%sError: --vcpu must be an integer between 1 and 8%s" red reset
@@ -2530,11 +2543,13 @@ let parseArgs (argv: string[]) =
             else
                 eprintfn "%sError: --vcpu requires an integer between 1 and 8%s" red reset
                 exit 1
-        | "-e" | "--env" -> i <- i + 1; args.Env.Add(argv.[i])
-        | "--env-file" -> i <- i + 1; args.EnvFile <- Some argv.[i]
-        | "-f" | "--files" -> i <- i + 1; args.Files.Add(argv.[i])
+        | ("-e" | "--env") as flag -> args.Env.Add(requireArg flag)
+        | "--env-file" -> args.EnvFile <- Some (requireArg "--env-file")
+        | ("-f" | "--files") as flag -> args.Files.Add(requireArg flag)
         | "-a" | "--artifacts" -> args.Artifacts <- true
-        | "-o" | "--output" | "--output-dir" -> i <- i + 1; args.OutputDir <- Some argv.[i]; args.Artifacts <- true
+        | ("-o" | "--output" | "--output-dir") as flag ->
+            args.OutputDir <- Some (requireArg flag)
+            args.Artifacts <- true
         | "-l" | "--list" ->
             match args.Command with
             | Some "session" -> args.SessionList <- true
@@ -2542,50 +2557,50 @@ let parseArgs (argv: string[]) =
             | Some "image" -> args.ImageList <- true
             | Some "snapshot" -> args.SnapshotList <- true
             | _ -> ()
-        | "-s" | "--shell" ->
-            i <- i + 1
+        | ("-s" | "--shell") as flag ->
+            let value = requireArg flag
             match args.Command with
-            | Some "snapshot" -> args.SnapshotShell <- Some argv.[i]
-            | _ -> args.SessionShell <- Some argv.[i]
-        | "--kill" -> i <- i + 1; args.SessionKill <- Some argv.[i]
+            | Some "snapshot" -> args.SnapshotShell <- Some value
+            | _ -> args.SessionShell <- Some value
+        | "--kill" -> args.SessionKill <- Some (requireArg "--kill")
         | "--boost" ->
-            if i + 1 < argv.Length then
-                i <- i + 1
-                args.SessionBoost <- Some argv.[i]
+            if i.Value + 1 < argv.Length then
+                i.Value <- i.Value + 1
+                args.SessionBoost <- Some argv.[i.Value]
             else
                 eprintfn "%sError: --boost requires a session ID%s" red reset
                 exit 1
         | "--unboost" ->
-            if i + 1 < argv.Length then
-                i <- i + 1
-                args.SessionUnboost <- Some argv.[i]
+            if i.Value + 1 < argv.Length then
+                i.Value <- i.Value + 1
+                args.SessionUnboost <- Some argv.[i.Value]
             else
                 eprintfn "%sError: --unboost requires a session ID%s" red reset
                 exit 1
         | "--snapshot" ->
-            i <- i + 1
+            let value = requireArg "--snapshot"
             match args.Command with
-            | Some "session" -> args.SessionSnapshot <- Some argv.[i]
-            | Some "service" -> args.ServiceSnapshot <- Some argv.[i]
+            | Some "session" -> args.SessionSnapshot <- Some value
+            | Some "service" -> args.ServiceSnapshot <- Some value
             | _ -> ()
         | "--restore" ->
-            i <- i + 1
+            let value = requireArg "--restore"
             match args.Command with
-            | Some "session" -> args.SessionRestore <- Some argv.[i]
-            | Some "service" -> args.ServiceRestore <- Some argv.[i]
-            | Some "snapshot" -> args.SnapshotRestore <- Some argv.[i]
+            | Some "session" -> args.SessionRestore <- Some value
+            | Some "service" -> args.ServiceRestore <- Some value
+            | Some "snapshot" -> args.SnapshotRestore <- Some value
             | _ -> ()
         | "--from" ->
-            i <- i + 1
+            let value = requireArg "--from"
             match args.Command with
-            | Some "session" -> args.SessionFrom <- Some argv.[i]
-            | Some "service" -> args.ServiceFrom <- Some argv.[i]
+            | Some "session" -> args.SessionFrom <- Some value
+            | Some "service" -> args.ServiceFrom <- Some value
             | _ -> ()
         | "--snapshot-name" ->
-            i <- i + 1
+            let value = requireArg "--snapshot-name"
             match args.Command with
-            | Some "session" -> args.SessionSnapshotName <- Some argv.[i]
-            | Some "service" -> args.ServiceSnapshotName <- Some argv.[i]
+            | Some "session" -> args.SessionSnapshotName <- Some value
+            | Some "service" -> args.ServiceSnapshotName <- Some value
             | _ -> ()
         | "--hot" ->
             match args.Command with
@@ -2593,123 +2608,122 @@ let parseArgs (argv: string[]) =
             | Some "service" -> args.ServiceHot <- true
             | _ -> ()
         | "--info" ->
-            i <- i + 1
+            let value = requireArg "--info"
             match args.Command with
-            | Some "snapshot" -> args.SnapshotInfo <- Some argv.[i]
-            | Some "image" -> args.ImageInfo <- Some argv.[i]
-            | _ -> args.ServiceInfo <- Some argv.[i]
+            | Some "snapshot" -> args.SnapshotInfo <- Some value
+            | Some "image" -> args.ImageInfo <- Some value
+            | _ -> args.ServiceInfo <- Some value
         | "--delete" ->
-            i <- i + 1
+            let value = requireArg "--delete"
             match args.Command with
-            | Some "snapshot" -> args.SnapshotDelete <- Some argv.[i]
-            | Some "image" -> args.ImageDelete <- Some argv.[i]
+            | Some "snapshot" -> args.SnapshotDelete <- Some value
+            | Some "image" -> args.ImageDelete <- Some value
             | _ -> ()
         | "--clone" ->
-            i <- i + 1
+            let value = requireArg "--clone"
             match args.Command with
-            | Some "image" -> args.ImageClone <- Some argv.[i]
-            | _ -> args.SnapshotClone <- Some argv.[i]
+            | Some "image" -> args.ImageClone <- Some value
+            | _ -> args.SnapshotClone <- Some value
         | "--type" ->
-            i <- i + 1
+            let value = requireArg "--type"
             match args.Command with
-            | Some "snapshot" -> args.SnapshotType <- Some argv.[i]
-            | _ -> args.ServiceType <- Some argv.[i]
+            | Some "snapshot" -> args.SnapshotType <- Some value
+            | _ -> args.ServiceType <- Some value
         | "--name" ->
-            i <- i + 1
+            let value = requireArg "--name"
             match args.Command with
-            | Some "snapshot" -> args.SnapshotName <- Some argv.[i]
-            | Some "image" -> args.ImageName <- Some argv.[i]
-            | _ -> args.ServiceName <- Some argv.[i]
+            | Some "snapshot" -> args.SnapshotName <- Some value
+            | Some "image" -> args.ImageName <- Some value
+            | _ -> args.ServiceName <- Some value
         | "--ports" ->
-            i <- i + 1
+            let value = requireArg "--ports"
             match args.Command with
-            | Some "snapshot" -> args.SnapshotPorts <- Some argv.[i]
-            | Some "image" -> args.ImagePorts <- Some argv.[i]
-            | _ -> args.ServicePorts <- Some argv.[i]
-        | "--bootstrap" -> i <- i + 1; args.ServiceBootstrap <- Some argv.[i]
-        | "--bootstrap-file" -> i <- i + 1; args.ServiceBootstrapFile <- Some argv.[i]
-        | "--domains" -> i <- i + 1; args.ServiceDomains <- Some argv.[i]
-        | "--logs" -> i <- i + 1; args.ServiceLogs <- Some argv.[i]
-        | "--tail" -> i <- i + 1; args.ServiceTail <- Some argv.[i]
-        | "--freeze" -> i <- i + 1; args.ServiceSleep <- Some argv.[i]
-        | "--unfreeze" -> i <- i + 1; args.ServiceWake <- Some argv.[i]
-        | "--destroy" -> i <- i + 1; args.ServiceDestroy <- Some argv.[i]
-        | "--resize" -> i <- i + 1; args.ServiceResize <- Some argv.[i]
-        | "--redeploy" -> i <- i + 1; args.ServiceRedeploy <- Some argv.[i]
+            | Some "snapshot" -> args.SnapshotPorts <- Some value
+            | Some "image" -> args.ImagePorts <- Some value
+            | _ -> args.ServicePorts <- Some value
+        | "--bootstrap" -> args.ServiceBootstrap <- Some (requireArg "--bootstrap")
+        | "--bootstrap-file" -> args.ServiceBootstrapFile <- Some (requireArg "--bootstrap-file")
+        | "--domains" -> args.ServiceDomains <- Some (requireArg "--domains")
+        | "--logs" -> args.ServiceLogs <- Some (requireArg "--logs")
+        | "--tail" -> args.ServiceTail <- Some (requireArg "--tail")
+        | "--freeze" -> args.ServiceSleep <- Some (requireArg "--freeze")
+        | "--unfreeze" -> args.ServiceWake <- Some (requireArg "--unfreeze")
+        | "--destroy" -> args.ServiceDestroy <- Some (requireArg "--destroy")
+        | "--resize" -> args.ServiceResize <- Some (requireArg "--resize")
+        | "--redeploy" -> args.ServiceRedeploy <- Some (requireArg "--redeploy")
         | "--set-unfreeze-on-demand" ->
-            i <- i + 1
-            args.ServiceSetUnfreezeOnDemand <- Some argv.[i]
-            if i + 1 < argv.Length && not (argv.[i + 1].StartsWith("-")) then
-                i <- i + 1
-                args.ServiceUnfreezeOnDemandValue <- Some argv.[i]
-        | "--execute" -> i <- i + 1; args.ServiceExecute <- Some argv.[i]
-        | "--command" -> i <- i + 1; args.ServiceCommand <- Some argv.[i]
-        | "--dump-bootstrap" -> i <- i + 1; args.ServiceDumpBootstrap <- Some argv.[i]
-        | "--dump-file" -> i <- i + 1; args.ServiceDumpFile <- Some argv.[i]
+            if i.Value + 2 >= argv.Length then
+                eprintfn "%sError: --set-unfreeze-on-demand requires ID and ENABLED%s" red reset
+                exit 1
+            args.ServiceSetUnfreezeOnDemand <- Some argv.[i.Value + 1]
+            args.ServiceUnfreezeOnDemandValue <- Some argv.[i.Value + 2]
+            i.Value <- i.Value + 2
+        | "--execute" -> args.ServiceExecute <- Some (requireArg "--execute")
+        | "--command" -> args.ServiceCommand <- Some (requireArg "--command")
+        | "--dump-bootstrap" -> args.ServiceDumpBootstrap <- Some (requireArg "--dump-bootstrap")
+        | "--dump-file" -> args.ServiceDumpFile <- Some (requireArg "--dump-file")
         | "--buy-credit" -> args.KeyBuyCredit <- true
         | "--rotate" -> args.KeyRotate <- true
-        | "--otp" ->
-            i <- i + 1
-            args.KeyOtp <- Some argv.[i]
+        | "--otp" -> args.KeyOtp <- Some (requireArg "--otp")
         | "--lock" ->
-            i <- i + 1
+            let value = requireArg "--lock"
             match args.Command with
-            | Some "image" -> args.ImageLock <- Some argv.[i]
-            | Some "snapshot" -> args.SnapshotLock <- Some argv.[i]
-            | Some "service" -> args.ServiceLock <- Some argv.[i]
+            | Some "image" -> args.ImageLock <- Some value
+            | Some "snapshot" -> args.SnapshotLock <- Some value
+            | Some "service" -> args.ServiceLock <- Some value
             | _ -> ()
         | "--unlock" ->
-            i <- i + 1
+            let value = requireArg "--unlock"
             match args.Command with
-            | Some "image" -> args.ImageUnlock <- Some argv.[i]
-            | Some "snapshot" -> args.SnapshotUnlock <- Some argv.[i]
-            | Some "service" -> args.ServiceUnlock <- Some argv.[i]
+            | Some "image" -> args.ImageUnlock <- Some value
+            | Some "snapshot" -> args.SnapshotUnlock <- Some value
+            | Some "service" -> args.ServiceUnlock <- Some value
             | _ -> ()
         | "--publish" ->
-            i <- i + 1
+            let value = requireArg "--publish"
             if args.Command = Some "image" then
-                args.ImagePublish <- Some argv.[i]
-        | "--source-type" ->
-            i <- i + 1
-            args.ImageSourceType <- Some argv.[i]
+                args.ImagePublish <- Some value
+        | "--source-type" -> args.ImageSourceType <- Some (requireArg "--source-type")
         | "--description" ->
-            i <- i + 1
+            let value = requireArg "--description"
             if args.Command = Some "image" then
-                args.ImageDescription <- Some argv.[i]
+                args.ImageDescription <- Some value
         | "--visibility" ->
-            i <- i + 1
+            if i.Value + 2 >= argv.Length then
+                eprintfn "%sError: --visibility requires ID and MODE%s" red reset
+                exit 1
+            let visId = argv.[i.Value + 1]
+            let visMode = argv.[i.Value + 2]
+            i.Value <- i.Value + 2
             if args.Command = Some "image" then
-                args.ImageVisibility <- Some argv.[i]
-                if i + 1 < argv.Length && not (argv.[i + 1].StartsWith("-")) then
-                    i <- i + 1
-                    args.ImageVisibilityMode <- Some argv.[i]
+                args.ImageVisibility <- Some visId
+                args.ImageVisibilityMode <- Some visMode
         | "--spawn" ->
-            i <- i + 1
+            let value = requireArg "--spawn"
             if args.Command = Some "image" then
-                args.ImageSpawn <- Some argv.[i]
+                args.ImageSpawn <- Some value
         | ("--owned" | "--shared" | "--public") as flag when args.Command = Some "image" ->
             args.ImageFilter <- Some (flag.Substring(2))
         | ("--grant" | "--revoke" | "--transfer") as flag when args.Command = Some "image" ->
-            if i + 2 >= argv.Length then
+            if i.Value + 2 >= argv.Length then
                 eprintfn "%sError: %s requires ID and KEY%s" red flag reset
                 exit 1
-            let imageId = argv.[i + 1]
-            args.ImageAccessKey <- Some argv.[i + 2]
-            i <- i + 2
+            let imageId = argv.[i.Value + 1]
+            args.ImageAccessKey <- Some argv.[i.Value + 2]
+            i.Value <- i.Value + 2
             match flag with
             | "--grant" -> args.ImageGrant <- Some imageId
             | "--revoke" -> args.ImageRevoke <- Some imageId
             | _ -> args.ImageTransfer <- Some imageId
         | "--trusted" when args.Command = Some "image" ->
-            i <- i + 1
-            args.ImageTrusted <- Some argv.[i]
+            args.ImageTrusted <- Some (requireArg "--trusted")
         | arg when not (arg.StartsWith("-")) -> args.SourceFile <- Some arg
         | arg ->
             if arg.StartsWith("-") && args.Command = Some "session" then
                 eprintfn "Unknown option: %s" arg
                 eprintfn "Usage: un.fs session [options]"
                 Environment.Exit(1)
-        i <- i + 1
+        i.Value <- i.Value + 1
 
     args
 
