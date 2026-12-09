@@ -1405,6 +1405,33 @@ function set_unfreeze_on_demand(id, enabled    , endpoint, json, tmp, timestamp,
     print GREEN "Service unfreeze_on_demand set to " enabled_str RESET
 }
 
+function set_show_freeze_page(id, enabled    , endpoint, json, tmp, timestamp, signature, sig_input, sig_cmd, enabled_str) {
+    get_api_keys()
+    endpoint = "/services/" path_id(id)
+    enabled_str = (enabled ? "true" : "false")
+    json = "{\"show_freeze_page\":" enabled_str "}"
+
+    # Write to temp file
+    tmp = body_file(json)
+
+    timestamp = systime()
+    if (GLOBAL_SECRET_KEY != "") {
+        sig_input = timestamp ":PATCH:" endpoint ":" json
+        signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
+    }
+
+    cmd = CURL " -s -X PATCH " shq(API_BASE endpoint) " " \
+          "-H 'Content-Type: application/json' " \
+          auth_k(timestamp, signature) \
+          "--data-binary @" shq(tmp)
+    api_system(cmd " > /dev/null")
+
+    # Clean up
+    body_rm(tmp)
+
+    print GREEN "Service show_freeze_page set to " enabled_str RESET
+}
+
 function service_domains_update(id, mode, domains_csv    , endpoint, key, n_dom, domain_arr, i, d, items, count, json, tmp, timestamp, signature, sig_input, cmd) {
     get_api_keys()
     endpoint = "/services/" path_id(id) "/domains"
@@ -3437,6 +3464,11 @@ function show_help() {
     print "       awk -f un.awk service --logs ID"
     print "       awk -f un.awk service --tail ID"
     print "       awk -f un.awk service --resize ID -v VCPU"
+    print "       awk -f un.awk service --show-freeze-page ID"
+    print "       awk -f un.awk service --no-show-freeze-page ID"
+    print "       awk -f un.awk service --auto-unfreeze ID"
+    print "       awk -f un.awk service --no-auto-unfreeze ID"
+    print "       awk -f un.awk service --set-unfreeze-on-demand ID true|false"
     print "       awk -f un.awk service --add-domain ID --domains DOMAINS"
     print "       awk -f un.awk service --remove-domain ID --domains DOMAINS"
     print "       awk -f un.awk service --set-domains ID --domains DOMAINS"
@@ -4083,6 +4115,20 @@ END {
                 exit 1
             }
             set_unfreeze_on_demand(set_uod_id, set_uod_bool)
+        } else if (ARGC >= 3 && (ARGV[2] == "--show-freeze-page" || ARGV[2] == "--no-show-freeze-page" || ARGV[2] == "--auto-unfreeze" || ARGV[2] == "--no-auto-unfreeze")) {
+            if (ARGC < 4 || ARGV[3] == "") {
+                print RED "Error: " ARGV[2] " requires a service ID" RESET > "/dev/stderr"
+                exit 1
+            }
+            if (ARGV[2] == "--show-freeze-page") {
+                set_show_freeze_page(ARGV[3], 1)
+            } else if (ARGV[2] == "--no-show-freeze-page") {
+                set_show_freeze_page(ARGV[3], 0)
+            } else if (ARGV[2] == "--auto-unfreeze") {
+                set_unfreeze_on_demand(ARGV[3], 1)
+            } else {
+                set_unfreeze_on_demand(ARGV[3], 0)
+            }
         } else if (ARGC >= 3 && (ARGV[2] == "--add-domain" || ARGV[2] == "--remove-domain" || ARGV[2] == "--set-domains" || ARGV[2] == "--domains")) {
             dom_flag = ""
             dom_mode = ""
@@ -4276,7 +4322,7 @@ END {
                 }
             }
         } else {
-            print "Usage: awk -f un.awk service --list|--create|--destroy ID|--logs ID|--tail ID|--execute ID CMD"
+            print "Usage: awk -f un.awk service --list|--create|--destroy ID|--logs ID|--tail ID|--execute ID CMD|--show-freeze-page ID|--no-show-freeze-page ID|--auto-unfreeze ID|--no-auto-unfreeze ID|--set-unfreeze-on-demand ID true|false"
         }
         exit 0
     }

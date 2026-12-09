@@ -199,6 +199,8 @@ type Args = {
     mutable ServiceRedeploy: string option
     mutable ServiceSetUnfreezeOnDemand: string option
     mutable ServiceUnfreezeOnDemandValue: string option
+    mutable ServiceSetShowFreezePage: string option
+    mutable ServiceShowFreezePageValue: bool option
     mutable ServiceUnfreezeOnDemand: bool
     mutable ServiceSnapshot: string option
     mutable ServiceRestore: string option
@@ -2383,6 +2385,11 @@ let cmdService (args: Args) =
         let payload = [("unfreeze_on_demand", box enabled)]
         let result = apiRequestPatch (sprintf "/services/%s" (validatePathId args.ServiceSetUnfreezeOnDemand.Value)) payload publicKey secretKey
         printfn "%sService unfreeze_on_demand set to %b: %s%s" green enabled args.ServiceSetUnfreezeOnDemand.Value reset
+    elif args.ServiceSetShowFreezePage.IsSome then
+        let enabled = defaultArg args.ServiceShowFreezePageValue true
+        let payload = [("show_freeze_page", box enabled)]
+        let _ = apiRequestPatch (sprintf "/services/%s" (validatePathId args.ServiceSetShowFreezePage.Value)) payload publicKey secretKey
+        printfn "%sService show_freeze_page set to %b: %s%s" green enabled args.ServiceSetShowFreezePage.Value reset
     elif args.ServiceExecute.IsSome then
         if args.ServiceCommand.IsNone then
             eprintfn "%sError: --execute requires --command CMD%s" red reset
@@ -2564,6 +2571,8 @@ let parseArgs (argv: string[]) =
         ServiceRedeploy = None
         ServiceSetUnfreezeOnDemand = None
         ServiceUnfreezeOnDemandValue = None
+        ServiceSetShowFreezePage = None
+        ServiceShowFreezePageValue = None
         ServiceUnfreezeOnDemand = false
         ServiceSnapshot = None
         ServiceRestore = None
@@ -2797,6 +2806,25 @@ let parseArgs (argv: string[]) =
             args.ServiceSetUnfreezeOnDemand <- Some argv.[i.Value + 1]
             args.ServiceUnfreezeOnDemandValue <- Some argv.[i.Value + 2]
             i.Value <- i.Value + 2
+        | "--show-freeze-page" | "--no-show-freeze-page" | "--auto-unfreeze" | "--no-auto-unfreeze" as flag ->
+            if i.Value + 1 >= argv.Length || String.IsNullOrEmpty(argv.[i.Value + 1]) then
+                eprintfn "%sError: %s requires a service ID%s" red flag reset
+                exit 1
+            i.Value <- i.Value + 1
+            let svcId = argv.[i.Value]
+            match flag with
+            | "--show-freeze-page" ->
+                args.ServiceSetShowFreezePage <- Some svcId
+                args.ServiceShowFreezePageValue <- Some true
+            | "--no-show-freeze-page" ->
+                args.ServiceSetShowFreezePage <- Some svcId
+                args.ServiceShowFreezePageValue <- Some false
+            | "--auto-unfreeze" ->
+                args.ServiceSetUnfreezeOnDemand <- Some svcId
+                args.ServiceUnfreezeOnDemandValue <- Some "true"
+            | _ ->
+                args.ServiceSetUnfreezeOnDemand <- Some svcId
+                args.ServiceUnfreezeOnDemandValue <- Some "false"
         | "--execute" ->
             let id = requireArg "--execute"
             match args.Command with
@@ -2936,6 +2964,10 @@ let printHelp () =
     printfn "  --unfreeze-on-demand  Enable auto-unfreeze on HTTP request (with --name)"
     printfn "  --set-unfreeze-on-demand ID true|false"
     printfn "                    Set unfreeze_on_demand for service"
+    printfn "  --show-freeze-page ID     Show freeze page when service is frozen"
+    printfn "  --no-show-freeze-page ID  Hide freeze page when service is frozen"
+    printfn "  --auto-unfreeze ID        Enable auto-unfreeze on HTTP request"
+    printfn "  --no-auto-unfreeze ID     Disable auto-unfreeze on HTTP request"
     printfn "  --execute ID      Execute command in service"
     printfn "  --command CMD     Command to execute (with --execute)"
     printfn "  --dump-bootstrap ID   Dump bootstrap script"

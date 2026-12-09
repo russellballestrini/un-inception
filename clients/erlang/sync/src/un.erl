@@ -1220,7 +1220,7 @@ dispatch([]) ->
     io:format("  --account N    Use accounts.csv row N (bypasses env vars)~n"),
     io:format("  --os OS        Target OS: linux (default) or freebsd (execute, session, service)~n"),
     io:format("Session options: --list, --kill ID, --freeze ID, --unfreeze ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --tmux, --screen, --snapshot ID, --restore ID~n"),
-    io:format("Service options: --list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID, --lock ID, --unlock ID, --add-domain ID --domains DOMAINS, --remove-domain ID --domains DOMAINS, --set-domains ID --domains DOMAINS, --dump-bootstrap ID [FILE], --dump-file FILE, --name NAME~n"),
+    io:format("Service options: --list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID, --lock ID, --unlock ID, --show-freeze-page ID, --no-show-freeze-page ID, --auto-unfreeze ID, --no-auto-unfreeze ID, --add-domain ID --domains DOMAINS, --remove-domain ID --domains DOMAINS, --set-domains ID --domains DOMAINS, --dump-bootstrap ID [FILE], --dump-file FILE, --name NAME~n"),
     io:format("Snapshot options: --list, --info ID, --delete ID, --restore ID, --lock ID, --unlock ID, --clone ID --type TYPE~n"),
     halt(1);
 
@@ -1828,6 +1828,34 @@ service_command(["--set-unfreeze-on-demand", [First | _] = ServiceId, EnabledStr
 
 service_command(["--set-unfreeze-on-demand" | _]) ->
     io:format(standard_error, "\033[31mError: --set-unfreeze-on-demand requires <service_id> <true|false>\033[0m~n", []),
+    halt(1);
+
+service_command(["--show-freeze-page", [First | _] = ServiceId | _]) when First =/= $- ->
+    cli_service_set_show_freeze_page(ServiceId, "true");
+
+service_command(["--show-freeze-page" | _]) ->
+    io:format(standard_error, "\033[31mError: --show-freeze-page requires a service ID\033[0m~n", []),
+    halt(1);
+
+service_command(["--no-show-freeze-page", [First | _] = ServiceId | _]) when First =/= $- ->
+    cli_service_set_show_freeze_page(ServiceId, "false");
+
+service_command(["--no-show-freeze-page" | _]) ->
+    io:format(standard_error, "\033[31mError: --no-show-freeze-page requires a service ID\033[0m~n", []),
+    halt(1);
+
+service_command(["--auto-unfreeze", [First | _] = ServiceId | _]) when First =/= $- ->
+    cli_service_set_unfreeze_on_demand(ServiceId, "true");
+
+service_command(["--auto-unfreeze" | _]) ->
+    io:format(standard_error, "\033[31mError: --auto-unfreeze requires a service ID\033[0m~n", []),
+    halt(1);
+
+service_command(["--no-auto-unfreeze", [First | _] = ServiceId | _]) when First =/= $- ->
+    cli_service_set_unfreeze_on_demand(ServiceId, "false");
+
+service_command(["--no-auto-unfreeze" | _]) ->
+    io:format(standard_error, "\033[31mError: --no-auto-unfreeze requires a service ID\033[0m~n", []),
     halt(1);
 
 service_command(["--add-domain" | _] = Args) ->
@@ -3868,6 +3896,14 @@ cli_service_set_unfreeze_on_demand(ServiceId, EnabledStr) ->
     _ = curl_patch(ApiKey, "/services/" ++ rid(ServiceId), TmpFile),
     file:delete(TmpFile),
     io:format("\033[32mService unfreeze_on_demand set to ~s: ~s\033[0m~n", [Enabled, ServiceId]).
+
+cli_service_set_show_freeze_page(ServiceId, Enabled) ->
+    ApiKey = get_api_key(),
+    Json = "{\"show_freeze_page\":" ++ Enabled ++ "}",
+    TmpFile = write_temp_file(Json),
+    _ = curl_patch(ApiKey, "/services/" ++ rid(ServiceId), TmpFile),
+    file:delete(TmpFile),
+    io:format("\033[32mService show_freeze_page set to ~s: ~s\033[0m~n", [Enabled, ServiceId]).
 
 cli_service_domains_update(Args, Flag, WireKey) ->
     {ServiceId, HasDomains, DomainsRaw} = parse_service_domains_args(Args, Flag, undefined, false, ""),

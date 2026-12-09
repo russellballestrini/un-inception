@@ -1605,6 +1605,34 @@ variable pa-i
     script-run
 ;
 
+\ Service show-freeze-page: PATCH /services/ID {"show_freeze_page": true|false}
+\ (--show-freeze-page ID / --no-show-freeze-page ID); flag is our literal true/false
+: service-set-freeze-page ( id-addr id-len flag-addr flag-len -- )
+    get-api-key 2drop
+    script-begin >r
+    s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
+    s\" SFP=" r@ write-file throw
+    r@ write-file throw
+    s\" \n" r@ write-file throw
+    s\" SERVICE_ID=" r@ write-file throw
+    2dup r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
+    s\" PUBLIC_KEY=" r@ write-file throw
+    get-public-key r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    r@ write-sk
+    s\" BODY=$(jq -cn --argjson s \"$SFP\" '{show_freeze_page: $s}') || exit 1" r@ write-line throw
+    s\" TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\" MESSAGE=\"$TIMESTAMP:PATCH:/services/$SERVICE_ID:$BODY\"" r@ write-line throw
+    s\" SIGNATURE=$(printf '%s' \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\" printf '%s' \"$BODY\" | curl -s -X PATCH \"$UN_API/services/$SERVICE_ID\" -H 'Content-Type: application/json' --un-auth --data-binary @- >/dev/null || exit $?" r@ write-line throw
+    s\" printf '\\033[32mService show_freeze_page set to %s: %s\\033[0m\\n' \"$SFP\" \"$SERVICE_ID\"" r@ write-line throw
+    2drop
+    r> close-file throw
+    script-run
+;
+
 create uod-buf 8 allot
 variable uod-buf-len
 
@@ -2327,20 +2355,80 @@ variable rot-len
     2dup s\" --auto-unfreeze" compare 0= if
         2drop
         sargc 4 < if
-            s\" Error: --auto-unfreeze requires service ID" type cr
+            s\" Error: --auto-unfreeze requires a service ID" stderr write-line drop
             1 (bye)
         then
-        3 sarg s\" true" service-set-uod
+        3 sarg dup 0= if
+            2drop
+            s\" Error: --auto-unfreeze requires a service ID" stderr write-line drop
+            1 (bye)
+        then
+        over c@ [char] - = if
+            2drop
+            s\" Error: --auto-unfreeze requires a service ID" stderr write-line drop
+            1 (bye)
+        then
+        s\" true" service-set-uod
         last-rc @ (bye)
     then
 
     2dup s\" --no-auto-unfreeze" compare 0= if
         2drop
         sargc 4 < if
-            s\" Error: --no-auto-unfreeze requires service ID" type cr
+            s\" Error: --no-auto-unfreeze requires a service ID" stderr write-line drop
             1 (bye)
         then
-        3 sarg s\" false" service-set-uod
+        3 sarg dup 0= if
+            2drop
+            s\" Error: --no-auto-unfreeze requires a service ID" stderr write-line drop
+            1 (bye)
+        then
+        over c@ [char] - = if
+            2drop
+            s\" Error: --no-auto-unfreeze requires a service ID" stderr write-line drop
+            1 (bye)
+        then
+        s\" false" service-set-uod
+        last-rc @ (bye)
+    then
+
+    2dup s\" --show-freeze-page" compare 0= if
+        2drop
+        sargc 4 < if
+            s\" Error: --show-freeze-page requires a service ID" stderr write-line drop
+            1 (bye)
+        then
+        3 sarg dup 0= if
+            2drop
+            s\" Error: --show-freeze-page requires a service ID" stderr write-line drop
+            1 (bye)
+        then
+        over c@ [char] - = if
+            2drop
+            s\" Error: --show-freeze-page requires a service ID" stderr write-line drop
+            1 (bye)
+        then
+        s\" true" service-set-freeze-page
+        last-rc @ (bye)
+    then
+
+    2dup s\" --no-show-freeze-page" compare 0= if
+        2drop
+        sargc 4 < if
+            s\" Error: --no-show-freeze-page requires a service ID" stderr write-line drop
+            1 (bye)
+        then
+        3 sarg dup 0= if
+            2drop
+            s\" Error: --no-show-freeze-page requires a service ID" stderr write-line drop
+            1 (bye)
+        then
+        over c@ [char] - = if
+            2drop
+            s\" Error: --no-show-freeze-page requires a service ID" stderr write-line drop
+            1 (bye)
+        then
+        s\" false" service-set-freeze-page
         last-rc @ (bye)
     then
 
@@ -2481,7 +2569,7 @@ variable rot-len
     then
 
     2drop
-    s\" Error: Use --name (create), --list, --info, --logs, --tail, --freeze, --unfreeze, --destroy, --lock, --unlock, --redeploy, --execute, --resize, --snapshot, --add-domain, --remove-domain, --set-domains, --auto-unfreeze, --no-auto-unfreeze, --dump-bootstrap, or env" type cr
+    s\" Error: Use --name (create), --list, --info, --logs, --tail, --freeze, --unfreeze, --destroy, --lock, --unlock, --redeploy, --execute, --resize, --snapshot, --add-domain, --remove-domain, --set-domains, --show-freeze-page, --no-show-freeze-page, --auto-unfreeze, --no-auto-unfreeze, --dump-bootstrap, or env" stderr write-line drop
     1 (bye)
 ;
 
@@ -3571,6 +3659,7 @@ variable rot-len
     s\"          -o, --output DIR     Artifact output directory (implies -a, default .)" type cr
     s\"        gforth un.forth session [options]" type cr
     s\"        gforth un.forth service [options]" type cr
+    s\"          (--show-freeze-page ID, --no-show-freeze-page ID, --auto-unfreeze ID, --no-auto-unfreeze ID)" type cr
     s\"        gforth un.forth image [options]" type cr
     s\"        gforth un.forth key [options]" type cr
     s\"        gforth un.forth key --buy-credit (buy credit)" type cr

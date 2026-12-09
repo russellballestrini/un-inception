@@ -1635,11 +1635,11 @@ fn update_service_domains(service_id string, action string, domains string, pub_
 	return exec_curl_body(cmd, json)
 }
 
-fn cmd_service(name string, ports string, service_type string, bootstrap string, bootstrap_file string, list bool, info string, logs string, tail string, sleep string, wake string, destroy string, lock_id string, unlock_id string, resize string, redeploy string, execute string, command string, dump_bootstrap string, dump_file string, network string, vcpu int, target_os string, input_files []string, input_files_path []string, svc_envs []string, svc_env_file string, unfreeze_on_demand bool, set_unfreeze_on_demand_id string, set_unfreeze_on_demand_enabled string, api_key string, domains string, add_domain_id string, remove_domain_id string, set_domains_id string, domains_set bool) {
+fn cmd_service(name string, ports string, service_type string, bootstrap string, bootstrap_file string, list bool, info string, logs string, tail string, sleep string, wake string, destroy string, lock_id string, unlock_id string, resize string, redeploy string, execute string, command string, dump_bootstrap string, dump_file string, network string, vcpu int, target_os string, input_files []string, input_files_path []string, svc_envs []string, svc_env_file string, unfreeze_on_demand bool, set_unfreeze_on_demand_id string, set_unfreeze_on_demand_enabled string, show_freeze_page_id string, show_freeze_page_enabled string, api_key string, domains string, add_domain_id string, remove_domain_id string, set_domains_id string, domains_set bool) {
 	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
 	require_path_ids([info, logs, tail, sleep, wake, destroy, lock_id, unlock_id, add_domain_id, remove_domain_id, set_domains_id, resize, redeploy, execute,
-		dump_bootstrap, set_unfreeze_on_demand_id])
+		dump_bootstrap, set_unfreeze_on_demand_id, show_freeze_page_id])
 
 	if list {
 		sig_prefix := signed_shell_prefix('GET', '/services', '', secret_key)
@@ -1835,6 +1835,16 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 		} else {
 			println('${green}Unfreeze-on-demand disabled for service ${set_unfreeze_on_demand_id}${reset}')
 		}
+		return
+	}
+
+	// Handle show_freeze_page
+	if show_freeze_page_id != '' {
+		json := '{"show_freeze_page":${show_freeze_page_enabled}}'
+		sig_prefix := signed_shell_prefix('PATCH', '/services/${show_freeze_page_id}', json, secret_key)
+		cmd := sig_prefix + curl_base('PATCH', '/services/' + show_freeze_page_id, pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
+		exec_curl_body(cmd, json)
+		println('${green}Service show_freeze_page set to ${show_freeze_page_enabled}: ${show_freeze_page_id}${reset}')
 		return
 	}
 
@@ -3366,6 +3376,10 @@ fn main() {
 		eprintln('  service --add-domain ID --domains D     Add custom domains')
 		eprintln('  service --remove-domain ID --domains D  Remove custom domains')
 		eprintln('  service --set-domains ID --domains D    Replace all custom domains')
+		eprintln('  service --show-freeze-page ID           Show freeze page when frozen')
+		eprintln('  service --no-show-freeze-page ID        Hide freeze page when frozen')
+		eprintln('  service --auto-unfreeze ID              Enable auto-unfreeze on HTTP request')
+		eprintln('  service --no-auto-unfreeze ID           Disable auto-unfreeze on HTTP request')
 		eprintln('')
 		eprintln('Image commands:')
 		eprintln('  image --list              List all images')
@@ -3593,6 +3607,8 @@ fn main() {
 		mut unfreeze_on_demand := false
 		mut set_unfreeze_on_demand_id := ''
 		mut set_unfreeze_on_demand_enabled := ''
+		mut show_freeze_page_id := ''
+		mut show_freeze_page_enabled := ''
 		mut domains := ''
 		mut domains_set := false
 		mut add_domain_id := ''
@@ -3739,6 +3755,42 @@ fn main() {
 					set_unfreeze_on_demand_enabled = args[i + 2]
 					i += 2
 				}
+				'--show-freeze-page' {
+					if i + 1 >= args.len || args[i + 1].len == 0 || args[i + 1].starts_with('-') {
+						eprintln('${red}Error: --show-freeze-page requires a service ID${reset}')
+						exit(1)
+					}
+					show_freeze_page_id = args[i + 1]
+					show_freeze_page_enabled = 'true'
+					i++
+				}
+				'--no-show-freeze-page' {
+					if i + 1 >= args.len || args[i + 1].len == 0 || args[i + 1].starts_with('-') {
+						eprintln('${red}Error: --no-show-freeze-page requires a service ID${reset}')
+						exit(1)
+					}
+					show_freeze_page_id = args[i + 1]
+					show_freeze_page_enabled = 'false'
+					i++
+				}
+				'--auto-unfreeze' {
+					if i + 1 >= args.len || args[i + 1].len == 0 || args[i + 1].starts_with('-') {
+						eprintln('${red}Error: --auto-unfreeze requires a service ID${reset}')
+						exit(1)
+					}
+					set_unfreeze_on_demand_id = args[i + 1]
+					set_unfreeze_on_demand_enabled = 'true'
+					i++
+				}
+				'--no-auto-unfreeze' {
+					if i + 1 >= args.len || args[i + 1].len == 0 || args[i + 1].starts_with('-') {
+						eprintln('${red}Error: --no-auto-unfreeze requires a service ID${reset}')
+						exit(1)
+					}
+					set_unfreeze_on_demand_id = args[i + 1]
+					set_unfreeze_on_demand_enabled = 'false'
+					i++
+				}
 				'-n', '--network' {
 					if i + 1 >= args.len {
 						eprintln('${red}Error: --network requires a value${reset}')
@@ -3820,7 +3872,7 @@ fn main() {
 		}
 
 		cmd_service(name, ports, service_type, bootstrap, bootstrap_file, list, info, logs, tail, sleep, wake, destroy, lock_id, unlock_id, resize, redeploy, execute, command, dump_bootstrap, dump_file, network,
-			vcpu, target_os, input_files, input_files_path, svc_envs, svc_env_file, unfreeze_on_demand, set_unfreeze_on_demand_id, set_unfreeze_on_demand_enabled, api_key, domains, add_domain_id, remove_domain_id, set_domains_id, domains_set)
+			vcpu, target_os, input_files, input_files_path, svc_envs, svc_env_file, unfreeze_on_demand, set_unfreeze_on_demand_id, set_unfreeze_on_demand_enabled, show_freeze_page_id, show_freeze_page_enabled, api_key, domains, add_domain_id, remove_domain_id, set_domains_id, domains_set)
 		return
 	}
 

@@ -3133,6 +3133,24 @@ pub async fn set_unfreeze_on_demand(service_id: &str, enabled: bool, creds: &Cre
     parse_service_response(v, service_id)
 }
 
+/// Set show_freeze_page flag for a service (`PATCH /services/{id}`).
+///
+/// # Arguments
+/// * `service_id` - Service ID to update
+/// * `enabled` - Whether to show the freeze page when the service is frozen
+/// * `creds` - API credentials
+///
+/// # Returns
+/// Updated Service information
+pub async fn set_show_freeze_page(service_id: &str, enabled: bool, creds: &Credentials) -> Result<Service> {
+    let path = format!("/services/{}", validate_path_segment(service_id, "service_id")?);
+    let body = serde_json::json!({
+        "show_freeze_page": enabled
+    });
+    let v: serde_json::Value = make_request("PATCH", &path, creds, Some(&body)).await?;
+    parse_service_response(v, service_id)
+}
+
 /// Update custom domains for a service (`PUT /services/{id}/domains`).
 ///
 /// # Arguments
@@ -4382,6 +4400,7 @@ struct CliOptions {
     service_freeze: Option<String>,
     service_unfreeze: Option<String>,
     service_set_unfreeze_on_demand: Option<(String, bool)>,
+    service_set_show_freeze_page: Option<(String, bool)>,
     service_unfreeze_on_demand: bool,
     service_destroy: Option<String>,
     service_lock: Option<String>,
@@ -4481,6 +4500,10 @@ SERVICE COMMANDS:
     un service --freeze ID                     Pause service
     un service --unfreeze ID                   Resume service
     un service --set-unfreeze-on-demand ID true|false  Set auto-unfreeze on HTTP request
+    un service --auto-unfreeze ID              Enable auto-unfreeze on HTTP request
+    un service --no-auto-unfreeze ID           Disable auto-unfreeze
+    un service --show-freeze-page ID           Show freeze page when frozen (default)
+    un service --no-show-freeze-page ID        Return JSON error when frozen
     un service --destroy ID                    Delete service
     un service --lock ID                       Prevent deletion
     un service --unlock ID                     Allow deletion
@@ -4819,6 +4842,46 @@ fn parse_args(args: &[String]) -> CliOptions {
                     opts.service_parse_error = Some(
                         "--set-unfreeze-on-demand requires ID and true|false".to_string(),
                     );
+                    i += 1;
+                }
+            }
+            "--auto-unfreeze" => {
+                if i + 1 < args.len() && !args[i + 1].is_empty() && !args[i + 1].starts_with('-') {
+                    opts.service_set_unfreeze_on_demand = Some((args[i + 1].clone(), true));
+                    i += 2;
+                } else {
+                    opts.service_parse_error =
+                        Some("--auto-unfreeze requires a service ID".to_string());
+                    i += 1;
+                }
+            }
+            "--no-auto-unfreeze" => {
+                if i + 1 < args.len() && !args[i + 1].is_empty() && !args[i + 1].starts_with('-') {
+                    opts.service_set_unfreeze_on_demand = Some((args[i + 1].clone(), false));
+                    i += 2;
+                } else {
+                    opts.service_parse_error =
+                        Some("--no-auto-unfreeze requires a service ID".to_string());
+                    i += 1;
+                }
+            }
+            "--show-freeze-page" => {
+                if i + 1 < args.len() && !args[i + 1].is_empty() && !args[i + 1].starts_with('-') {
+                    opts.service_set_show_freeze_page = Some((args[i + 1].clone(), true));
+                    i += 2;
+                } else {
+                    opts.service_parse_error =
+                        Some("--show-freeze-page requires a service ID".to_string());
+                    i += 1;
+                }
+            }
+            "--no-show-freeze-page" => {
+                if i + 1 < args.len() && !args[i + 1].is_empty() && !args[i + 1].starts_with('-') {
+                    opts.service_set_show_freeze_page = Some((args[i + 1].clone(), false));
+                    i += 2;
+                } else {
+                    opts.service_parse_error =
+                        Some("--no-show-freeze-page requires a service ID".to_string());
                     i += 1;
                 }
             }
@@ -5695,6 +5758,22 @@ async fn cmd_service(opts: &CliOptions) -> i32 {
             Ok(service) => {
                 println!(
                     "Service {} unfreeze_on_demand set to {}.",
+                    service.service_id, enabled
+                );
+                return EXIT_SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                return EXIT_API_ERROR;
+            }
+        }
+    }
+
+    if let Some((ref id, enabled)) = opts.service_set_show_freeze_page {
+        match set_show_freeze_page(id, enabled, &creds).await {
+            Ok(service) => {
+                println!(
+                    "Service {} show_freeze_page set to {}.",
                     service.service_id, enabled
                 );
                 return EXIT_SUCCESS;

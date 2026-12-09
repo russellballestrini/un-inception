@@ -1032,6 +1032,19 @@ service_set_unfreeze_on_demand(ServiceId, Enabled) :-
         [EnabledStr, Msg]),
     signed_shell(SecretKey, Cmd, 0).
 
+% Service set show freeze page
+service_set_show_freeze_page(ServiceId, Enabled) :-
+    get_secret_key(SecretKey),
+    set_path_id(ServiceId),
+    (   Enabled = true
+    ->  EnabledStr = 'true'
+    ;   EnabledStr = 'false'
+    ),
+    format(atom(Cmd),
+        'BODY=\'{\"show_freeze_page\":~w}\'; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:PATCH:/services/$UN_ID:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X PATCH "$UN_API/services/$UN_ID" -H "Content-Type: application/json" --un-auth --un-body "$BODY" >/dev/null && echo -e "\\x1b[32mService show_freeze_page set to ~w: $UN_ID\\x1b[0m"',
+        [EnabledStr, EnabledStr]),
+    signed_shell(SecretKey, Cmd, 0).
+
 % Service custom domains update (PUT /services/:id/domains)
 service_domains_update(ServiceId, WireKey, DomainsRaw) :-
     get_secret_key(SecretKey),
@@ -1894,6 +1907,38 @@ parse_service_args(['--set-unfreeze-on-demand'|_], _, _, _, _, _, _, _, _, _, _)
     !,
     write(user_error, '\x1b[31mError: --set-unfreeze-on-demand requires service ID and true|false\x1b[0m\n'),
     halt(1).
+parse_service_args(['--show-freeze-page', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :-
+    ServiceId \= '',
+    \+ sub_atom(ServiceId, 0, 1, _, '-'), !,
+    service_set_show_freeze_page(ServiceId, true).
+parse_service_args(['--show-freeze-page'|_], _, _, _, _, _, _, _, _, _, _) :-
+    !,
+    write(user_error, '\x1b[31mError: --show-freeze-page requires a service ID\x1b[0m\n'),
+    halt(1).
+parse_service_args(['--no-show-freeze-page', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :-
+    ServiceId \= '',
+    \+ sub_atom(ServiceId, 0, 1, _, '-'), !,
+    service_set_show_freeze_page(ServiceId, false).
+parse_service_args(['--no-show-freeze-page'|_], _, _, _, _, _, _, _, _, _, _) :-
+    !,
+    write(user_error, '\x1b[31mError: --no-show-freeze-page requires a service ID\x1b[0m\n'),
+    halt(1).
+parse_service_args(['--auto-unfreeze', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :-
+    ServiceId \= '',
+    \+ sub_atom(ServiceId, 0, 1, _, '-'), !,
+    service_set_unfreeze_on_demand(ServiceId, true).
+parse_service_args(['--auto-unfreeze'|_], _, _, _, _, _, _, _, _, _, _) :-
+    !,
+    write(user_error, '\x1b[31mError: --auto-unfreeze requires a service ID\x1b[0m\n'),
+    halt(1).
+parse_service_args(['--no-auto-unfreeze', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :-
+    ServiceId \= '',
+    \+ sub_atom(ServiceId, 0, 1, _, '-'), !,
+    service_set_unfreeze_on_demand(ServiceId, false).
+parse_service_args(['--no-auto-unfreeze'|_], _, _, _, _, _, _, _, _, _, _) :-
+    !,
+    write(user_error, '\x1b[31mError: --no-auto-unfreeze requires a service ID\x1b[0m\n'),
+    halt(1).
 parse_service_args(['--dump-bootstrap', ServiceId|Rest], _, _, _, _, _, _, _, _, _, _) :-
     !,
     (   Rest = ['--dump-file', DumpFile|_]
@@ -2140,6 +2185,10 @@ main(Argv) :-
         write(user_error, '  --add-domain ID --domains DOMAINS     Add custom domains\n'),
         write(user_error, '  --remove-domain ID --domains DOMAINS  Remove custom domains\n'),
         write(user_error, '  --set-domains ID --domains DOMAINS    Replace all custom domains\n'),
+        write(user_error, '  --show-freeze-page ID                 Show freeze page when frozen\n'),
+        write(user_error, '  --no-show-freeze-page ID              Hide freeze page when frozen\n'),
+        write(user_error, '  --auto-unfreeze ID                    Enable auto-unfreeze on HTTP request\n'),
+        write(user_error, '  --no-auto-unfreeze ID                 Disable auto-unfreeze on HTTP request\n'),
         write(user_error, '\n'),
         write(user_error, 'Snapshot options:\n'),
         write(user_error, '  --list, -l          List all snapshots\n'),

@@ -1376,6 +1376,13 @@ func setUnfreezeOnDemand(_ serviceId: String, enabled: Bool, publicKey: String? 
     return try makeRequest(method: "PATCH", path: "/services/\(sid)", publicKey: pk, secretKey: sk, data: ["unfreeze_on_demand": enabled])
 }
 
+/// Enable or disable showing the freeze page when a service is frozen
+func setShowFreezePage(_ serviceId: String, enabled: Bool, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(serviceId, name: "serviceId")
+    let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
+    return try makeRequest(method: "PATCH", path: "/services/\(sid)", publicKey: pk, secretKey: sk, data: ["show_freeze_page": enabled])
+}
+
 /// Update custom domains for a service (PUT /services/{id}/domains)
 /// action must be "custom_domains", "add", or "remove"
 func updateServiceDomains(_ serviceId: String, action: String, domains: [String], publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
@@ -2079,6 +2086,10 @@ func printHelp() {
         --freeze ID           Pause service
         --unfreeze ID         Resume service
         --set-unfreeze-on-demand ID true|false  Set unfreeze_on_demand for service
+        --auto-unfreeze ID        Enable auto-unfreeze on HTTP request
+        --no-auto-unfreeze ID     Disable auto-unfreeze
+        --show-freeze-page ID     Show freeze page when frozen (default)
+        --no-show-freeze-page ID  Return JSON error when frozen
         --destroy ID          Delete service
         --lock ID             Prevent deletion
         --unlock ID           Allow deletion
@@ -2209,6 +2220,7 @@ class CLIArgs {
     var bootstrapFile: String?
     var unfreezeOnDemand: Bool = false
     var setUnfreezeOnDemand: (String, Bool)?
+    var setShowFreezePage: (String, Bool)?
     var envFile: String?
 
     // Snapshot options
@@ -2399,6 +2411,34 @@ class CLIArgs {
                     fputs("Error: --set-unfreeze-on-demand requires true|false (or 1|0), got: \(rawUodBool)\n", stderr)
                     exit(2)
                 }
+            case "--auto-unfreeze":
+                i += 1
+                if i >= args.count || args[i].isEmpty || args[i].hasPrefix("-") {
+                    fputs("Error: --auto-unfreeze requires a service ID\n", stderr)
+                    exit(1)
+                }
+                setUnfreezeOnDemand = (args[i], true)
+            case "--no-auto-unfreeze":
+                i += 1
+                if i >= args.count || args[i].isEmpty || args[i].hasPrefix("-") {
+                    fputs("Error: --no-auto-unfreeze requires a service ID\n", stderr)
+                    exit(1)
+                }
+                setUnfreezeOnDemand = (args[i], false)
+            case "--show-freeze-page":
+                i += 1
+                if i >= args.count || args[i].isEmpty || args[i].hasPrefix("-") {
+                    fputs("Error: --show-freeze-page requires a service ID\n", stderr)
+                    exit(1)
+                }
+                setShowFreezePage = (args[i], true)
+            case "--no-show-freeze-page":
+                i += 1
+                if i >= args.count || args[i].isEmpty || args[i].hasPrefix("-") {
+                    fputs("Error: --no-show-freeze-page requires a service ID\n", stderr)
+                    exit(1)
+                }
+                setShowFreezePage = (args[i], false)
             case "--boost":
                 i += 1
                 if i < args.count { boost = args[i] }
@@ -2844,6 +2884,9 @@ func handleServiceCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
     } else if let (uodId, uodEnabled) = args.setUnfreezeOnDemand {
         _ = try setUnfreezeOnDemand(uodId, enabled: uodEnabled, publicKey: pk, secretKey: sk)
         print("Service unfreeze_on_demand set to \(uodEnabled): \(uodId)")
+    } else if let (sfpId, sfpEnabled) = args.setShowFreezePage {
+        _ = try setShowFreezePage(sfpId, enabled: sfpEnabled, publicKey: pk, secretKey: sk)
+        print("Service show_freeze_page set to \(sfpEnabled): \(sfpId)")
     } else if let destroyId = args.destroy {
         _ = try deleteService(destroyId, publicKey: pk, secretKey: sk)
         print("Service \(destroyId) destroyed")

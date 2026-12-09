@@ -2771,6 +2771,10 @@ pub fn main() !u8 {
         std.debug.print("  service --add-domain ID --domains D     Add custom domains\n", .{});
         std.debug.print("  service --remove-domain ID --domains D  Remove custom domains\n", .{});
         std.debug.print("  service --set-domains ID --domains D    Replace all custom domains\n", .{});
+        std.debug.print("  service --auto-unfreeze ID              Enable auto-unfreeze on HTTP request\n", .{});
+        std.debug.print("  service --no-auto-unfreeze ID           Disable auto-unfreeze\n", .{});
+        std.debug.print("  service --show-freeze-page ID           Show freeze page when frozen (default)\n", .{});
+        std.debug.print("  service --no-show-freeze-page ID        Return JSON error when frozen\n", .{});
         std.debug.print("\nSnapshot commands:\n", .{});
         std.debug.print("  snapshot --list           List all snapshots\n", .{});
         std.debug.print("  snapshot --info ID        Get snapshot details\n", .{});
@@ -3039,6 +3043,8 @@ pub fn main() !u8 {
         var unfreeze_on_demand = false;
         var set_unfreeze_on_demand_id: ?[]const u8 = null;
         var set_unfreeze_on_demand_enabled: ?[]const u8 = null;
+        var show_freeze_page_id: ?[]const u8 = null;
+        var show_freeze_page_enabled = true;
         var input_files = std.ArrayList(InputFileArg).init(allocator);
         defer input_files.deinit();
         var svc_envs = std.ArrayList([]const u8).init(allocator);
@@ -3198,6 +3204,38 @@ pub fn main() !u8 {
                 set_unfreeze_on_demand_id = args[i];
                 i += 1;
                 set_unfreeze_on_demand_enabled = args[i];
+            } else if (mem.eql(u8, args[i], "--auto-unfreeze")) {
+                if (i + 1 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-') {
+                    std.debug.print("{s}Error: --auto-unfreeze requires a service ID{s}\n", .{ RED, RESET });
+                    return 1;
+                }
+                i += 1;
+                set_unfreeze_on_demand_id = args[i];
+                set_unfreeze_on_demand_enabled = "true";
+            } else if (mem.eql(u8, args[i], "--no-auto-unfreeze")) {
+                if (i + 1 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-') {
+                    std.debug.print("{s}Error: --no-auto-unfreeze requires a service ID{s}\n", .{ RED, RESET });
+                    return 1;
+                }
+                i += 1;
+                set_unfreeze_on_demand_id = args[i];
+                set_unfreeze_on_demand_enabled = "false";
+            } else if (mem.eql(u8, args[i], "--show-freeze-page")) {
+                if (i + 1 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-') {
+                    std.debug.print("{s}Error: --show-freeze-page requires a service ID{s}\n", .{ RED, RESET });
+                    return 1;
+                }
+                i += 1;
+                show_freeze_page_id = args[i];
+                show_freeze_page_enabled = true;
+            } else if (mem.eql(u8, args[i], "--no-show-freeze-page")) {
+                if (i + 1 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-') {
+                    std.debug.print("{s}Error: --no-show-freeze-page requires a service ID{s}\n", .{ RED, RESET });
+                    return 1;
+                }
+                i += 1;
+                show_freeze_page_id = args[i];
+                show_freeze_page_enabled = false;
             } else if (mem.eql(u8, args[i], "-k") and i + 1 < args.len) {
                 i += 1;
                 if (secret_key.len == 0) {
@@ -3503,6 +3541,22 @@ pub fn main() !u8 {
                 std.debug.print("\n{s}Unfreeze-on-demand enabled for service {s}{s}\n", .{ GREEN, svc_id, RESET });
             } else {
                 std.debug.print("\n{s}Unfreeze-on-demand disabled for service {s}{s}\n", .{ GREEN, svc_id, RESET });
+            }
+        } else if (show_freeze_page_id) |svc_id| {
+            const enabled_str = if (show_freeze_page_enabled) "true" else "false";
+            const json = try std.fmt.allocPrint(allocator, "{{\"show_freeze_page\":{s}}}", .{enabled_str});
+            defer allocator.free(json);
+
+            if (!cliRequirePathId(svc_id)) return 1;
+            const path = try std.fmt.allocPrint(allocator, "/services/{s}", .{svc_id});
+            defer allocator.free(path);
+
+            if (!try cliCall(allocator, "PATCH", path, json, public_key, secret_key)) return 1;
+
+            if (show_freeze_page_enabled) {
+                std.debug.print("\n{s}Show-freeze-page enabled for service {s}{s}\n", .{ GREEN, svc_id, RESET });
+            } else {
+                std.debug.print("\n{s}Show-freeze-page disabled for service {s}{s}\n", .{ GREEN, svc_id, RESET });
             }
         } else if (name) |n| {
             var json_buf: [65536]u8 = undefined;

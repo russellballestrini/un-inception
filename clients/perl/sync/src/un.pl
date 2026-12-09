@@ -763,6 +763,13 @@ sub service_set_unfreeze_on_demand {
     return api_request('PATCH', "/services/$service_id", $body, %opts);
 }
 
+sub service_set_show_freeze_page {
+    my ($service_id, $enabled, %opts) = @_;
+    _seg($service_id) or return undef;
+    my $body = { show_freeze_page => ($enabled ? JSON::PP::true : JSON::PP::false) };
+    return api_request('PATCH', "/services/$service_id", $body, %opts);
+}
+
 sub service_redeploy {
     my ($service_id, %opts) = @_;
     _seg($service_id) or return undef;
@@ -1863,6 +1870,19 @@ sub cmd_service {
         return;
     }
 
+    if ($options->{set_show_freeze_page}) {
+        my $enabled = $options->{set_show_freeze_page_value};
+        my $result = Un::service_set_show_freeze_page($options->{set_show_freeze_page}, $enabled);
+        unless (defined $result) {
+            my $err = Un::last_error() || 'set-show-freeze-page failed';
+            print STDERR "${RED}Error: $err${RESET}\n";
+            exit 1;
+        }
+        my $status = $enabled ? 'enabled' : 'disabled';
+        print "${GREEN}Show-freeze-page $status${RESET}\n";
+        return;
+    }
+
     if ($options->{snapshot}) {
         my $result = Un::snapshot_service($options->{snapshot},
             name => $options->{snapshot_name}, hot => $options->{hot});
@@ -2538,6 +2558,11 @@ Service options:
   --destroy ID      Destroy service
   --resize ID       Resize (with -v)
   --redeploy ID     Redeploy service
+  --show-freeze-page ID     Show freeze page when service is frozen
+  --no-show-freeze-page ID  Hide freeze page when service is frozen
+  --auto-unfreeze ID        Enable auto-unfreeze on HTTP request
+  --no-auto-unfreeze ID     Disable auto-unfreeze on HTTP request
+  --set-unfreeze-on-demand ID true|false  Set unfreeze_on_demand for service
   --add-domain ID     Add custom domains (requires --domains)
   --remove-domain ID  Remove custom domains (requires --domains)
   --set-domains ID    Replace all custom domains (requires --domains)
@@ -2816,6 +2841,26 @@ sub main {
             } else {
                 print STDERR "${RED}Error: --set-unfreeze-on-demand requires true/false or 1/0, got: $uod_raw${RESET}\n";
                 exit 1;
+            }
+        } elsif ($arg eq '--show-freeze-page' || $arg eq '--no-show-freeze-page' ||
+                 $arg eq '--auto-unfreeze' || $arg eq '--no-auto-unfreeze') {
+            if ($i + 1 >= @ARGV || !defined $ARGV[$i + 1] || $ARGV[$i + 1] eq '') {
+                print STDERR "${RED}Error: $arg requires a service ID${RESET}\n";
+                exit 1;
+            }
+            my $svc_id = $ARGV[++$i];
+            if ($arg eq '--show-freeze-page') {
+                $options{set_show_freeze_page} = $svc_id;
+                $options{set_show_freeze_page_value} = 1;
+            } elsif ($arg eq '--no-show-freeze-page') {
+                $options{set_show_freeze_page} = $svc_id;
+                $options{set_show_freeze_page_value} = 0;
+            } elsif ($arg eq '--auto-unfreeze') {
+                $options{set_unfreeze_on_demand} = $svc_id;
+                $options{set_unfreeze_on_demand_value} = 1;
+            } else {
+                $options{set_unfreeze_on_demand} = $svc_id;
+                $options{set_unfreeze_on_demand_value} = 0;
             }
         } elsif ($arg eq '--json') {
             $options{json} = 1;

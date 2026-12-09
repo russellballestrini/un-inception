@@ -3006,11 +3006,21 @@ function parseArgs(argv: string[]): Args {
         }
       }
       i++;
+    } else if (arg === '--auto-unfreeze') {
+      args.setUnfreezeOnDemand = requireArg(argv, i++, arg);
+      args.setUnfreezeOnDemandValue = true;
+      i++;
+    } else if (arg === '--no-auto-unfreeze') {
+      args.setUnfreezeOnDemand = requireArg(argv, i++, arg);
+      args.setUnfreezeOnDemandValue = false;
+      i++;
     } else if (arg === '--show-freeze-page') {
+      args.setShowFreezePage = requireArg(argv, i++, arg);
       args.showFreezePage = true;
       i++;
-    } else if (arg === '--set-show-freeze-page') {
+    } else if (arg === '--no-show-freeze-page') {
       args.setShowFreezePage = requireArg(argv, i++, arg);
+      args.showFreezePage = false;
       i++;
     } else if (arg === '--rotate') {
       args.rotate = true;
@@ -3163,8 +3173,10 @@ Service options:
   --dump-file FILE     File to save bootstrap (with --dump-bootstrap)
   --unfreeze-on-demand Enable unfreeze on demand (with --name or --set-unfreeze-on-demand)
   --set-unfreeze-on-demand ID true|false  Set unfreeze on demand for service
-  --show-freeze-page Enable show freeze page (with --name or --set-show-freeze-page)
-  --set-show-freeze-page ID  Set show freeze page for service
+  --auto-unfreeze ID  Enable auto-unfreeze on HTTP request
+  --no-auto-unfreeze ID  Disable auto-unfreeze on HTTP request
+  --show-freeze-page ID  Show freeze page when service is frozen
+  --no-show-freeze-page ID  Return JSON error instead of freeze page when frozen
   --snapshot ID    Create snapshot of service (with --snapshot-name, --hot)
   --snapshot-name NAME  Name for snapshot
   --hot            Live snapshot (no freeze)

@@ -4625,6 +4625,10 @@ public class Un {
         System.out.println("  --freeze ID           Pause service");
         System.out.println("  --unfreeze ID         Resume service");
         System.out.println("  --set-unfreeze-on-demand ID true|false  Set unfreeze_on_demand for service");
+        System.out.println("  --auto-unfreeze ID    Enable auto-unfreeze on HTTP request");
+        System.out.println("  --no-auto-unfreeze ID Disable auto-unfreeze on HTTP request");
+        System.out.println("  --show-freeze-page ID Show freeze page when frozen");
+        System.out.println("  --no-show-freeze-page ID  Return JSON error when frozen");
         System.out.println("  --destroy ID          Delete service");
         System.out.println("  --lock ID             Prevent deletion");
         System.out.println("  --unlock ID           Allow deletion");
@@ -5181,6 +5185,10 @@ public class Un {
         String unfreezeId = null;
         String setUnfreezeOnDemandId = null;
         Boolean setUnfreezeOnDemandVal = null;
+        String autoUnfreezeId = null;
+        String noAutoUnfreezeId = null;
+        String showFreezePageId = null;
+        String noShowFreezePageId = null;
         boolean unfreezeOnDemand = false;
         String destroyId = null;
         String lockId = null;
@@ -5308,6 +5316,34 @@ public class Un {
                     System.err.println("Error: --set-unfreeze-on-demand expects true|false (or 1|0), got: " + rawVal);
                     System.exit(2);
                 }
+                i++;
+            } else if (arg.equals("--auto-unfreeze")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --auto-unfreeze requires a service ID");
+                    System.exit(2);
+                }
+                autoUnfreezeId = args.get(++i);
+                i++;
+            } else if (arg.equals("--no-auto-unfreeze")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --no-auto-unfreeze requires a service ID");
+                    System.exit(2);
+                }
+                noAutoUnfreezeId = args.get(++i);
+                i++;
+            } else if (arg.equals("--show-freeze-page")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --show-freeze-page requires a service ID");
+                    System.exit(2);
+                }
+                showFreezePageId = args.get(++i);
+                i++;
+            } else if (arg.equals("--no-show-freeze-page")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --no-show-freeze-page requires a service ID");
+                    System.exit(2);
+                }
+                noShowFreezePageId = args.get(++i);
                 i++;
             } else if (arg.equals("--destroy")) {
                 if (i + 1 >= args.size()) {
@@ -5535,6 +5571,42 @@ public class Un {
             }
             setUnfreezeOnDemand(setUnfreezeOnDemandId, setUnfreezeOnDemandVal, publicKey, secretKey);
             System.out.println("Service unfreeze_on_demand set to " + setUnfreezeOnDemandVal + ": " + setUnfreezeOnDemandId);
+        } else if (autoUnfreezeId != null) {
+            try {
+                validatePathSegment(autoUnfreezeId, "serviceId");
+            } catch (IllegalArgumentException e) {
+                System.err.println("Error: " + e.getMessage());
+                System.exit(1);
+            }
+            setUnfreezeOnDemand(autoUnfreezeId, true, publicKey, secretKey);
+            System.out.println("Service auto-unfreeze enabled: " + autoUnfreezeId);
+        } else if (noAutoUnfreezeId != null) {
+            try {
+                validatePathSegment(noAutoUnfreezeId, "serviceId");
+            } catch (IllegalArgumentException e) {
+                System.err.println("Error: " + e.getMessage());
+                System.exit(1);
+            }
+            setUnfreezeOnDemand(noAutoUnfreezeId, false, publicKey, secretKey);
+            System.out.println("Service auto-unfreeze disabled: " + noAutoUnfreezeId);
+        } else if (showFreezePageId != null) {
+            try {
+                validatePathSegment(showFreezePageId, "serviceId");
+            } catch (IllegalArgumentException e) {
+                System.err.println("Error: " + e.getMessage());
+                System.exit(1);
+            }
+            setShowFreezePage(showFreezePageId, true, publicKey, secretKey);
+            System.out.println("Service show_freeze_page enabled: " + showFreezePageId);
+        } else if (noShowFreezePageId != null) {
+            try {
+                validatePathSegment(noShowFreezePageId, "serviceId");
+            } catch (IllegalArgumentException e) {
+                System.err.println("Error: " + e.getMessage());
+                System.exit(1);
+            }
+            setShowFreezePage(noShowFreezePageId, false, publicKey, secretKey);
+            System.out.println("Service show_freeze_page disabled: " + noShowFreezePageId);
         } else if (destroyId != null) {
             deleteService(destroyId, publicKey, secretKey);
             System.out.println("Service destroyed: " + destroyId);

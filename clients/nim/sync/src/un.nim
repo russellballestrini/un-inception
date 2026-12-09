@@ -1182,6 +1182,19 @@ proc setServiceUnfreezeOnDemand(serviceId: string, enabled: bool, publicKey: str
     return false
   return true
 
+proc setServiceShowFreezePage(serviceId: string, enabled: bool, publicKey: string, secretKey: string): bool =
+  let enabledStr = if enabled: "true" else: "false"
+  let json = fmt"""{{"show_freeze_page":{enabledStr}}}"""
+  let path = fmt"/services/{pathId(serviceId)}"
+  let authHeaders = buildAuthHeaders("PATCH", path, json, publicKey, secretKey)
+  let cmd = fmt"""curl -s -X PATCH {apiUrl("/services/" & pathId(serviceId))} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
+  let r = curlCapture(cmd, json, bodyFile = true)
+  quitOnPaymentRate(r)
+  if not r.isOk:
+    reportHttpFailure(r)
+    return false
+  return true
+
 proc updateServiceDomains(serviceId, action, domains, publicKey, secretKey: string): string =
   if action != "custom_domains" and action != "add" and action != "remove":
     stderr.writeLine(RED & "Error: invalid domain action '" & action & "' (allowed: custom_domains, add, remove)" & RESET)
@@ -1201,7 +1214,7 @@ proc updateServiceDomains(serviceId, action, domains, publicKey, secretKey: stri
   let cmd = fmt"""curl -s -X PUT {apiUrl("/services/" & sid & "/domains")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
   return execCurlBody(cmd, json)
 
-proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list: bool, info, logs, tail, sleep, wake, destroy, resize: string, resizeVcpu: int, execute, command, dumpBootstrap, dumpFile, network: string, vcpu: int, unfreezeOnDemand: bool, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy: string, inputFiles: seq[string], svcEnvs: seq[string], svcEnvFile, envAction, envTarget: string, publicKey: string, secretKey: string, domains = "", inputFilesPath: seq[string] = @[], addDomain = "", removeDomain = "", setDomains = "", domainsSet = false) =
+proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list: bool, info, logs, tail, sleep, wake, destroy, resize: string, resizeVcpu: int, execute, command, dumpBootstrap, dumpFile, network: string, vcpu: int, unfreezeOnDemand: bool, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy: string, inputFiles: seq[string], svcEnvs: seq[string], svcEnvFile, envAction, envTarget: string, publicKey: string, secretKey: string, domains = "", inputFilesPath: seq[string] = @[], addDomain = "", removeDomain = "", setDomains = "", domainsSet = false, setShowFreezePage = "", setShowFreezePageEnabled = false) =
   # Handle env subcommand
   if envAction != "":
     cmdServiceEnv(envAction, envTarget, svcEnvs, svcEnvFile, publicKey, secretKey)
@@ -1291,6 +1304,15 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
       echo GREEN & "Unfreeze-on-demand " & status & " for service: " & setUnfreezeOnDemand & RESET
     else:
       stderr.writeLine(RED & "Error: Failed to update unfreeze-on-demand setting" & RESET)
+      quit(1)
+    return
+
+  if setShowFreezePage != "":
+    if setServiceShowFreezePage(setShowFreezePage, setShowFreezePageEnabled, publicKey, secretKey):
+      let status = if setShowFreezePageEnabled: "enabled" else: "disabled"
+      echo GREEN & "Show-freeze-page " & status & " for service: " & setShowFreezePage & RESET
+    else:
+      stderr.writeLine(RED & "Error: Failed to update show-freeze-page setting" & RESET)
       quit(1)
     return
 
@@ -2586,6 +2608,11 @@ proc main() =
     stderr.writeLine("  --add-domain ID     Add custom domains (requires --domains)")
     stderr.writeLine("  --remove-domain ID  Remove custom domains (requires --domains)")
     stderr.writeLine("  --set-domains ID    Replace all custom domains (requires --domains)")
+    stderr.writeLine("  --show-freeze-page ID     Show freeze page when service is frozen")
+    stderr.writeLine("  --no-show-freeze-page ID  Hide freeze page when service is frozen")
+    stderr.writeLine("  --auto-unfreeze ID        Enable auto-unfreeze on HTTP request")
+    stderr.writeLine("  --no-auto-unfreeze ID     Disable auto-unfreeze on HTTP request")
+    stderr.writeLine("  --set-unfreeze-on-demand ID true|false  Set unfreeze_on_demand for service")
     stderr.writeLine("  -e KEY=VALUE        Set environment variable (for vault)")
     stderr.writeLine("  --env-file FILE     Load env vars from file (for vault)")
     stderr.writeLine("")
@@ -2797,6 +2824,8 @@ proc main() =
     var resizeVcpu = 0
     var unfreezeOnDemand = false
     var setUnfreezeOnDemand, setUnfreezeOnDemandEnabled = ""
+    var setShowFreezePage = ""
+    var setShowFreezePageEnabled = false
     var inputFiles: seq[string] = @[]
     var inputFilesPath: seq[string] = @[]
     var svcEnvs: seq[string] = @[]
@@ -2874,6 +2903,26 @@ proc main() =
         if setUnfreezeOnDemand.len == 0 or setUnfreezeOnDemand[0] == '-' or setUnfreezeOnDemandEnabled.len == 0:
           stderr.writeLine(RED & "Error: " & flag & " requires <service_id> <true|false>" & RESET)
           quit(1)
+      of "--show-freeze-page", "--no-show-freeze-page", "--auto-unfreeze", "--no-auto-unfreeze":
+        let flag = args[i]
+        if i + 1 >= args.len or args[i + 1].len == 0:
+          stderr.writeLine(RED & "Error: " & flag & " requires a service ID" & RESET)
+          quit(1)
+        inc i
+        let svcId = args[i]
+        case flag
+        of "--show-freeze-page":
+          setShowFreezePage = svcId
+          setShowFreezePageEnabled = true
+        of "--no-show-freeze-page":
+          setShowFreezePage = svcId
+          setShowFreezePageEnabled = false
+        of "--auto-unfreeze":
+          setUnfreezeOnDemand = svcId
+          setUnfreezeOnDemandEnabled = "true"
+        else:
+          setUnfreezeOnDemand = svcId
+          setUnfreezeOnDemandEnabled = "false"
       of "-f", "--file":
         let file = requireArg(args, i, args[i])
         if fileExists(file):
@@ -2893,7 +2942,7 @@ proc main() =
     if snapshotId != "":
       cmdSnapshot(false, "", "", snapshotId, "", "", "", "", "", "", snapshotName, "", "", hot, publicKey, secretKey)
       return
-    cmdService(name, ports, bootstrap, bootstrapFile, serviceType, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, network, vcpu, unfreezeOnDemand, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains = domains, inputFilesPath = inputFilesPath, addDomain = addDomain, removeDomain = removeDomain, setDomains = setDomains, domainsSet = domainsSet)
+    cmdService(name, ports, bootstrap, bootstrapFile, serviceType, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, network, vcpu, unfreezeOnDemand, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains = domains, inputFilesPath = inputFilesPath, addDomain = addDomain, removeDomain = removeDomain, setDomains = setDomains, domainsSet = domainsSet, setShowFreezePage = setShowFreezePage, setShowFreezePageEnabled = setShowFreezePageEnabled)
     return
 
   # Execute mode

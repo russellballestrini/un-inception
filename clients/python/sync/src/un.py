@@ -3976,6 +3976,14 @@ Examples:
                                help="Resume service")
     service_group.add_argument("--set-unfreeze-on-demand", nargs=2, metavar=("ID", "BOOL"),
                                help="Set auto-unfreeze on HTTP request (true|false)")
+    service_group.add_argument("--auto-unfreeze", metavar="ID",
+                               help="Enable auto-unfreeze on HTTP request")
+    service_group.add_argument("--no-auto-unfreeze", metavar="ID",
+                               help="Disable auto-unfreeze on HTTP request")
+    service_group.add_argument("--show-freeze-page", metavar="ID",
+                               help="Show freeze page when service is frozen")
+    service_group.add_argument("--no-show-freeze-page", metavar="ID",
+                               help="Return JSON error instead of freeze page when frozen")
     service_group.add_argument("--destroy", metavar="ID",
                                help="Delete service")
     service_group.add_argument("--lock", metavar="ID",
@@ -4557,6 +4565,18 @@ def _handle_service_command(args, public_key: str, secret_key: str):
             sys.exit(2)
         result = set_unfreeze_on_demand(service_id, enabled, public_key, secret_key)
         print(f"Service {service_id} unfreeze_on_demand set to {str(enabled).lower()}")
+    elif getattr(args, "auto_unfreeze", None):
+        set_unfreeze_on_demand(args.auto_unfreeze, True, public_key, secret_key)
+        print(f"Service {args.auto_unfreeze} auto-unfreeze enabled")
+    elif getattr(args, "no_auto_unfreeze", None):
+        set_unfreeze_on_demand(args.no_auto_unfreeze, False, public_key, secret_key)
+        print(f"Service {args.no_auto_unfreeze} auto-unfreeze disabled")
+    elif getattr(args, "show_freeze_page", None):
+        set_show_freeze_page(args.show_freeze_page, True, public_key, secret_key)
+        print(f"Service {args.show_freeze_page} show_freeze_page enabled")
+    elif getattr(args, "no_show_freeze_page", None):
+        set_show_freeze_page(args.no_show_freeze_page, False, public_key, secret_key)
+        print(f"Service {args.no_show_freeze_page} show_freeze_page disabled")
     elif args.destroy:
         result = delete_service(args.destroy, public_key, secret_key)
         print(f"Service {args.destroy} destroyed")

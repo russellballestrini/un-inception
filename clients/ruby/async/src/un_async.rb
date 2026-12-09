@@ -3574,6 +3574,10 @@ module UnAsync
         freeze: nil,
         unfreeze: nil,
         set_unfreeze_on_demand: nil,
+        auto_unfreeze: nil,
+        no_auto_unfreeze: nil,
+        show_freeze_page: nil,
+        no_show_freeze_page: nil,
         unfreeze_on_demand: false,
         destroy: nil,
         lock: nil,
@@ -3638,6 +3642,18 @@ module UnAsync
       end
       parser.on('--set-unfreeze-on-demand ID', 'Set auto-unfreeze on HTTP request (ID true|false)') do |v|
         service_opts[:set_unfreeze_on_demand] = v
+      end
+      parser.on('--auto-unfreeze ID', 'Enable auto-unfreeze on HTTP request') do |v|
+        service_opts[:auto_unfreeze] = v
+      end
+      parser.on('--no-auto-unfreeze ID', 'Disable auto-unfreeze on HTTP request') do |v|
+        service_opts[:no_auto_unfreeze] = v
+      end
+      parser.on('--show-freeze-page ID', 'Show freeze page when frozen') do |v|
+        service_opts[:show_freeze_page] = v
+      end
+      parser.on('--no-show-freeze-page ID', 'Return JSON error when frozen') do |v|
+        service_opts[:no_show_freeze_page] = v
       end
       parser.on('--destroy ID', 'Delete service') do |v|
         service_opts[:destroy] = v
@@ -3735,6 +3751,38 @@ module UnAsync
                   end
         set_unfreeze_on_demand(service_id, enabled, **creds).value
         puts "Service #{service_id} unfreeze_on_demand set to #{enabled}"
+      elsif service_opts[:auto_unfreeze]
+        service_id = service_opts[:auto_unfreeze]
+        if service_id.empty? || service_id.start_with?('-')
+          $stderr.puts 'Error: --auto-unfreeze requires a service ID'
+          exit(EXIT_INVALID_ARGS)
+        end
+        set_unfreeze_on_demand(service_id, true, **creds).value
+        puts "Service #{service_id} auto-unfreeze enabled"
+      elsif service_opts[:no_auto_unfreeze]
+        service_id = service_opts[:no_auto_unfreeze]
+        if service_id.empty? || service_id.start_with?('-')
+          $stderr.puts 'Error: --no-auto-unfreeze requires a service ID'
+          exit(EXIT_INVALID_ARGS)
+        end
+        set_unfreeze_on_demand(service_id, false, **creds).value
+        puts "Service #{service_id} auto-unfreeze disabled"
+      elsif service_opts[:show_freeze_page]
+        service_id = service_opts[:show_freeze_page]
+        if service_id.empty? || service_id.start_with?('-')
+          $stderr.puts 'Error: --show-freeze-page requires a service ID'
+          exit(EXIT_INVALID_ARGS)
+        end
+        set_show_freeze_page(service_id, true, **creds).value
+        puts "Service #{service_id} show_freeze_page enabled"
+      elsif service_opts[:no_show_freeze_page]
+        service_id = service_opts[:no_show_freeze_page]
+        if service_id.empty? || service_id.start_with?('-')
+          $stderr.puts 'Error: --no-show-freeze-page requires a service ID'
+          exit(EXIT_INVALID_ARGS)
+        end
+        set_show_freeze_page(service_id, false, **creds).value
+        puts "Service #{service_id} show_freeze_page disabled"
       elsif service_opts[:destroy]
         delete_service(service_opts[:destroy], **creds).value
         puts "Service #{service_opts[:destroy]} destroyed"
@@ -4001,6 +4049,10 @@ module UnAsync
           --freeze ID            Pause service
           --unfreeze ID          Resume service
           --set-unfreeze-on-demand ID true|false  Set auto-unfreeze on HTTP request
+          --auto-unfreeze ID     Enable auto-unfreeze on HTTP request
+          --no-auto-unfreeze ID  Disable auto-unfreeze on HTTP request
+          --show-freeze-page ID  Show freeze page when frozen
+          --no-show-freeze-page ID  Return JSON error when frozen
           --destroy ID           Delete service
           --lock ID              Prevent deletion
           --unlock ID            Allow deletion

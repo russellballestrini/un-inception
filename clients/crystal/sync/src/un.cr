@@ -2132,6 +2132,16 @@ def cmd_service(args)
     return
   end
 
+  if show_freeze_page_id = args[:show_freeze_page]?.as?(String)
+    raw_enabled = args[:show_freeze_page_enabled]?.as?(Bool)
+    enabled = raw_enabled.nil? ? true : raw_enabled
+    payload = JSON.parse({show_freeze_page: enabled}.to_json)
+    api_request("/services/#{path_id(show_freeze_page_id)}", public_key, secret_key, method: "PATCH", data: payload)
+    status = enabled ? "enabled" : "disabled"
+    puts "#{GREEN}Show-freeze-page #{status} for service: #{show_freeze_page_id}#{RESET}"
+    return
+  end
+
   if destroy_id = args[:destroy]?.as?(String)
     status_code, response = api_request_with_sudo("/services/#{path_id(destroy_id)}", public_key, secret_key, method: "DELETE")
     if status_code == 428
@@ -2389,7 +2399,7 @@ def cmd_service(args)
     return
   end
 
-  STDERR.puts "#{RED}Error: Use --list, --info, --logs, --tail, --freeze, --unfreeze, --destroy, --resize, or --name to create#{RESET}"
+  STDERR.puts "#{RED}Error: Use --list, --info, --logs, --tail, --freeze, --unfreeze, --destroy, --resize, --show-freeze-page, --no-show-freeze-page, --auto-unfreeze, --no-auto-unfreeze, or --name to create#{RESET}"
   exit 1
 end
 
@@ -2502,6 +2512,8 @@ def main
     :vcpu => nil,
     :unfreeze_on_demand => nil,
     :unfreeze_on_demand_enabled => true,
+    :show_freeze_page => nil,
+    :show_freeze_page_enabled => true,
     :create_unfreeze_on_demand => false,
     :name => nil,
     :ports => nil,
@@ -2629,6 +2641,38 @@ def main
     opts.on("--unfreeze-on-demand", "Enable unfreeze-on-demand when creating service") { args[:create_unfreeze_on_demand] = true }
     opts.on("--with-unfreeze-on-demand", "Enable unfreeze-on-demand when creating service (alias)") { args[:create_unfreeze_on_demand] = true }
     opts.on("--set-unfreeze-on-demand=ID", "Set unfreeze-on-demand for service (ID true|false)") { |_id| }
+    opts.on("--show-freeze-page=ID", "Show freeze page when service is frozen") { |id|
+      if id.empty?
+        STDERR.puts "#{RED}Error: --show-freeze-page requires a service ID#{RESET}"
+        exit 1
+      end
+      args[:show_freeze_page] = id
+      args[:show_freeze_page_enabled] = true
+    }
+    opts.on("--no-show-freeze-page=ID", "Hide freeze page when service is frozen") { |id|
+      if id.empty?
+        STDERR.puts "#{RED}Error: --no-show-freeze-page requires a service ID#{RESET}"
+        exit 1
+      end
+      args[:show_freeze_page] = id
+      args[:show_freeze_page_enabled] = false
+    }
+    opts.on("--auto-unfreeze=ID", "Enable auto-unfreeze on HTTP request") { |id|
+      if id.empty?
+        STDERR.puts "#{RED}Error: --auto-unfreeze requires a service ID#{RESET}"
+        exit 1
+      end
+      args[:unfreeze_on_demand] = id
+      args[:unfreeze_on_demand_enabled] = true
+    }
+    opts.on("--no-auto-unfreeze=ID", "Disable auto-unfreeze on HTTP request") { |id|
+      if id.empty?
+        STDERR.puts "#{RED}Error: --no-auto-unfreeze requires a service ID#{RESET}"
+        exit 1
+      end
+      args[:unfreeze_on_demand] = id
+      args[:unfreeze_on_demand_enabled] = false
+    }
     opts.on("--destroy=ID", "Destroy service") { |id| args[:destroy] = id }
     opts.on("--execute=ID", "Execute command in service/session") { |id| args[:execute] = id }
     opts.on("--command=CMD", "Command to execute (with --execute)") { |cmd| args[:command] = cmd }

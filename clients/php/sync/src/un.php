@@ -4087,6 +4087,30 @@ HELP;
             return;
         }
 
+        if ($serviceOpts['auto_unfreeze'] !== null) {
+            $this->setUnfreezeOnDemand($serviceOpts['auto_unfreeze'], true);
+            echo "Auto-unfreeze enabled for service: " . $serviceOpts['auto_unfreeze'] . "\n";
+            return;
+        }
+
+        if ($serviceOpts['no_auto_unfreeze'] !== null) {
+            $this->setUnfreezeOnDemand($serviceOpts['no_auto_unfreeze'], false);
+            echo "Auto-unfreeze disabled for service: " . $serviceOpts['no_auto_unfreeze'] . "\n";
+            return;
+        }
+
+        if ($serviceOpts['show_freeze_page'] !== null) {
+            $this->setShowFreezePage($serviceOpts['show_freeze_page'], true);
+            echo "Show freeze page enabled for service: " . $serviceOpts['show_freeze_page'] . "\n";
+            return;
+        }
+
+        if ($serviceOpts['no_show_freeze_page'] !== null) {
+            $this->setShowFreezePage($serviceOpts['no_show_freeze_page'], false);
+            echo "Show freeze page disabled for service: " . $serviceOpts['no_show_freeze_page'] . "\n";
+            return;
+        }
+
         // Create new service
         if (!empty($serviceOpts['name'])) {
             $createOpts = [];
@@ -4242,6 +4266,10 @@ HELP;
             'unfreeze_on_demand' => false,
             'set_unfreeze_on_demand' => null,
             'set_unfreeze_on_demand_enabled' => null,
+            'auto_unfreeze' => null,
+            'no_auto_unfreeze' => null,
+            'show_freeze_page' => null,
+            'no_show_freeze_page' => null,
         ];
 
         $i = 0;
@@ -4372,6 +4400,34 @@ HELP;
                 $opts['set_unfreeze_on_demand'] = $args[$i];
                 $i++;
                 $opts['set_unfreeze_on_demand_enabled'] = $args[$i];
+            } elseif ($arg === '--auto-unfreeze') {
+                if ($i + 1 >= count($args) || $args[$i + 1] === '' || $args[$i + 1][0] === '-') {
+                    $this->cliError('--auto-unfreeze requires a service ID');
+                    exit(1);
+                }
+                $i++;
+                $opts['auto_unfreeze'] = $args[$i];
+            } elseif ($arg === '--no-auto-unfreeze') {
+                if ($i + 1 >= count($args) || $args[$i + 1] === '' || $args[$i + 1][0] === '-') {
+                    $this->cliError('--no-auto-unfreeze requires a service ID');
+                    exit(1);
+                }
+                $i++;
+                $opts['no_auto_unfreeze'] = $args[$i];
+            } elseif ($arg === '--show-freeze-page') {
+                if ($i + 1 >= count($args) || $args[$i + 1] === '' || $args[$i + 1][0] === '-') {
+                    $this->cliError('--show-freeze-page requires a service ID');
+                    exit(1);
+                }
+                $i++;
+                $opts['show_freeze_page'] = $args[$i];
+            } elseif ($arg === '--no-show-freeze-page') {
+                if ($i + 1 >= count($args) || $args[$i + 1] === '' || $args[$i + 1][0] === '-') {
+                    $this->cliError('--no-show-freeze-page requires a service ID');
+                    exit(1);
+                }
+                $i++;
+                $opts['no_show_freeze_page'] = $args[$i];
             }
 
             $i++;
@@ -5427,6 +5483,11 @@ SERVICE OPTIONS:
     --add-domain ID         Add custom domains (requires --domains)
     --remove-domain ID      Remove custom domains (requires --domains)
     --set-domains ID        Replace all custom domains (requires --domains)
+    --auto-unfreeze ID      Enable auto-unfreeze on HTTP request
+    --no-auto-unfreeze ID   Disable auto-unfreeze
+    --show-freeze-page ID   Show freeze page when frozen (default)
+    --no-show-freeze-page ID
+                            Return JSON error when frozen
     --resize ID             Resize service (with --vcpu)
     --redeploy ID           Re-run bootstrap (supports -f/-F for input files)
     --execute ID 'cmd'      Execute command in service

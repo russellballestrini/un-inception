@@ -3032,6 +3032,16 @@ void setServiceUnfreezeOnDemand(NSString* serviceId, BOOL enabled, NSString* pub
     apiRequestCLI(endpoint, @"PATCH", payload, publicKey, secretKey);
 }
 
+/**
+ * Set show_freeze_page flag for a service.
+ */
+void setServiceShowFreezePage(NSString* serviceId, BOOL enabled, NSString* publicKey, NSString* secretKey) {
+    UNRequirePathId(serviceId);
+    NSString* endpoint = [NSString stringWithFormat:@"/services/%@", serviceId];
+    NSDictionary* payload = [NSDictionary dictionaryWithObjectsAndKeys:[NSNumber numberWithBool:enabled], @"show_freeze_page", nil];
+    apiRequestCLI(endpoint, @"PATCH", payload, publicKey, secretKey);
+}
+
 void cmdService(NSArray* args) {
     NSString* publicKey, *secretKey;
     UNGetApiKeysCLI(&publicKey, &secretKey);
@@ -3067,6 +3077,8 @@ void cmdService(NSArray* args) {
     BOOL unfreezeOnDemand = NO;
     NSString* setUnfreezeOnDemandId = nil;
     BOOL setUnfreezeOnDemandEnabled = NO;
+    NSString* showFreezePageId = nil;
+    BOOL showFreezePageEnabled = NO;
     NSMutableArray* inputFiles = [NSMutableArray array];
     NSMutableArray* inputFilesPath = [NSMutableArray array];
     NSMutableArray* envVars = [NSMutableArray array];
@@ -3259,6 +3271,34 @@ void cmdService(NSArray* args) {
                             [RED UTF8String], [enabledStr UTF8String], [RESET UTF8String]);
                     exit(1);
                 }
+            } else if ([arg isEqualToString:@"--auto-unfreeze"]) {
+                if (i + 1 >= [args count] || [[args objectAtIndex:i + 1] length] == 0 || [[args objectAtIndex:i + 1] hasPrefix:@"-"]) {
+                    fprintf(stderr, "%sError: --auto-unfreeze requires a service ID%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                setUnfreezeOnDemandId = [args objectAtIndex:++i];
+                setUnfreezeOnDemandEnabled = YES;
+            } else if ([arg isEqualToString:@"--no-auto-unfreeze"]) {
+                if (i + 1 >= [args count] || [[args objectAtIndex:i + 1] length] == 0 || [[args objectAtIndex:i + 1] hasPrefix:@"-"]) {
+                    fprintf(stderr, "%sError: --no-auto-unfreeze requires a service ID%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                setUnfreezeOnDemandId = [args objectAtIndex:++i];
+                setUnfreezeOnDemandEnabled = NO;
+            } else if ([arg isEqualToString:@"--show-freeze-page"]) {
+                if (i + 1 >= [args count] || [[args objectAtIndex:i + 1] length] == 0 || [[args objectAtIndex:i + 1] hasPrefix:@"-"]) {
+                    fprintf(stderr, "%sError: --show-freeze-page requires a service ID%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                showFreezePageId = [args objectAtIndex:++i];
+                showFreezePageEnabled = YES;
+            } else if ([arg isEqualToString:@"--no-show-freeze-page"]) {
+                if (i + 1 >= [args count] || [[args objectAtIndex:i + 1] length] == 0 || [[args objectAtIndex:i + 1] hasPrefix:@"-"]) {
+                    fprintf(stderr, "%sError: --no-show-freeze-page requires a service ID%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                showFreezePageId = [args objectAtIndex:++i];
+                showFreezePageEnabled = NO;
             }
         }
     }
@@ -3268,6 +3308,14 @@ void cmdService(NSArray* args) {
         NSString* status = setUnfreezeOnDemandEnabled ? @"enabled" : @"disabled";
         printf("%sUnfreeze-on-demand %s for service: %s%s\n",
                [GREEN UTF8String], [status UTF8String], [setUnfreezeOnDemandId UTF8String], [RESET UTF8String]);
+        return;
+    }
+
+    if (showFreezePageId) {
+        setServiceShowFreezePage(showFreezePageId, showFreezePageEnabled, publicKey, secretKey);
+        NSString* status = showFreezePageEnabled ? @"enabled" : @"disabled";
+        printf("%sShow-freeze-page %s for service: %s%s\n",
+               [GREEN UTF8String], [status UTF8String], [showFreezePageId UTF8String], [RESET UTF8String]);
         return;
     }
 
@@ -5111,6 +5159,10 @@ void showHelp(void) {
     printf("  --add-domain ID     Add custom domains (requires --domains)\n");
     printf("  --remove-domain ID  Remove custom domains (requires --domains)\n");
     printf("  --set-domains ID    Replace all custom domains (requires --domains)\n");
+    printf("  --auto-unfreeze ID        Enable auto-unfreeze on HTTP request\n");
+    printf("  --no-auto-unfreeze ID     Disable auto-unfreeze\n");
+    printf("  --show-freeze-page ID     Show freeze page when frozen (default)\n");
+    printf("  --no-show-freeze-page ID  Return JSON error when frozen\n");
     printf("  --domains DOMAINS   Comma-separated custom domains\n");
     printf("  --name NAME     Create service with name\n");
     printf("  --ports PORTS   Comma-separated ports\n");

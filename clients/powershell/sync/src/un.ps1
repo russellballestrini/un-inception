@@ -2442,6 +2442,40 @@ function Invoke-Service {
         return
     }
 
+    foreach ($toggleFlag in @("--show-freeze-page", "--no-show-freeze-page", "--auto-unfreeze", "--no-auto-unfreeze")) {
+        if ($CmdArgs -contains $toggleFlag) {
+            $idx = [array]::IndexOf($CmdArgs, $toggleFlag)
+            if ($idx -lt 0 -or ($idx + 1) -ge $CmdArgs.Count -or [string]::IsNullOrEmpty($CmdArgs[$idx + 1])) {
+                Write-Error "Error: $toggleFlag requires a service ID"
+                exit 1
+            }
+            $serviceId = $CmdArgs[$idx + 1]
+            switch ($toggleFlag) {
+                "--show-freeze-page" {
+                    $payload = @{ show_freeze_page = $true } | ConvertTo-Json
+                    Invoke-Api -Endpoint "/services/$(Assert-PathId $serviceId)" -Method "PATCH" -Body $payload
+                    Write-Host "`e[32mShow-freeze-page enabled for service: $serviceId`e[0m"
+                }
+                "--no-show-freeze-page" {
+                    $payload = @{ show_freeze_page = $false } | ConvertTo-Json
+                    Invoke-Api -Endpoint "/services/$(Assert-PathId $serviceId)" -Method "PATCH" -Body $payload
+                    Write-Host "`e[32mShow-freeze-page disabled for service: $serviceId`e[0m"
+                }
+                "--auto-unfreeze" {
+                    $payload = @{ unfreeze_on_demand = $true } | ConvertTo-Json
+                    Invoke-Api -Endpoint "/services/$(Assert-PathId $serviceId)" -Method "PATCH" -Body $payload
+                    Write-Host "`e[32mUnfreeze-on-demand enabled for service: $serviceId`e[0m"
+                }
+                "--no-auto-unfreeze" {
+                    $payload = @{ unfreeze_on_demand = $false } | ConvertTo-Json
+                    Invoke-Api -Endpoint "/services/$(Assert-PathId $serviceId)" -Method "PATCH" -Body $payload
+                    Write-Host "`e[32mUnfreeze-on-demand disabled for service: $serviceId`e[0m"
+                }
+            }
+            return
+        }
+    }
+
     if ($CmdArgs -contains "--dump-bootstrap") {
         $idx = [array]::IndexOf($CmdArgs, "--dump-bootstrap")
         if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1]) {
@@ -3139,6 +3173,10 @@ Service options:
   --redeploy ID        Redeploy service (re-run bootstrap; optional --bootstrap CMD)
   --resize ID          Resize service (requires --vcpu or -v)
   --set-unfreeze-on-demand ID true|false  Enable/disable unfreeze-on-demand
+  --show-freeze-page ID      Show freeze page when service is frozen
+  --no-show-freeze-page ID   Hide freeze page when service is frozen
+  --auto-unfreeze ID         Enable auto-unfreeze on HTTP request
+  --no-auto-unfreeze ID      Disable auto-unfreeze on HTTP request
   --dump-bootstrap ID  Dump bootstrap script from service
   --dump-file FILE     Save bootstrap to file (with --dump-bootstrap)
 

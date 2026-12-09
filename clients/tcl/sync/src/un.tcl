@@ -1149,6 +1149,16 @@ namespace eval Un {
         return [api_request_json "/services/[path_id $service_id]" "PATCH" $body $public_key $secret_key]
     }
 
+    proc service_set_show_freeze_page {service_id enabled {public_key ""} {secret_key ""}} {
+        # Spliced into JSON unquoted: only a literal boolean may pass.
+        if {$enabled ne "true" && $enabled ne "false"} {
+            set_error "invalid show_freeze_page value: must be true or false"
+            error "invalid show_freeze_page value: must be true or false"
+        }
+        set body "\{\"show_freeze_page\":$enabled\}"
+        return [api_request_json "/services/[path_id $service_id]" "PATCH" $body $public_key $secret_key]
+    }
+
     proc service_redeploy {service_id {bootstrap ""} {public_key ""} {secret_key ""} {bootstrap_content ""} {input_files ""}} {
         set fields {}
         if {$bootstrap ne ""} {
@@ -2080,6 +2090,7 @@ Requires a partner API key with log access enabled."
         set input_files {}
         set unfreeze_on_demand ""
         set uod_enabled ""
+        set sfp_enabled ""
 
         for {set i 0} {$i < [llength $args]} {incr i} {
             set arg [lindex $args $i]
@@ -2252,6 +2263,32 @@ Requires a partner API key with log access enabled."
                     }
                     set action "set-unfreeze-on-demand"
                     set target $svc_id
+                }
+                --show-freeze-page - --no-show-freeze-page - --auto-unfreeze - --no-auto-unfreeze {
+                    if {$i + 1 >= [llength $args]} {
+                        puts stderr "${RED}Error: $arg requires a service ID${RESET}"
+                        exit 1
+                    }
+                    incr i
+                    set svc_id [lindex $args $i]
+                    if {$svc_id eq ""} {
+                        puts stderr "${RED}Error: $arg requires a service ID${RESET}"
+                        exit 1
+                    }
+                    set target $svc_id
+                    if {$arg eq "--show-freeze-page"} {
+                        set action "set-show-freeze-page"
+                        set sfp_enabled "true"
+                    } elseif {$arg eq "--no-show-freeze-page"} {
+                        set action "set-show-freeze-page"
+                        set sfp_enabled "false"
+                    } elseif {$arg eq "--auto-unfreeze"} {
+                        set action "set-unfreeze-on-demand"
+                        set uod_enabled "true"
+                    } else {
+                        set action "set-unfreeze-on-demand"
+                        set uod_enabled "false"
+                    }
                 }
             }
         }
@@ -2482,6 +2519,10 @@ Requires a partner API key with log access enabled."
                 service_set_unfreeze_on_demand $target $uod_enabled
                 puts "${GREEN}Service unfreeze_on_demand set to $uod_enabled: $target${RESET}"
             }
+            set-show-freeze-page {
+                service_set_show_freeze_page $target $sfp_enabled
+                puts "${GREEN}Service show_freeze_page set to $sfp_enabled: $target${RESET}"
+            }
             snapshot {
                 set result [snapshot_service $target $snap_name $hot]
                 puts "${GREEN}Snapshot created${RESET}"
@@ -2497,7 +2538,7 @@ Requires a partner API key with log access enabled."
                     puts "${GREEN}Service created${RESET}"
                     puts $result
                 } else {
-                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--add-domain ID --domains D|--remove-domain ID --domains D|--set-domains ID --domains D|--logs ID|--tail ID|--redeploy ID \[--bootstrap CMD\] \[--bootstrap-file FILE\] \[-f FILE\]|--execute ID CMD|--dump-bootstrap ID \[FILE\] \[--dump-file FILE\]|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--vcpu N\] \[-n MODE\] \[--unfreeze-on-demand\] \[-f FILE\] \[-e KEY=VAL\] \[--env-file FILE\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
+                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--add-domain ID --domains D|--remove-domain ID --domains D|--set-domains ID --domains D|--logs ID|--tail ID|--redeploy ID \[--bootstrap CMD\] \[--bootstrap-file FILE\] \[-f FILE\]|--execute ID CMD|--dump-bootstrap ID \[FILE\] \[--dump-file FILE\]|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--show-freeze-page ID|--no-show-freeze-page ID|--auto-unfreeze ID|--no-auto-unfreeze ID|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--vcpu N\] \[-n MODE\] \[--unfreeze-on-demand\] \[-f FILE\] \[-e KEY=VAL\] \[--env-file FILE\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
                     exit 1
                 }
             }
@@ -2898,6 +2939,11 @@ Service options:
   --tail ID                   Get last 9000 lines of service logs
   --dump-bootstrap ID [FILE]  Dump bootstrap script from service
   --dump-file FILE            Output file path for --dump-bootstrap
+  --show-freeze-page ID       Show freeze page when service is frozen
+  --no-show-freeze-page ID    Hide freeze page when service is frozen
+  --auto-unfreeze ID          Enable auto-unfreeze on HTTP request
+  --no-auto-unfreeze ID       Disable auto-unfreeze on HTTP request
+  --set-unfreeze-on-demand ID true|false  Set unfreeze_on_demand for service
 
 Image options:
   --list               List all images

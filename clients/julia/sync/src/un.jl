@@ -1137,6 +1137,25 @@ function cmd_service(args)
         return
     end
 
+    for (opt_name, field_name, enabled_val) in (
+        ("show-freeze-page", "show_freeze_page", true),
+        ("no-show-freeze-page", "show_freeze_page", false),
+        ("auto-unfreeze", "unfreeze_on_demand", true),
+        ("no-auto-unfreeze", "unfreeze_on_demand", false),
+    )
+        toggle_id = get(args, opt_name, nothing)
+        if toggle_id !== nothing
+            svc_id = String(toggle_id)
+            if isempty(svc_id)
+                println(stderr, "$(RED)Error: --$(opt_name) requires a service ID$(RESET)")
+                exit(1)
+            end
+            api_request_patch("/services/$(validate_resource_id(svc_id))", public_key, secret_key, data=Dict(field_name => enabled_val))
+            println("$(GREEN)Service $(field_name) set to $(enabled_val): $(svc_id)$(RESET)")
+            return
+        end
+    end
+
     exec_arg = get(args, "execute", nothing)
     if exec_arg !== nothing && !isempty(exec_arg)
         if length(exec_arg) != 2 || isempty(string(exec_arg[1])) || isempty(string(exec_arg[2]))
@@ -2033,6 +2052,14 @@ function main()
         "--set-unfreeze-on-demand"
             help = "Enable/disable auto-unfreeze on HTTP request (ID true|false)"
             nargs = 2
+        "--show-freeze-page"
+            help = "Show freeze page when service is frozen (ID)"
+        "--no-show-freeze-page"
+            help = "Hide freeze page when service is frozen (ID)"
+        "--auto-unfreeze"
+            help = "Enable auto-unfreeze on HTTP request (ID)"
+        "--no-auto-unfreeze"
+            help = "Disable auto-unfreeze on HTTP request (ID)"
         "--execute"
             help = "Execute command in service (ID CMD)"
             nargs = 2
@@ -2994,6 +3021,24 @@ function service_set_unfreeze_on_demand(service_id::String, enabled::Bool;
     end
 
     api_request_patch("/services/$(validate_resource_id(service_id))", pk, sk, data=Dict("unfreeze_on_demand" => enabled))
+    return true
+end
+
+"""
+    service_set_show_freeze_page(service_id::String, enabled::Bool; kwargs...) -> Bool
+
+Set show-freeze-page for a service.
+"""
+function service_set_show_freeze_page(service_id::String, enabled::Bool;
+                                      public_key::Union{String,Nothing}=nothing,
+                                      secret_key::Union{String,Nothing}=nothing)
+    (pk, sk) = if public_key !== nothing && secret_key !== nothing
+        (public_key, secret_key)
+    else
+        get_api_keys(nothing)
+    end
+
+    api_request_patch("/services/$(validate_resource_id(service_id))", pk, sk, data=Dict("show_freeze_page" => enabled))
     return true
 end
 

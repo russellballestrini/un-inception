@@ -1713,6 +1713,17 @@ let service_set_unfreeze_on_demand ?public_key ?secret_key service_id enabled =
     (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ endpoint))) in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
+(** Set show-freeze-page for a service *)
+let service_set_show_freeze_page ?public_key ?secret_key service_id enabled =
+  let (pk, sk) = get_credentials ?public_key ?secret_key () in
+  let enabled_str = if enabled then "true" else "false" in
+  let json = Printf.sprintf "{\"show_freeze_page\":%s}" enabled_str in
+  let endpoint = Printf.sprintf "/services/%s" (validate_resource_id service_id) in
+  let auth_headers = build_auth_headers pk sk "PATCH" endpoint json in
+  let (_, response) = curl_request ~config:auth_headers ~data:json
+    (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ endpoint))) in
+  not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
+
 (** Redeploy a service *)
 let service_redeploy ?public_key ?secret_key service_id ?bootstrap () =
   let bootstrap_json = match bootstrap with Some b -> Printf.sprintf "\"bootstrap\":\"%s\"" (escape_json b) | None -> "" in
@@ -2946,6 +2957,18 @@ let set_service_unfreeze_on_demand service_id enabled =
   print_string body;
   true
 
+(* Set show_freeze_page for a service *)
+let set_service_show_freeze_page service_id enabled =
+  let (public_key, secret_key) = get_api_keys () in
+  let enabled_str = if enabled then "true" else "false" in
+  let json = Printf.sprintf "{\"show_freeze_page\":%s}" enabled_str in
+  let endpoint = Printf.sprintf "/services/%s" (cli_resource_id service_id) in
+  let auth_headers = build_auth_headers public_key secret_key "PATCH" endpoint json in
+  let (_, body) = curl_request ~config:auth_headers ~data:json
+    (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ endpoint))) in
+  print_string body;
+  true
+
 (* Update custom domains for a service via PUT /services/:id/domains *)
 let set_service_domains service_id wire_key domains_raw =
   let valid_id = cli_resource_id service_id in
@@ -3118,6 +3141,26 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
        Printf.printf "%sUnfreeze-on-demand %s for service: %s%s\n" green status sid reset
      | _ ->
        Printf.fprintf stderr "%sError: --set-unfreeze-on-demand requires <service_id> <true|false>%s\n" red reset;
+       exit 1)
+  | ("show_freeze_page" | "no_show_freeze_page") as sfp_act ->
+    let enabled = (sfp_act = "show_freeze_page") in
+    let flag = if enabled then "--show-freeze-page" else "--no-show-freeze-page" in
+    (match name with
+     | Some sid ->
+       let _ = set_service_show_freeze_page sid enabled in
+       Printf.printf "%sService show_freeze_page set to %s: %s%s\n" green (if enabled then "true" else "false") sid reset
+     | None ->
+       Printf.fprintf stderr "%sError: %s requires a service ID%s\n" red flag reset;
+       exit 1)
+  | ("auto_unfreeze" | "no_auto_unfreeze") as au_act ->
+    let enabled = (au_act = "auto_unfreeze") in
+    let flag = if enabled then "--auto-unfreeze" else "--no-auto-unfreeze" in
+    (match name with
+     | Some sid ->
+       let _ = set_service_unfreeze_on_demand sid enabled in
+       Printf.printf "%sService unfreeze_on_demand set to %s: %s%s\n" green (if enabled then "true" else "false") sid reset
+     | None ->
+       Printf.fprintf stderr "%sError: %s requires a service ID%s\n" red flag reset;
        exit 1)
   | ("add_domain" | "remove_domain" | "set_domains") as dom_act ->
     let (flag, wire_key) = match dom_act with
@@ -3959,7 +4002,7 @@ let main () =
     Printf.printf "  --account N    Use accounts.csv row N (bypasses env vars)\n";
     Printf.printf "  --os OS        Target OS: linux (default) or freebsd (execute, session, service)\n\n";
     Printf.printf "Session options: --list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --tmux, --screen, --snapshot ID\n";
-    Printf.printf "Service options: --list, --info ID, --logs ID, --tail ID, --name, --ports, --domains, --add-domain ID, --remove-domain ID, --set-domains ID, --bootstrap, --bootstrap-file, --dump-bootstrap ID [FILE], --dump-file FILE, -e KEY=VALUE, --env-file FILE\n";
+    Printf.printf "Service options: --list, --info ID, --logs ID, --tail ID, --name, --ports, --domains, --add-domain ID, --remove-domain ID, --set-domains ID, --show-freeze-page ID, --no-show-freeze-page ID, --auto-unfreeze ID, --no-auto-unfreeze ID, --bootstrap, --bootstrap-file, --dump-bootstrap ID [FILE], --dump-file FILE, -e KEY=VALUE, --env-file FILE\n";
     Printf.printf "Service env commands: status, set, export, delete\n";
     Printf.printf "Image options: --list, --owned, --shared, --public, --info ID, --delete ID,\n";
     Printf.printf "               --lock ID, --unlock ID, --publish ID --source-type TYPE,\n";
@@ -4136,6 +4179,26 @@ let main () =
         parse_service "set_unfreeze_on_demand" (Some id) (Some enabled) bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--set-unfreeze-on-demand" :: _ ->
         Printf.fprintf stderr "%sError: --set-unfreeze-on-demand requires <service_id> <true|false>%s\n" red reset;
+        exit 1
+      | "--show-freeze-page" :: id :: rest when String.length id > 0 && id.[0] <> '-' ->
+        parse_service "show_freeze_page" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--show-freeze-page" :: _ ->
+        Printf.fprintf stderr "%sError: --show-freeze-page requires a service ID%s\n" red reset;
+        exit 1
+      | "--no-show-freeze-page" :: id :: rest when String.length id > 0 && id.[0] <> '-' ->
+        parse_service "no_show_freeze_page" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--no-show-freeze-page" :: _ ->
+        Printf.fprintf stderr "%sError: --no-show-freeze-page requires a service ID%s\n" red reset;
+        exit 1
+      | "--auto-unfreeze" :: id :: rest when String.length id > 0 && id.[0] <> '-' ->
+        parse_service "auto_unfreeze" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--auto-unfreeze" :: _ ->
+        Printf.fprintf stderr "%sError: --auto-unfreeze requires a service ID%s\n" red reset;
+        exit 1
+      | "--no-auto-unfreeze" :: id :: rest when String.length id > 0 && id.[0] <> '-' ->
+        parse_service "no_auto_unfreeze" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--no-auto-unfreeze" :: _ ->
+        Printf.fprintf stderr "%sError: --no-auto-unfreeze requires a service ID%s\n" red reset;
         exit 1
       | ("-e" | "--env") :: _ :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest (* skip -e/--env, already parsed *)
       | ("-f" | "--file" | "-F" | "--file-path") :: _ :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest (* skip file flags, already parsed *)

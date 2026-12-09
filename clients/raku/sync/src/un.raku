@@ -1494,6 +1494,13 @@ sub service-set-unfreeze-on-demand(Str $service-id, Bool $enabled, Str :$public-
     return True;
 }
 
+#| Set show-freeze-page for a service
+sub service-set-show-freeze-page(Str $service-id, Bool $enabled, Str :$public-key, Str :$secret-key) returns Bool is export {
+    my %payload = show_freeze_page => $enabled;
+    api-request("/services/{path-id($service-id)}", 'PATCH', %payload, :$public-key, :$secret-key);
+    return True;
+}
+
 #| Redeploy a service with optional new bootstrap
 sub service-redeploy(Str $service-id, Str :$bootstrap, Str :$public-key, Str :$secret-key) returns Bool is export {
     my %payload;
@@ -2548,6 +2555,8 @@ sub cmd-service(@args, Int :$account-index = -1) {
     my $hot = False;
     my $set-unfreeze-on-demand-id = '';
     my $set-unfreeze-on-demand-val = False;
+    my $set-show-freeze-page-id = '';
+    my $set-show-freeze-page-val = False;
     my $name = '';
     my $ports = '';
     my $type = '';
@@ -2750,6 +2759,42 @@ sub cmd-service(@args, Int :$account-index = -1) {
             }
             when '--unfreeze-on-demand' {
                 $unfreeze-on-demand = True;
+            }
+            when '--show-freeze-page' {
+                if $i + 1 >= @args.elems || @args[$i + 1] eq '' {
+                    note "{$RED}Error: --show-freeze-page requires a service ID{$RESET}";
+                    exit 1;
+                }
+                $i++;
+                $set-show-freeze-page-id = ~@args[$i];
+                $set-show-freeze-page-val = True;
+            }
+            when '--no-show-freeze-page' {
+                if $i + 1 >= @args.elems || @args[$i + 1] eq '' {
+                    note "{$RED}Error: --no-show-freeze-page requires a service ID{$RESET}";
+                    exit 1;
+                }
+                $i++;
+                $set-show-freeze-page-id = ~@args[$i];
+                $set-show-freeze-page-val = False;
+            }
+            when '--auto-unfreeze' {
+                if $i + 1 >= @args.elems || @args[$i + 1] eq '' {
+                    note "{$RED}Error: --auto-unfreeze requires a service ID{$RESET}";
+                    exit 1;
+                }
+                $i++;
+                $set-unfreeze-on-demand-id = ~@args[$i];
+                $set-unfreeze-on-demand-val = True;
+            }
+            when '--no-auto-unfreeze' {
+                if $i + 1 >= @args.elems || @args[$i + 1] eq '' {
+                    note "{$RED}Error: --no-auto-unfreeze requires a service ID{$RESET}";
+                    exit 1;
+                }
+                $i++;
+                $set-unfreeze-on-demand-id = ~@args[$i];
+                $set-unfreeze-on-demand-val = False;
             }
             when '--name' {
                 if $i + 1 >= @args.elems {
@@ -3093,6 +3138,14 @@ sub cmd-service(@args, Int :$account-index = -1) {
         api-request("/services/{cli-path-id($set-unfreeze-on-demand-id)}", 'PATCH', %payload, :$public-key, :$secret-key);
         my $status = $set-unfreeze-on-demand-val ?? 'enabled' !! 'disabled';
         say "{$GREEN}Unfreeze-on-demand $status for service: $set-unfreeze-on-demand-id{$RESET}";
+        return;
+    }
+
+    if $set-show-freeze-page-id {
+        my %payload = show_freeze_page => $set-show-freeze-page-val;
+        api-request("/services/{cli-path-id($set-show-freeze-page-id)}", 'PATCH', %payload, :$public-key, :$secret-key);
+        my $status = $set-show-freeze-page-val ?? 'enabled' !! 'disabled';
+        say "{$GREEN}Show-freeze-page $status for service: $set-show-freeze-page-id{$RESET}";
         return;
     }
 
@@ -4052,6 +4105,11 @@ sub MAIN(*@args is copy) is export {
         note "  --tail ID                   Get last 9000 lines of service logs";
         note "  --dump-bootstrap ID [FILE]  Dump bootstrap script from service";
         note "  --dump-file FILE            Output file path for --dump-bootstrap";
+        note "  --show-freeze-page ID       Show freeze page when service is frozen";
+        note "  --no-show-freeze-page ID    Hide freeze page when service is frozen";
+        note "  --auto-unfreeze ID          Enable auto-unfreeze on HTTP request";
+        note "  --no-auto-unfreeze ID       Disable auto-unfreeze on HTTP request";
+        note "  --set-unfreeze-on-demand ID true|false  Set unfreeze_on_demand for service";
         note "";
         note "Snapshot options:";
         note "  --list              List all snapshots";

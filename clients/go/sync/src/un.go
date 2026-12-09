@@ -2991,6 +2991,10 @@ Options:
   --freeze ID            Pause service
   --unfreeze ID          Resume service
   --set-unfreeze-on-demand ID true|false  Set auto-unfreeze on HTTP request
+  --auto-unfreeze ID     Enable auto-unfreeze on HTTP request
+  --no-auto-unfreeze ID  Disable auto-unfreeze on HTTP request
+  --show-freeze-page ID  Show freeze page when frozen
+  --no-show-freeze-page ID  Return JSON error when frozen
   --destroy ID           Delete service
   --lock ID              Prevent deletion
   --unlock ID            Allow deletion
@@ -3824,6 +3828,46 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		return ExitSuccess
 	}
 
+	// Enable auto-unfreeze
+	if fs.autoUnfreeze != "" {
+		_, err := SetUnfreezeOnDemand(creds, fs.autoUnfreeze, true)
+		if err != nil {
+			return cliErrorFrom(err, ExitAPIError)
+		}
+		fmt.Printf("Service %s auto-unfreeze enabled\n", fs.autoUnfreeze)
+		return ExitSuccess
+	}
+
+	// Disable auto-unfreeze
+	if fs.noAutoUnfreeze != "" {
+		_, err := SetUnfreezeOnDemand(creds, fs.noAutoUnfreeze, false)
+		if err != nil {
+			return cliErrorFrom(err, ExitAPIError)
+		}
+		fmt.Printf("Service %s auto-unfreeze disabled\n", fs.noAutoUnfreeze)
+		return ExitSuccess
+	}
+
+	// Enable show-freeze-page
+	if fs.showFreezePage != "" {
+		_, err := SetShowFreezePage(creds, fs.showFreezePage, true)
+		if err != nil {
+			return cliErrorFrom(err, ExitAPIError)
+		}
+		fmt.Printf("Service %s show_freeze_page enabled\n", fs.showFreezePage)
+		return ExitSuccess
+	}
+
+	// Disable show-freeze-page
+	if fs.noShowFreezePage != "" {
+		_, err := SetShowFreezePage(creds, fs.noShowFreezePage, false)
+		if err != nil {
+			return cliErrorFrom(err, ExitAPIError)
+		}
+		fmt.Printf("Service %s show_freeze_page disabled\n", fs.noShowFreezePage)
+		return ExitSuccess
+	}
+
 	// Destroy service
 	if fs.destroy != "" {
 		_, err := DeleteService(creds, fs.destroy)
@@ -4104,6 +4148,10 @@ type serviceFlags struct {
 	unfreeze              string
 	setUnfreezeOnDemand   string
 	setUnfreezeOnDemandOn bool
+	autoUnfreeze          string
+	noAutoUnfreeze        string
+	showFreezePage        string
+	noShowFreezePage      string
 	unfreezeOnDemand      bool
 	destroy               string
 	lock                  string
@@ -4213,6 +4261,34 @@ func parseServiceFlags(args []string, fs *serviceFlags) {
 				return
 			}
 			i += 2
+		case "--auto-unfreeze":
+			if i+1 >= len(args) || args[i+1] == "" {
+				fs.parseErr = "--auto-unfreeze requires a service ID"
+				return
+			}
+			fs.autoUnfreeze = args[i+1]
+			i++
+		case "--no-auto-unfreeze":
+			if i+1 >= len(args) || args[i+1] == "" {
+				fs.parseErr = "--no-auto-unfreeze requires a service ID"
+				return
+			}
+			fs.noAutoUnfreeze = args[i+1]
+			i++
+		case "--show-freeze-page":
+			if i+1 >= len(args) || args[i+1] == "" {
+				fs.parseErr = "--show-freeze-page requires a service ID"
+				return
+			}
+			fs.showFreezePage = args[i+1]
+			i++
+		case "--no-show-freeze-page":
+			if i+1 >= len(args) || args[i+1] == "" {
+				fs.parseErr = "--no-show-freeze-page requires a service ID"
+				return
+			}
+			fs.noShowFreezePage = args[i+1]
+			i++
 		case "--destroy":
 			if i+1 < len(args) {
 				fs.destroy = args[i+1]

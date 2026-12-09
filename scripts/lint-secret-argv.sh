@@ -8297,5 +8297,141 @@ if [ -n "$w66_reg_hits" ]; then
     fail=1
 fi
 
+# Wave 67-1: 51/51 primary SDK parity for service freeze/wake toggles
+# (--show-freeze-page ID, --no-show-freeze-page ID, --auto-unfreeze ID, --no-auto-unfreeze ID)
+# over PATCH /services/:id with show_freeze_page / unfreeze_on_demand.
+w67_toggle_parity_hits=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    w67_res=$(awk '
+        function is_comment(s) {
+            return (s ~ /^[[:space:]]*(#|\/\/|\/\*|\*|--([[:space:]]|$|-)|;|%|!|\*>|\(\*|\\[[:space:]])/)
+        }
+        {
+            if (is_comment($0)) next
+            if ($0 ~ /(^|[^A-Za-z0-9_-])--show-freeze-page([^A-Za-z0-9_-]|$)/) has_sfp = 1
+            if ($0 ~ /--no-show-freeze-page([^A-Za-z0-9_-]|$)/) has_no_sfp = 1
+            if ($0 ~ /show_freeze_page/) has_sfp_wire = 1
+            if ($0 ~ /(^|[^A-Za-z0-9_-])--auto-unfreeze([^A-Za-z0-9_-]|$)/) has_au = 1
+            if ($0 ~ /--no-auto-unfreeze([^A-Za-z0-9_-]|$)/) has_no_au = 1
+            if ($0 ~ /unfreeze_on_demand/) has_uod_wire = 1
+            if ($0 ~ /([[:space:]"'\''(:.-]|^)PATCH([^A-Za-z0-9_]|$)|MethodPatch|HttpMethod\.Patch|Method::PATCH|Patch\(/) has_patch = 1
+        }
+        END {
+            miss = ""
+            if (!has_sfp) miss = "--show-freeze-page"
+            if (!has_no_sfp) miss = (miss != "" ? miss ", " : "") "--no-show-freeze-page"
+            if (!has_sfp_wire) miss = (miss != "" ? miss ", " : "") "show_freeze_page"
+            if (!has_au) miss = (miss != "" ? miss ", " : "") "--auto-unfreeze"
+            if (!has_no_au) miss = (miss != "" ? miss ", " : "") "--no-auto-unfreeze"
+            if (!has_uod_wire) miss = (miss != "" ? miss ", " : "") "unfreeze_on_demand"
+            if (!has_patch) miss = (miss != "" ? miss ", " : "") "PATCH"
+            if (miss != "") print FILENAME ": missing " miss
+        }
+    ' "$f" 2>/dev/null)
+    [ -n "$w67_res" ] && w67_toggle_parity_hits="${w67_toggle_parity_hits}${w67_res}
+"
+done
+if [ -n "$w67_toggle_parity_hits" ]; then
+    echo "FAIL: primary SDK missing service freeze/wake toggle CLI/wire parity (Wave 67-1)"
+    printf '%s' "$w67_toggle_parity_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 67-2: service freeze/wake toggle wire route & HTTP method gate
+# Forbid dead subroutes (/services/.../(show[-_]freeze[-_]page|freeze[-_]page|auto[-_]unfreeze|unfreeze[-_]on[-_]demand))
+# and forbid POST/PUT/DELETE when sending show_freeze_page.
+w67_wire_hits=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    w67_wres=$(awk '
+        function is_comment(s) {
+            return (s ~ /^[[:space:]]*(#|\/\/|\/\*|\*|--([[:space:]]|$|-)|;|%|!|\*>|\(\*|\\[[:space:]])/)
+        }
+        function has_patch(s) {
+            return (s ~ /([[:space:]"'\''(:.-]|^)PATCH([^A-Za-z0-9_]|$)|MethodPatch|HttpMethod\.Patch|Method::PATCH|Patch\(|curl[-_]patch([^A-Za-z0-9_-]|$)|curlPatch|api[-_]patch|apiPatch|api_request_patch/)
+        }
+        function has_bad_method(s) {
+            return (s ~ /-X[[:space:]]+(POST|PUT|DELETE)([^A-Za-z0-9_]|$)/ \
+                || s ~ /["'\''](POST|PUT|DELETE)["'\'']/ \
+                || s ~ /:(POST|PUT|DELETE):\/services\// \
+                || s ~ /HttpMethod\.(Post|Put|Delete)|Method::(POST|PUT|DELETE)|Method(Post|Put|Delete)/ \
+                || s ~ /(curl_post|curl_put|curl_delete|curlPost|curlPut|curlDelete|curl-post|curl-put|curl-delete|api_post|api_put|api_delete|apiPost|apiPut|apiDelete|api_request_post|api_request_put|api_request_delete)([^A-Za-z0-9_-]|$)/)
+        }
+        function has_other_route(s) {
+            return (s ~ /\/(env|domains|freeze|unfreeze|redeploy|resize|snapshot|lock|unlock|execute)([^A-Za-z0-9_-]|$)/ \
+                || s ~ /\/(sessions|jobs|images|snapshots)\//)
+        }
+        function is_response_read_or_log(s) {
+            if (s ~ /\.get\([^)]*show_freeze_page/ || s ~ /(extract_json|json_get|json-get|maps:get).*show_freeze_page/) return 1
+            if (s !~ /\/services\// && s !~ /curl/ && s !~ /api_request/ && s !~ /http/ && s ~ /(println|printf|puts|echo|fmt\.Print|System\.out|IO\.puts|io:format|DISPLAY|write\(|eprintln|Console\.Write)/) return 1
+            return 0
+        }
+        {
+            if (is_comment($0)) next
+            N[++n] = $0; LN[n] = NR
+            if ($0 ~ /\/services\/[^"'\''[:space:]]*\/(show[-_]freeze[-_]page|freeze[-_]page|auto[-_]unfreeze|unfreeze[-_]on[-_]demand)/) {
+                print FILENAME ":" NR ": dead service freeze/wake subroute (must use PATCH /services/:id)"
+            }
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                line = N[i]
+                if (line !~ /show_freeze_page/) continue
+                if (is_response_read_or_log(line)) continue
+                if (has_patch(line)) continue
+                if (!has_other_route(line) && has_bad_method(line)) {
+                    print FILENAME ":" LN[i] ": show_freeze_page request uses non-PATCH HTTP method"
+                    continue
+                }
+                hi = (i + 5 < n ? i + 5 : n)
+                for (j = i + 1; j <= hi; j++) {
+                    if (N[j] ~ /^[[:space:]]*(def |defp |fn |func |function |public |private |static |let |proc |subroutine |defn |else[[:space:]]+if)/) break
+                    if (has_other_route(N[j])) break
+                    if (has_patch(N[j])) break
+                    if (has_bad_method(N[j]) && (N[j] ~ /\/services/ || N[j] ~ /curl/ || N[j] ~ /api[_A-Z]|request|Method|-X/)) {
+                        print FILENAME ":" LN[j] ": show_freeze_page request uses non-PATCH HTTP method near line " LN[i]
+                        break
+                    }
+                }
+            }
+        }
+    ' "$f" 2>/dev/null)
+    [ -n "$w67_wres" ] && w67_wire_hits="${w67_wire_hits}${w67_wres}
+"
+done
+if [ -n "$w67_wire_hits" ]; then
+    echo "FAIL: service freeze/wake toggle uses dead subroute or non-PATCH HTTP method (Wave 67-2)"
+    printf '%s' "$w67_wire_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 67-3: existing-SDK regression guards for service freeze/wake toggles.
+w67_reg_hits=""
+w67_forbid_line() {
+    local file="$1" pat="$2" cmt="$3"
+    [ -f "$file" ] || return 0
+    local hit
+    hit=$(grep -nHF -- "$pat" "$file" 2>/dev/null | grep -vE -- "$cmt" || true)
+    [ -n "$hit" ] && w67_reg_hits="${w67_reg_hits}${hit}
+"
+}
+w67_forbid_line clients/c/src/un.c 'strcmp(argv[i], "--auto-unfreeze") == 0 && i + 1 < argc' '^[^:]+:[0-9]+:[[:space:]]*(//|/?\*)'
+w67_forbid_line clients/c/src/un.c 'strcmp(argv[i], "--no-auto-unfreeze") == 0 && i + 1 < argc' '^[^:]+:[0-9]+:[[:space:]]*(//|/?\*)'
+w67_forbid_line clients/c/src/un.c 'strcmp(argv[i], "--show-freeze-page") == 0 && i + 1 < argc' '^[^:]+:[0-9]+:[[:space:]]*(//|/?\*)'
+w67_forbid_line clients/c/src/un.c 'strcmp(argv[i], "--no-show-freeze-page") == 0 && i + 1 < argc' '^[^:]+:[0-9]+:[[:space:]]*(//|/?\*)'
+for w67_f in clients/csharp/sync/src/Un.cs clients/dart/sync/src/un.dart clients/dotnet/sync/src/Un.cs clients/dotnet/async/src/Un.cs; do
+    w67_forbid_line "$w67_f" '--show-freeze-page-enabled' '^[^:]+:[0-9]+:[[:space:]]*(//|/?\*)'
+done
+w67_forbid_line clients/kotlin/sync/src/un.kt '--show-freeze-page requires true or false' '^[^:]+:[0-9]+:[[:space:]]*(//|/?\*)'
+w67_forbid_line clients/typescript/sync/src/un.ts '--set-show-freeze-page' '^[^:]+:[0-9]+:[[:space:]]*(//|/?\*)'
+w67_forbid_line clients/forth/sync/src/un.forth 'Error: --auto-unfreeze requires service ID" type cr' '^[^:]+:[0-9]+:[[:space:]]*\\[[:space:]]'
+w67_forbid_line clients/forth/sync/src/un.forth 'Error: --no-auto-unfreeze requires service ID" type cr' '^[^:]+:[0-9]+:[[:space:]]*\\[[:space:]]'
+if [ -n "$w67_reg_hits" ]; then
+    echo "FAIL: existing-SDK service freeze/wake toggle regression guard failed (Wave 67-3)"
+    printf '%s' "$w67_reg_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

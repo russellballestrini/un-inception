@@ -769,13 +769,10 @@ fun cmdService(args: Args) {
     }
 
     if (args.serviceShowFreezePage != null) {
-        if (args.serviceshowFreezePageValue == null) {
-            System.err.println("${RED}Error: --show-freeze-page requires true or false${RESET}")
-            exitProcess(1)
-        }
-        val payload = mapOf("show_freeze_page" to args.serviceshowFreezePageValue!!)
+        val enabled = args.serviceshowFreezePageValue ?: true
+        val payload = mapOf("show_freeze_page" to enabled)
         apiRequestPatch("/services/${pathSeg(args.serviceShowFreezePage)}", payload, publicKey, secretKey)
-        println("${GREEN}Service show_freeze_page set to ${args.serviceshowFreezePageValue}: ${args.serviceShowFreezePage}${RESET}")
+        println("${GREEN}Service show_freeze_page set to $enabled: ${args.serviceShowFreezePage}${RESET}")
         return
     }
 
@@ -2407,11 +2404,21 @@ fun parseArgs(args: Array<String>): Args {
                     }
                 }
             }
+            "--auto-unfreeze" -> {
+                result.serviceUnfreezeOnDemand = requireArg(flag)
+                result.serviceUnfreezeOnDemandValue = true
+            }
+            "--no-auto-unfreeze" -> {
+                result.serviceUnfreezeOnDemand = requireArg(flag)
+                result.serviceUnfreezeOnDemandValue = false
+            }
             "--show-freeze-page" -> {
                 result.serviceShowFreezePage = requireArg(flag)
-                if (i + 1 < args.size && (args[i + 1] == "true" || args[i + 1] == "false")) {
-                    result.serviceshowFreezePageValue = args[++i].toBoolean()
-                }
+                result.serviceshowFreezePageValue = true
+            }
+            "--no-show-freeze-page" -> {
+                result.serviceShowFreezePage = requireArg(flag)
+                result.serviceshowFreezePageValue = false
             }
             "--execute" -> result.serviceExecute = requireArg(flag)
             "--command" -> result.serviceCommand = requireArg(flag)
@@ -2901,6 +2908,11 @@ fun serviceUnlock(serviceId: String, publicKey: String? = null, secretKey: Strin
 fun serviceSetUnfreezeOnDemand(serviceId: String, enabled: Boolean, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
     return apiRequestPatch("/services/${pathSeg(serviceId)}", mapOf("unfreeze_on_demand" to enabled), pk, sk)
+}
+
+fun serviceSetShowFreezePage(serviceId: String, enabled: Boolean, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
+    val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
+    return apiRequestPatch("/services/${pathSeg(serviceId)}", mapOf("show_freeze_page" to enabled), pk, sk)
 }
 
 fun serviceRedeploy(serviceId: String, bootstrap: String? = null, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
@@ -3448,7 +3460,10 @@ Service options:
   --set-domains ID  Replace all custom domains (requires --domains)
   --unfreeze-on-demand  Enable auto-unfreeze on HTTP request (with --name)
   --set-unfreeze-on-demand ID true|false  Enable/disable auto-unfreeze on HTTP request
-  --show-freeze-page ID true|false  Enable/disable showing freeze page when frozen
+  --auto-unfreeze ID  Enable auto-unfreeze on HTTP request
+  --no-auto-unfreeze ID  Disable auto-unfreeze on HTTP request
+  --show-freeze-page ID  Show freeze page when frozen
+  --no-show-freeze-page ID  Return JSON error instead of freeze page when frozen
   --execute ID      Execute command in service
   --command CMD     Command to execute (with --execute)
   --dump-bootstrap ID   Dump bootstrap script

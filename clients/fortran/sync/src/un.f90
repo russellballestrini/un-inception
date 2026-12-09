@@ -1585,6 +1585,10 @@ contains
         write(*, '(A)') '  --remove-domain ID  Remove custom domains (with --domains)'
         write(*, '(A)') '  --set-domains ID    Replace all custom domains (with --domains)'
         write(*, '(A)') '  --domains D1,D2 Custom domains (with --name or domain actions)'
+        write(*, '(A)') '  --show-freeze-page ID     Show freeze page when frozen'
+        write(*, '(A)') '  --no-show-freeze-page ID  Hide freeze page when frozen'
+        write(*, '(A)') '  --auto-unfreeze ID        Enable auto-unfreeze on HTTP request'
+        write(*, '(A)') '  --no-auto-unfreeze ID     Disable auto-unfreeze on HTTP request'
         write(*, '(A)') '  --bootstrap CMD Bootstrap command (with --name or --redeploy)'
         write(*, '(A)') '  --bootstrap-file FILE  Upload FILE as bootstrap script'
         write(*, '(A)') '  --snapshot ID   Snapshot service (--snapshot-name N, --hot = live)'
@@ -2488,6 +2492,31 @@ contains
                     write(0, '(A)') 'Error: --set-unfreeze-on-demand requires service ID and true|false'
                     stop 1
                 end if
+            else if (trim(arg) == '--show-freeze-page' .or. trim(arg) == '--no-show-freeze-page' &
+                .or. trim(arg) == '--auto-unfreeze' .or. trim(arg) == '--no-auto-unfreeze') then
+                if (trim(arg) == '--show-freeze-page') then
+                    operation = 'set-show-freeze-page'
+                    op_arg = 'true'
+                else if (trim(arg) == '--no-show-freeze-page') then
+                    operation = 'set-show-freeze-page'
+                    op_arg = 'false'
+                else if (trim(arg) == '--auto-unfreeze') then
+                    operation = 'set-unfreeze-on-demand'
+                    op_arg = 'true'
+                else
+                    operation = 'set-unfreeze-on-demand'
+                    op_arg = 'false'
+                end if
+                if (i+1 > arg_count()) then
+                    write(0, '(A,A,A)') 'Error: ', trim(arg), ' requires a service ID'
+                    stop 1
+                end if
+                call get_arg(i+1, service_id)
+                i = i + 1
+                if (len_trim(service_id) == 0 .or. service_id(1:1) == '-') then
+                    write(0, '(A,A,A)') 'Error: ', trim(arg), ' requires a service ID'
+                    stop 1
+                end if
             else if (trim(arg) == '--add-domain' .or. trim(arg) == '--remove-domain' &
                 .or. trim(arg) == '--set-domains') then
                 if (trim(arg) == '--add-domain') then
@@ -2801,6 +2830,17 @@ contains
                 '--data-binary @-) || exit 1; ', &
                 'printf "\033[32m%s\033[0m\n" "Service unfreeze_on_demand set to $ENABLED: $UN_ID"'
             call run_cli(full_cmd)
+        else if (trim(operation) == 'set-show-freeze-page' .and. len_trim(service_id) > 0) then
+            write(full_cmd, '(30A)') &
+                'ENABLED="$UN_ARG"; ', &
+                'BODY="{\"show_freeze_page\":$ENABLED}"; ', &
+                'TS=$(date +%s); ', &
+                'SIG=$(printf %s "$TS:PATCH:/services/$UN_ID:$BODY" | sh -c "$UNSB_HMAC"); ', &
+                'R=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X PATCH "$UN_API/services/$UN_ID" ', &
+                '-H "Content-Type: application/json" ', &
+                '--data-binary @-) || exit 1; ', &
+                'printf "\033[32m%s\033[0m\n" "Service show_freeze_page set to $ENABLED: $UN_ID"'
+            call run_cli(full_cmd)
         else if ((trim(operation) == 'add-domain' .or. trim(operation) == 'remove-domain' &
             .or. trim(operation) == 'set-domains') .and. len_trim(service_id) > 0) then
             if (trim(operation) == 'add-domain') then
@@ -2964,7 +3004,8 @@ contains
         else
             write(0, '(A)') 'Error: Use --list, --info, --logs, --tail, --freeze, --unfreeze, --destroy, ' // &
                 '--lock, --unlock, --redeploy, --resize, --execute, --snapshot, ' // &
-                '--add-domain, --remove-domain, --set-domains, ', &
+                '--add-domain, --remove-domain, --set-domains, ' // &
+                '--show-freeze-page, --no-show-freeze-page, --auto-unfreeze, --no-auto-unfreeze, ' // &
                 '--set-unfreeze-on-demand, --dump-bootstrap, --name, or env'
             stop 1
         end if

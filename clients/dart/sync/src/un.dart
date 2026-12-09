@@ -2955,11 +2955,37 @@ Args parseArgs(List<String> argv) {
           exit(1);
         }
         break;
-      case '--show-freeze-page':
-        args.serviceShowFreezePage = requireArg(flag);
+      case '--auto-unfreeze':
+        if (i + 1 >= argv.length || argv[i + 1].isEmpty || argv[i + 1].startsWith('-')) {
+          stderr.writeln('${red}Error: --auto-unfreeze requires a service ID$reset');
+          exit(1);
+        }
+        args.serviceUnfreezeOnDemand = argv[++i];
+        args.serviceUnfreezeOnDemandEnabled = true;
         break;
-      case '--show-freeze-page-enabled':
-        args.serviceShowFreezePageEnabled = requireArg(flag).toLowerCase() == 'true';
+      case '--no-auto-unfreeze':
+        if (i + 1 >= argv.length || argv[i + 1].isEmpty || argv[i + 1].startsWith('-')) {
+          stderr.writeln('${red}Error: --no-auto-unfreeze requires a service ID$reset');
+          exit(1);
+        }
+        args.serviceUnfreezeOnDemand = argv[++i];
+        args.serviceUnfreezeOnDemandEnabled = false;
+        break;
+      case '--show-freeze-page':
+        if (i + 1 >= argv.length || argv[i + 1].isEmpty || argv[i + 1].startsWith('-')) {
+          stderr.writeln('${red}Error: --show-freeze-page requires a service ID$reset');
+          exit(1);
+        }
+        args.serviceShowFreezePage = argv[++i];
+        args.serviceShowFreezePageEnabled = true;
+        break;
+      case '--no-show-freeze-page':
+        if (i + 1 >= argv.length || argv[i + 1].isEmpty || argv[i + 1].startsWith('-')) {
+          stderr.writeln('${red}Error: --no-show-freeze-page requires a service ID$reset');
+          exit(1);
+        }
+        args.serviceShowFreezePage = argv[++i];
+        args.serviceShowFreezePageEnabled = false;
         break;
       case '--buy-credit':
         args.keyBuyCredit = true;
@@ -3208,9 +3234,11 @@ Service options:
   --freeze ID       Freeze service
   --unfreeze ID     Unfreeze service
   --set-unfreeze-on-demand ID true|false  Set unfreeze-on-demand for service
+  --auto-unfreeze ID        Enable auto-unfreeze on HTTP request
+  --no-auto-unfreeze ID     Disable auto-unfreeze
+  --show-freeze-page ID     Show freeze page when frozen (default)
+  --no-show-freeze-page ID  Return JSON error when frozen
   --unfreeze-on-demand      Enable unfreeze-on-demand when creating service (alias: --with-unfreeze-on-demand)
-  --show-freeze-page ID   Set show-freeze-page for service
-  --show-freeze-page-enabled BOOL   Enable/disable (default: true)
   --destroy ID      Destroy service
   --resize ID       Resize service (requires -v/--vcpu N)
   --add-domain ID   Add custom domains (requires --domains)

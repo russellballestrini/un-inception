@@ -1867,8 +1867,46 @@ Args ParseArgs(string[] args)
                 Environment.Exit(1);
             }
         }
-        else if (arg == "--show-freeze-page") result.ServiceShowFreezePage = RequireArg(args, ref i, arg);
-        else if (arg == "--show-freeze-page-enabled") result.ServiceShowFreezePageEnabled = RequireArg(args, ref i, arg).ToLower() == "true";
+        else if (arg == "--auto-unfreeze")
+        {
+            if (i + 1 >= args.Length || string.IsNullOrEmpty(args[i + 1]) || args[i + 1].StartsWith("-"))
+            {
+                Console.Error.WriteLine($"{RED}Error: --auto-unfreeze requires a service ID{RESET}");
+                Environment.Exit(1);
+            }
+            result.ServiceUnfreezeOnDemand = args[++i];
+            result.ServiceUnfreezeOnDemandEnabled = true;
+        }
+        else if (arg == "--no-auto-unfreeze")
+        {
+            if (i + 1 >= args.Length || string.IsNullOrEmpty(args[i + 1]) || args[i + 1].StartsWith("-"))
+            {
+                Console.Error.WriteLine($"{RED}Error: --no-auto-unfreeze requires a service ID{RESET}");
+                Environment.Exit(1);
+            }
+            result.ServiceUnfreezeOnDemand = args[++i];
+            result.ServiceUnfreezeOnDemandEnabled = false;
+        }
+        else if (arg == "--show-freeze-page")
+        {
+            if (i + 1 >= args.Length || string.IsNullOrEmpty(args[i + 1]) || args[i + 1].StartsWith("-"))
+            {
+                Console.Error.WriteLine($"{RED}Error: --show-freeze-page requires a service ID{RESET}");
+                Environment.Exit(1);
+            }
+            result.ServiceShowFreezePage = args[++i];
+            result.ServiceShowFreezePageEnabled = true;
+        }
+        else if (arg == "--no-show-freeze-page")
+        {
+            if (i + 1 >= args.Length || string.IsNullOrEmpty(args[i + 1]) || args[i + 1].StartsWith("-"))
+            {
+                Console.Error.WriteLine($"{RED}Error: --no-show-freeze-page requires a service ID{RESET}");
+                Environment.Exit(1);
+            }
+            result.ServiceShowFreezePage = args[++i];
+            result.ServiceShowFreezePageEnabled = false;
+        }
         else if (arg == "--buy-credit") result.KeyBuyCredit = true;
         else if (arg == "--rotate") result.KeyRotate = true;
         else if (arg == "--otp") result.KeyOtp = RequireArg(args, ref i, arg);
@@ -2337,9 +2375,11 @@ Service options:
   --redeploy ID     Re-run bootstrap
   --snapshot ID     Create snapshot from service
   --set-unfreeze-on-demand ID true|false  Set unfreeze-on-demand for service
+  --auto-unfreeze ID        Enable auto-unfreeze on HTTP request
+  --no-auto-unfreeze ID     Disable auto-unfreeze
+  --show-freeze-page ID     Show freeze page when frozen (default)
+  --no-show-freeze-page ID  Return JSON error when frozen
   --unfreeze-on-demand      Enable unfreeze-on-demand when creating service (alias: --with-unfreeze-on-demand)
-  --show-freeze-page ID   Set show-freeze-page for service
-  --show-freeze-page-enabled BOOL   Enable/disable (default: true)
   --destroy ID      Destroy service
   --execute ID      Execute command in service
   --command CMD     Command to execute (with --execute)

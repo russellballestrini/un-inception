@@ -1519,6 +1519,14 @@ def serviceSetUnfreezeOnDemand(String serviceId, boolean enabled, Map options = 
 }
 
 /**
+ * Set show freeze page for a service.
+ */
+def serviceSetShowFreezePage(String serviceId, boolean enabled, Map options = [:]) {
+    def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
+    return apiRequestPatch("/services/${pathId(serviceId, 'service ID')}", [show_freeze_page: enabled], publicKey, secretKey)
+}
+
+/**
  * Redeploy a service.
  */
 def serviceRedeploy(String serviceId, String bootstrap = null, Map options = [:]) {
@@ -2514,6 +2522,8 @@ class Args {
     String serviceResize = null
     String serviceSetUnfreezeOnDemand = null
     String serviceUnfreezeOnDemandValue = null
+    String serviceSetShowFreezePage = null
+    Boolean serviceShowFreezePageValue = null
     Boolean serviceUnfreezeOnDemand = false
     String serviceSnapshot = null
     String serviceRestore = null
@@ -3525,6 +3535,13 @@ def cmdService(args) {
         return
     }
 
+    if (args.serviceSetShowFreezePage != null) {
+        boolean enabled = args.serviceShowFreezePageValue != null ? args.serviceShowFreezePageValue : true
+        apiRequestPatch("/services/${pathId(args.serviceSetShowFreezePage, 'service ID')}", [show_freeze_page: enabled], publicKey, secretKey)
+        println("${GREEN}Service show_freeze_page set to ${enabled}: ${args.serviceSetShowFreezePage}${RESET}")
+        return
+    }
+
     if (args.serviceExecute) {
         def output = apiRequest("/services/${pathId(args.serviceExecute, 'service ID')}/execute", 'POST',
             [command: args.serviceCommand], publicKey, secretKey)
@@ -3971,6 +3988,29 @@ def parseArgs(argv) {
                 args.serviceSetUnfreezeOnDemand = argv[++i]
                 args.serviceUnfreezeOnDemandValue = argv[++i]
                 break
+            case '--show-freeze-page':
+            case '--no-show-freeze-page':
+            case '--auto-unfreeze':
+            case '--no-auto-unfreeze':
+                if (i + 1 >= argv.size() || !argv[i + 1]) {
+                    System.err.println("${RED}Error: ${curFlag} requires a service ID${RESET}")
+                    System.exit(1)
+                }
+                def svcId = argv[++i]
+                if (curFlag == '--show-freeze-page') {
+                    args.serviceSetShowFreezePage = svcId
+                    args.serviceShowFreezePageValue = true
+                } else if (curFlag == '--no-show-freeze-page') {
+                    args.serviceSetShowFreezePage = svcId
+                    args.serviceShowFreezePageValue = false
+                } else if (curFlag == '--auto-unfreeze') {
+                    args.serviceSetUnfreezeOnDemand = svcId
+                    args.serviceUnfreezeOnDemandValue = 'true'
+                } else {
+                    args.serviceSetUnfreezeOnDemand = svcId
+                    args.serviceUnfreezeOnDemandValue = 'false'
+                }
+                break
             case '--execute':
                 args.serviceExecute = requireArg(curFlag)
                 break
@@ -4081,6 +4121,13 @@ Service options:
                       Enable auto-unfreeze on HTTP request (with --name)
   --set-unfreeze-on-demand ID true|false
                       Set unfreeze_on_demand for service
+  --show-freeze-page ID
+                      Show freeze page when service is frozen
+  --no-show-freeze-page ID
+                      Hide freeze page when service is frozen
+  --auto-unfreeze ID  Enable auto-unfreeze on HTTP request
+  --no-auto-unfreeze ID
+                      Disable auto-unfreeze on HTTP request
   --execute ID        Execute command in service
   --command CMD       Command to execute (with --execute)
   --dump-bootstrap ID Dump bootstrap script

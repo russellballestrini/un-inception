@@ -2805,8 +2805,46 @@ class Un
                     Environment.Exit(1);
                 }
             }
-            else if (arg == "--show-freeze-page") result.ServiceShowFreezePage = RequireArg(args, ref i, arg);
-            else if (arg == "--show-freeze-page-enabled") result.ServiceShowFreezePageEnabled = RequireArg(args, ref i, arg).ToLower() == "true";
+            else if (arg == "--auto-unfreeze")
+            {
+                if (i + 1 >= args.Length || string.IsNullOrEmpty(args[i + 1]) || args[i + 1].StartsWith("-"))
+                {
+                    Console.Error.WriteLine($"{RED}Error: --auto-unfreeze requires a service ID{RESET}");
+                    Environment.Exit(1);
+                }
+                result.ServiceUnfreezeOnDemand = args[++i];
+                result.ServiceUnfreezeOnDemandEnabled = true;
+            }
+            else if (arg == "--no-auto-unfreeze")
+            {
+                if (i + 1 >= args.Length || string.IsNullOrEmpty(args[i + 1]) || args[i + 1].StartsWith("-"))
+                {
+                    Console.Error.WriteLine($"{RED}Error: --no-auto-unfreeze requires a service ID{RESET}");
+                    Environment.Exit(1);
+                }
+                result.ServiceUnfreezeOnDemand = args[++i];
+                result.ServiceUnfreezeOnDemandEnabled = false;
+            }
+            else if (arg == "--show-freeze-page")
+            {
+                if (i + 1 >= args.Length || string.IsNullOrEmpty(args[i + 1]) || args[i + 1].StartsWith("-"))
+                {
+                    Console.Error.WriteLine($"{RED}Error: --show-freeze-page requires a service ID{RESET}");
+                    Environment.Exit(1);
+                }
+                result.ServiceShowFreezePage = args[++i];
+                result.ServiceShowFreezePageEnabled = true;
+            }
+            else if (arg == "--no-show-freeze-page")
+            {
+                if (i + 1 >= args.Length || string.IsNullOrEmpty(args[i + 1]) || args[i + 1].StartsWith("-"))
+                {
+                    Console.Error.WriteLine($"{RED}Error: --no-show-freeze-page requires a service ID{RESET}");
+                    Environment.Exit(1);
+                }
+                result.ServiceShowFreezePage = args[++i];
+                result.ServiceShowFreezePageEnabled = false;
+            }
             else if (arg == "--redeploy") result.ServiceRedeploy = RequireArg(args, ref i, arg);
             else if (arg == "--buy-credit") result.KeyBuyCredit = true;
             else if (arg == "--rotate") result.KeyRotate = true;
@@ -3308,8 +3346,10 @@ Service options:
   --freeze ID       Freeze service
   --unfreeze ID     Unfreeze service
   --set-unfreeze-on-demand ID true|false  Set unfreeze-on-demand for service
-  --show-freeze-page ID   Set show-freeze-page for service
-  --show-freeze-page-enabled BOOL   Enable/disable (default: true)
+  --auto-unfreeze ID        Enable auto-unfreeze on HTTP request
+  --no-auto-unfreeze ID     Disable auto-unfreeze
+  --show-freeze-page ID     Show freeze page when frozen (default)
+  --no-show-freeze-page ID  Return JSON error when frozen
   --unfreeze-on-demand      Enable unfreeze-on-demand when creating service (alias: --with-unfreeze-on-demand)
   --destroy ID      Destroy service
   --resize ID       Resize service (requires --vcpu N)
@@ -3888,6 +3928,14 @@ public static class Unsandbox
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["unfreeze_on_demand"] = enabled };
+        try { ApiCall($"/services/{Un.Seg(serviceId)}", "PATCH", payload, pk, sk); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static bool ServiceSetShowFreezePage(string serviceId, bool enabled, string publicKey = null, string secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object> { ["show_freeze_page"] = enabled };
         try { ApiCall($"/services/{Un.Seg(serviceId)}", "PATCH", payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }

@@ -972,6 +972,21 @@ service_set_unfreeze_on_demand() {
     api_request "PATCH" "/services/$service_id" "{\"unfreeze_on_demand\":$enabled}"
 }
 
+service_set_show_freeze_page() {
+    local service_id="$1"
+    _valid_id "$service_id" || return 1
+    local enabled="$2"
+    # Spliced into JSON unquoted: only a literal boolean may pass.
+    case "$enabled" in
+        true|false) ;;
+        *)
+            set_error "Invalid show_freeze_page value: $enabled"
+            echo "Error: show_freeze_page must be true or false" >&2
+            return 1 ;;
+    esac
+    api_request "PATCH" "/services/$service_id" "{\"show_freeze_page\":$enabled}"
+}
+
 service_redeploy() {
     local service_id="$1"
     _valid_id "$service_id" || return 1
@@ -2271,6 +2286,7 @@ cmd_service() {
     local svc_unfreeze=""
     local uod_enabled=""
     local uod_lower=""
+    local sfp_enabled=""
     local exec_cmd=""
     local dump_bootstrap_file=""
     local dump_file=""
@@ -2385,6 +2401,34 @@ cmd_service() {
                         ;;
                 esac
                 shift 2
+                ;;
+            --show-freeze-page)
+                if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+                    echo -e "${RED}Error: --show-freeze-page requires a service ID${RESET}" >&2
+                    exit 1
+                fi
+                action="set-show-freeze-page"; target="$2"; sfp_enabled="true"; shift
+                ;;
+            --no-show-freeze-page)
+                if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+                    echo -e "${RED}Error: --no-show-freeze-page requires a service ID${RESET}" >&2
+                    exit 1
+                fi
+                action="set-show-freeze-page"; target="$2"; sfp_enabled="false"; shift
+                ;;
+            --auto-unfreeze)
+                if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+                    echo -e "${RED}Error: --auto-unfreeze requires a service ID${RESET}" >&2
+                    exit 1
+                fi
+                action="set-unfreeze-on-demand"; target="$2"; uod_enabled="true"; shift
+                ;;
+            --no-auto-unfreeze)
+                if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+                    echo -e "${RED}Error: --no-auto-unfreeze requires a service ID${RESET}" >&2
+                    exit 1
+                fi
+                action="set-unfreeze-on-demand"; target="$2"; uod_enabled="false"; shift
                 ;;
             --name) name="$2"; shift ;;
             --ports) ports="$2"; shift ;;
@@ -2623,6 +2667,10 @@ cmd_service() {
             service_set_unfreeze_on_demand "$target" "$uod_enabled" >/dev/null || exit 1
             echo -e "${GREEN}Service unfreeze_on_demand set to $uod_enabled: $target${RESET}"
             ;;
+        set-show-freeze-page)
+            service_set_show_freeze_page "$target" "$sfp_enabled" >/dev/null || exit 1
+            echo -e "${GREEN}Service show_freeze_page set to $sfp_enabled: $target${RESET}"
+            ;;
         snapshot)
             local result
             result=$(snapshot_service "$target" "$snapshot_name" "$hot") || exit 1
@@ -2642,7 +2690,7 @@ cmd_service() {
                 echo -e "${GREEN}Service created${RESET}"
                 echo "$result" | jq -r '"ID: \(.service_id // .id)\nName: \(.name)"'
             else
-                echo "Usage: bash un.sh service --list|--info ID|--destroy ID|--add-domain ID --domains D|--remove-domain ID --domains D|--set-domains ID --domains D|--logs ID|--tail ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--redeploy ID|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--name NAME [--unfreeze-on-demand]" >&2
+                echo "Usage: bash un.sh service --list|--info ID|--destroy ID|--add-domain ID --domains D|--remove-domain ID --domains D|--set-domains ID --domains D|--logs ID|--tail ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--redeploy ID|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--show-freeze-page ID|--no-show-freeze-page ID|--auto-unfreeze ID|--no-auto-unfreeze ID|--name NAME [--unfreeze-on-demand]" >&2
                 exit 1
             fi
             ;;
@@ -2903,6 +2951,11 @@ Service options:
   --dump-file FILE            Output file path for --dump-bootstrap
   --redeploy ID Re-run bootstrap (supports -f, --bootstrap)
   --resize ID   Resize service (requires -v/--vcpu N, 1-8)
+  --show-freeze-page ID     Show freeze page when service is frozen
+  --no-show-freeze-page ID  Hide freeze page when service is frozen
+  --auto-unfreeze ID        Enable auto-unfreeze on HTTP request
+  --no-auto-unfreeze ID     Disable auto-unfreeze on HTTP request
+  --set-unfreeze-on-demand ID true|false  Set unfreeze_on_demand for service
   --name NAME   Create service with name
   --ports PORTS Service ports (comma-separated)
   --type TYPE   Service type (e.g. minecraft, mumble)

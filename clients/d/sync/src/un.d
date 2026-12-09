@@ -2073,7 +2073,7 @@ void cmdSession(bool list, string kill, string shell, string network, int vcpu, 
     writeln(execCurl(cmd));
 }
 
-void cmdService(string name, string ports, string bootstrap, string bootstrapFile, string type, bool list, string info, string logs, string tail, string sleep, string wake, string destroy, string resize, int resizeVcpu, string execute, string command, string dumpBootstrap, string dumpFile, string unfreezeOnDemand, bool unfreezeOnDemandEnabled, bool createUnfreezeOnDemand, string network, int vcpu, string[] inputFiles, string[] svcEnvs, string svcEnvFile, string envAction, string envTarget, string publicKey, string secretKey, string domains = "", string snapshot = "", string snapshotName = "", bool hot = false, string redeploy = "", string lock = "", string unlock = "", string[] inputFilesPath = null, string addDomain = "", string removeDomain = "", string setDomains = "", bool domainsSpecified = false) {
+void cmdService(string name, string ports, string bootstrap, string bootstrapFile, string type, bool list, string info, string logs, string tail, string sleep, string wake, string destroy, string resize, int resizeVcpu, string execute, string command, string dumpBootstrap, string dumpFile, string unfreezeOnDemand, bool unfreezeOnDemandEnabled, bool createUnfreezeOnDemand, string network, int vcpu, string[] inputFiles, string[] svcEnvs, string svcEnvFile, string envAction, string envTarget, string publicKey, string secretKey, string domains = "", string snapshot = "", string snapshotName = "", bool hot = false, string redeploy = "", string lock = "", string unlock = "", string[] inputFilesPath = null, string addDomain = "", string removeDomain = "", string setDomains = "", bool domainsSpecified = false, string showFreezePage = "", bool showFreezePageEnabled = true) {
     // Handle env subcommand
     if (!envAction.empty) {
         cmdServiceEnv(envAction, envTarget, svcEnvs, svcEnvFile, publicKey, secretKey);
@@ -2171,6 +2171,17 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
         execCurl(cmd);
         string status = unfreezeOnDemandEnabled ? "enabled" : "disabled";
         writefln("%sUnfreeze-on-demand %s for service: %s%s", GREEN, status, unfreezeOnDemand, RESET);
+        return;
+    }
+
+    if (!showFreezePage.empty) {
+        string json = format(`{"show_freeze_page":%s}`, showFreezePageEnabled ? "true" : "false");
+        string path = format("/services/%s", pathId(showFreezePage));
+        string authHeaders = buildAuthHeaders("PATCH", path, json, publicKey, secretKey);
+        string cmd = format(`curl -s -X PATCH %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(json));
+        execCurl(cmd);
+        string status = showFreezePageEnabled ? "enabled" : "disabled";
+        writefln("%sShow-freeze-page %s for service: %s%s", GREEN, status, showFreezePage, RESET);
         return;
     }
 
@@ -3319,6 +3330,8 @@ int main(string[] args) {
         string snapshot, snapshotName, redeploy;
         string lock, unlock;
         string addDomain, removeDomain, setDomains;
+        string showFreezePage;
+        bool showFreezePageEnabled = true;
         bool hot = false;
 
         // Check for env subcommand
@@ -3357,6 +3370,10 @@ int main(string[] args) {
                 writeln("  --destroy ID                   Destroy a service");
                 writeln("  --resize ID                    Resize service (requires -v/--vcpu)");
                 writeln("  --set-unfreeze-on-demand ID true|false  Set auto-unfreeze on HTTP request");
+                writeln("  --auto-unfreeze ID             Enable auto-unfreeze on HTTP request");
+                writeln("  --no-auto-unfreeze ID          Disable auto-unfreeze");
+                writeln("  --show-freeze-page ID          Show freeze page when frozen (default)");
+                writeln("  --no-show-freeze-page ID       Return JSON error when frozen");
                 writeln("  --execute ID --command CMD     Execute command in service");
                 writeln("  --redeploy ID                  Re-run bootstrap script");
                 writeln("  --snapshot ID                  Create snapshot of service");
@@ -3456,6 +3473,38 @@ int main(string[] args) {
                     return 1;
                 }
             }
+            else if (args[i] == "--auto-unfreeze") {
+                if (i + 1 >= args.length || args[i + 1].empty || args[i + 1].startsWith("-")) {
+                    stderr.writefln("%sError: --auto-unfreeze requires a service ID%s", RED, RESET);
+                    return 1;
+                }
+                unfreezeOnDemand = pathId(args[++i]);
+                unfreezeOnDemandEnabled = true;
+            }
+            else if (args[i] == "--no-auto-unfreeze") {
+                if (i + 1 >= args.length || args[i + 1].empty || args[i + 1].startsWith("-")) {
+                    stderr.writefln("%sError: --no-auto-unfreeze requires a service ID%s", RED, RESET);
+                    return 1;
+                }
+                unfreezeOnDemand = pathId(args[++i]);
+                unfreezeOnDemandEnabled = false;
+            }
+            else if (args[i] == "--show-freeze-page") {
+                if (i + 1 >= args.length || args[i + 1].empty || args[i + 1].startsWith("-")) {
+                    stderr.writefln("%sError: --show-freeze-page requires a service ID%s", RED, RESET);
+                    return 1;
+                }
+                showFreezePage = pathId(args[++i]);
+                showFreezePageEnabled = true;
+            }
+            else if (args[i] == "--no-show-freeze-page") {
+                if (i + 1 >= args.length || args[i + 1].empty || args[i + 1].startsWith("-")) {
+                    stderr.writefln("%sError: --no-show-freeze-page requires a service ID%s", RED, RESET);
+                    return 1;
+                }
+                showFreezePage = pathId(args[++i]);
+                showFreezePageEnabled = false;
+            }
             else if ((args[i] == "-n" || args[i] == "--network") && i+1 < args.length) network = args[++i];
             else if (args[i] == "-v" || args[i] == "--vcpu") {
                 vcpu = parseVcpuCli(args[i], args, i);
@@ -3481,7 +3530,7 @@ int main(string[] args) {
             else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
         }
 
-        cmdService(name, ports, bootstrap, bootstrapFile, type, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, unfreezeOnDemand, unfreezeOnDemandEnabled, createUnfreezeOnDemand, network, vcpu, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains, snapshot, snapshotName, hot, redeploy, lock, unlock, inputFilesPath, addDomain, removeDomain, setDomains, domainsSpecified);
+        cmdService(name, ports, bootstrap, bootstrapFile, type, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, unfreezeOnDemand, unfreezeOnDemandEnabled, createUnfreezeOnDemand, network, vcpu, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains, snapshot, snapshotName, hot, redeploy, lock, unlock, inputFilesPath, addDomain, removeDomain, setDomains, domainsSpecified, showFreezePage, showFreezePageEnabled);
         return 0;
     }
 

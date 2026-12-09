@@ -15587,11 +15587,23 @@ int main(int argc, char *argv[]) {
                 do_set_domains = 1;
                 i++;
                 service_id = argv[i];
-            } else if (strcmp(argv[i], "--auto-unfreeze") == 0 && i + 1 < argc) {
+            } else if (strcmp(argv[i], "--auto-unfreeze") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: --auto-unfreeze requires a service ID\n");
+                    cli_free_input_files(service_input_files, &service_input_file_count);
+                    free(service_env_content);
+                    return 1;
+                }
                 do_auto_unfreeze = 1;
                 i++;
                 service_id = argv[i];
-            } else if (strcmp(argv[i], "--no-auto-unfreeze") == 0 && i + 1 < argc) {
+            } else if (strcmp(argv[i], "--no-auto-unfreeze") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: --no-auto-unfreeze requires a service ID\n");
+                    cli_free_input_files(service_input_files, &service_input_file_count);
+                    free(service_env_content);
+                    return 1;
+                }
                 do_no_auto_unfreeze = 1;
                 i++;
                 service_id = argv[i];
@@ -15613,11 +15625,23 @@ int main(int argc, char *argv[]) {
                     free(service_env_content);
                     return 1;
                 }
-            } else if (strcmp(argv[i], "--show-freeze-page") == 0 && i + 1 < argc) {
+            } else if (strcmp(argv[i], "--show-freeze-page") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: --show-freeze-page requires a service ID\n");
+                    cli_free_input_files(service_input_files, &service_input_file_count);
+                    free(service_env_content);
+                    return 1;
+                }
                 do_show_freeze_page = 1;
                 i++;
                 service_id = argv[i];
-            } else if (strcmp(argv[i], "--no-show-freeze-page") == 0 && i + 1 < argc) {
+            } else if (strcmp(argv[i], "--no-show-freeze-page") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: --no-show-freeze-page requires a service ID\n");
+                    cli_free_input_files(service_input_files, &service_input_file_count);
+                    free(service_env_content);
+                    return 1;
+                }
                 do_no_show_freeze_page = 1;
                 i++;
                 service_id = argv[i];

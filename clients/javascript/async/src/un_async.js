@@ -2822,6 +2822,14 @@ SERVICE COMMANDS:
   node un_async.js service --unfreeze <id>     Resume service
   node un_async.js service --set-unfreeze-on-demand <id> <true|false>
                                                Set auto-unfreeze on HTTP request
+  node un_async.js service --auto-unfreeze <id>
+                                               Enable auto-unfreeze on HTTP request
+  node un_async.js service --no-auto-unfreeze <id>
+                                               Disable auto-unfreeze on HTTP request
+  node un_async.js service --show-freeze-page <id>
+                                               Show freeze page when frozen
+  node un_async.js service --no-show-freeze-page <id>
+                                               Return JSON error when frozen
   node un_async.js service --destroy <id>      Delete service
   node un_async.js service --lock <id>         Prevent deletion
   node un_async.js service --unlock <id>       Allow deletion
@@ -2958,6 +2966,10 @@ function parseArgs(args) {
     unfreezeOnDemand: false,
     setUnfreezeOnDemand: null,
     setUnfreezeOnDemandVal: null,
+    autoUnfreeze: null,
+    noAutoUnfreeze: null,
+    showFreezePage: null,
+    noShowFreezePage: null,
     envFile: null,
     info: null,
     logs: null,
@@ -3138,6 +3150,18 @@ function parseArgs(args) {
         process.exit(2);
       }
       i += 3;
+    } else if (arg === '--auto-unfreeze') {
+      result.autoUnfreeze = requireArg(args, i++, arg);
+      i++;
+    } else if (arg === '--no-auto-unfreeze') {
+      result.noAutoUnfreeze = requireArg(args, i++, arg);
+      i++;
+    } else if (arg === '--show-freeze-page') {
+      result.showFreezePage = requireArg(args, i++, arg);
+      i++;
+    } else if (arg === '--no-show-freeze-page') {
+      result.noShowFreezePage = requireArg(args, i++, arg);
+      i++;
     } else if (arg === '--boost') {
       result.boost = requireArg(args, i++, arg);
       i++;
@@ -3611,6 +3635,34 @@ async function handleService(opts) {
   if (opts.setUnfreezeOnDemand) {
     await setUnfreezeOnDemand(opts.setUnfreezeOnDemand, opts.setUnfreezeOnDemandVal, pk, sk);
     console.log(`Service ${opts.setUnfreezeOnDemand} unfreeze_on_demand set to ${opts.setUnfreezeOnDemandVal}.`);
+    return;
+  }
+
+  // Enable auto-unfreeze
+  if (opts.autoUnfreeze) {
+    await setUnfreezeOnDemand(opts.autoUnfreeze, true, pk, sk);
+    console.log(`Service ${opts.autoUnfreeze} auto-unfreeze enabled.`);
+    return;
+  }
+
+  // Disable auto-unfreeze
+  if (opts.noAutoUnfreeze) {
+    await setUnfreezeOnDemand(opts.noAutoUnfreeze, false, pk, sk);
+    console.log(`Service ${opts.noAutoUnfreeze} auto-unfreeze disabled.`);
+    return;
+  }
+
+  // Enable show-freeze-page
+  if (opts.showFreezePage) {
+    await setShowFreezePage(opts.showFreezePage, true, pk, sk);
+    console.log(`Service ${opts.showFreezePage} show_freeze_page enabled.`);
+    return;
+  }
+
+  // Disable show-freeze-page
+  if (opts.noShowFreezePage) {
+    await setShowFreezePage(opts.noShowFreezePage, false, pk, sk);
+    console.log(`Service ${opts.noShowFreezePage} show_freeze_page disabled.`);
     return;
   }
 

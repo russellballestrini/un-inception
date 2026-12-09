@@ -608,6 +608,19 @@ defmodule Un do
   end
 
   @doc """
+  Set show-freeze-page for a service.
+  """
+  @spec service_set_show_freeze_page(String.t(), boolean(), keyword()) :: boolean()
+  def service_set_show_freeze_page(service_id, enabled, opts \\ []) do
+    unless is_boolean(enabled),
+      do: raise(ArgumentError, "invalid enabled #{inspect(enabled)} (expected true or false)")
+
+    json = "{\"show_freeze_page\":#{if enabled, do: "true", else: "false"}}"
+    response = api_patch("/services/#{validate_resource_id!(service_id)}", json, opts)
+    not String.contains?(response, "\"error\"")
+  end
+
+  @doc """
   Redeploy a service with optional new bootstrap.
   """
   @spec service_redeploy(String.t(), String.t() | nil, keyword()) :: boolean()
@@ -1815,6 +1828,7 @@ defmodule Un do
     IO.puts("Service options: --list, --info ID, --logs ID, --tail ID, --name, --ports, --domains, --bootstrap, --dump-bootstrap ID [FILE], --dump-file FILE, -e KEY=VALUE, --env-file FILE")
     IO.puts("                --add-domain ID --domains DOMAINS, --remove-domain ID --domains DOMAINS, --set-domains ID --domains DOMAINS")
     IO.puts("                --unfreeze-on-demand, --set-unfreeze-on-demand ID true|false")
+    IO.puts("                --show-freeze-page ID, --no-show-freeze-page ID, --auto-unfreeze ID, --no-auto-unfreeze ID")
     IO.puts("Service env commands: status, set, export, delete")
     IO.puts("Snapshot options: --list, --info ID, --delete ID, --restore ID, --lock ID, --unlock ID, --clone ID --type TYPE")
     IO.puts("Image options: --list, --info ID, --delete ID, --lock ID, --unlock ID,")
@@ -2395,6 +2409,50 @@ defmodule Un do
 
   defp service_command(["--set-unfreeze-on-demand" | _]) do
     IO.puts(:stderr, "#{@red}Error: --set-unfreeze-on-demand requires service ID and true|false#{@reset}")
+    System.halt(1)
+  end
+
+  defp service_command(["--show-freeze-page", <<first, _::binary>> = service_id | _]) when first != ?- do
+    api_key = get_api_key()
+    curl_patch(api_key, "/services/#{cli_resource_id(service_id)}", "{\"show_freeze_page\":true}")
+    IO.puts("#{@green}Service show_freeze_page set to true: #{service_id}#{@reset}")
+  end
+
+  defp service_command(["--show-freeze-page" | _]) do
+    IO.puts(:stderr, "#{@red}Error: --show-freeze-page requires a service ID#{@reset}")
+    System.halt(1)
+  end
+
+  defp service_command(["--no-show-freeze-page", <<first, _::binary>> = service_id | _]) when first != ?- do
+    api_key = get_api_key()
+    curl_patch(api_key, "/services/#{cli_resource_id(service_id)}", "{\"show_freeze_page\":false}")
+    IO.puts("#{@green}Service show_freeze_page set to false: #{service_id}#{@reset}")
+  end
+
+  defp service_command(["--no-show-freeze-page" | _]) do
+    IO.puts(:stderr, "#{@red}Error: --no-show-freeze-page requires a service ID#{@reset}")
+    System.halt(1)
+  end
+
+  defp service_command(["--auto-unfreeze", <<first, _::binary>> = service_id | _]) when first != ?- do
+    api_key = get_api_key()
+    curl_patch(api_key, "/services/#{cli_resource_id(service_id)}", "{\"unfreeze_on_demand\":true}")
+    IO.puts("#{@green}Service unfreeze_on_demand set to true: #{service_id}#{@reset}")
+  end
+
+  defp service_command(["--auto-unfreeze" | _]) do
+    IO.puts(:stderr, "#{@red}Error: --auto-unfreeze requires a service ID#{@reset}")
+    System.halt(1)
+  end
+
+  defp service_command(["--no-auto-unfreeze", <<first, _::binary>> = service_id | _]) when first != ?- do
+    api_key = get_api_key()
+    curl_patch(api_key, "/services/#{cli_resource_id(service_id)}", "{\"unfreeze_on_demand\":false}")
+    IO.puts("#{@green}Service unfreeze_on_demand set to false: #{service_id}#{@reset}")
+  end
+
+  defp service_command(["--no-auto-unfreeze" | _]) do
+    IO.puts(:stderr, "#{@red}Error: --no-auto-unfreeze requires a service ID#{@reset}")
     System.halt(1)
   end
 

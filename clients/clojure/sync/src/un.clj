@@ -792,6 +792,12 @@
     (curl-patch api-key (str "/services/" (validate-resource-id! service-id)) json)
     (println (str green "Service unfreeze_on_demand set to " (if enabled "true" "false") reset))))
 
+(defn set-show-freeze-page [service-id enabled]
+  (let [api-key (get-api-key)
+        json (str "{\"show_freeze_page\":" (if enabled "true" "false") "}")]
+    (curl-patch api-key (str "/services/" (validate-resource-id! service-id)) json)
+    (println (str green "Service show_freeze_page set to " (if enabled "true" "false") reset))))
+
 (def max-env-content-size 65536)
 
 (defn read-env-file [path]
@@ -1284,6 +1290,14 @@
                     (println (str green "Service resized to " vcpu " vCPU, " ram " GB RAM" reset)))))
       :set-unfreeze-on-demand (when sid
                                 (set-unfreeze-on-demand sid unfreeze-on-demand))
+      :show-freeze-page (when sid
+                          (set-show-freeze-page sid true))
+      :no-show-freeze-page (when sid
+                             (set-show-freeze-page sid false))
+      :auto-unfreeze (when sid
+                       (set-unfreeze-on-demand sid true))
+      :no-auto-unfreeze (when sid
+                          (set-unfreeze-on-demand sid false))
       :add-domain (if (nil? @service-custom-domains)
                     (do
                       (binding [*out* *err*]
@@ -2462,7 +2476,7 @@
                        (println "  --os OS        Target OS: linux (default) or freebsd (execute, session, service)")
                        (println "       un.clj languages [--json]")
                        (println "       un.clj session [options]  (--list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID)")
-                       (println "       un.clj service [options]  (--list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID, --add-domain ID --domains D, --remove-domain ID --domains D, --set-domains ID --domains D, --dump-bootstrap ID [FILE], --dump-file FILE)")
+                       (println "       un.clj service [options]  (--list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID, --show-freeze-page ID, --no-show-freeze-page ID, --auto-unfreeze ID, --no-auto-unfreeze ID, --add-domain ID --domains D, --remove-domain ID --domains D, --set-domains ID --domains D, --dump-bootstrap ID [FILE], --dump-file FILE)")
                        (println "       un.clj service env <action> <service_id>")
                        (println "       un.clj image [options]")
                        (println "       un.clj key [options]")
@@ -2806,6 +2820,42 @@
                               (System/exit 1)))]
         (recur (rest (rest (rest args))) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
                :set-unfreeze-on-demand v1 service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file enabled key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
+      (and (= mode :service) (= (first args) "--show-freeze-page"))
+      (if (or (< (count args) 2) (str/blank? (second args)) (.startsWith ^String (second args) "-"))
+        (do
+          (binding [*out* *err*]
+            (println (str red "Error: --show-freeze-page requires a service ID" reset)))
+          (System/exit 1))
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               :show-freeze-page (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
+      (and (= mode :service) (= (first args) "--no-show-freeze-page"))
+      (if (or (< (count args) 2) (str/blank? (second args)) (.startsWith ^String (second args) "-"))
+        (do
+          (binding [*out* *err*]
+            (println (str red "Error: --no-show-freeze-page requires a service ID" reset)))
+          (System/exit 1))
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               :no-show-freeze-page (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
+      (and (= mode :service) (= (first args) "--auto-unfreeze"))
+      (if (or (< (count args) 2) (str/blank? (second args)) (.startsWith ^String (second args) "-"))
+        (do
+          (binding [*out* *err*]
+            (println (str red "Error: --auto-unfreeze requires a service ID" reset)))
+          (System/exit 1))
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               :auto-unfreeze (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
+      (and (= mode :service) (= (first args) "--no-auto-unfreeze"))
+      (if (or (< (count args) 2) (str/blank? (second args)) (.startsWith ^String (second args) "-"))
+        (do
+          (binding [*out* *err*]
+            (println (str red "Error: --no-auto-unfreeze requires a service ID" reset)))
+          (System/exit 1))
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               :no-auto-unfreeze (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--execute"))
       (let [[v1 v2] (require-two-args args)]

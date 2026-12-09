@@ -1224,6 +1224,11 @@ function Un.service_set_unfreeze_on_demand(service_id, enabled, opts)
     return Un.api_request("PATCH", "/services/" .. service_id, { unfreeze_on_demand = enabled }, opts)
 end
 
+function Un.service_set_show_freeze_page(service_id, enabled, opts)
+    if not Un.path_id(service_id, "service id") then return nil end
+    return Un.api_request("PATCH", "/services/" .. service_id, { show_freeze_page = enabled }, opts)
+end
+
 function Un.service_redeploy(service_id, opts)
     opts = opts or {}
     local body = {}
@@ -2588,6 +2593,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         local has_env = false
         local snap = {}
         local uod_enabled = nil
+        local sfp_enabled = nil
         local domains_provided = false
         local domains_list = {}
 
@@ -2765,6 +2771,28 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 action = "set-unfreeze-on-demand"
                 target = args[i + 1]
                 i = i + 2
+            elseif args[i] == "--show-freeze-page" or args[i] == "--no-show-freeze-page" or
+                   args[i] == "--auto-unfreeze" or args[i] == "--no-auto-unfreeze" then
+                local flag = args[i]
+                if i + 1 > #args or not args[i + 1] or args[i + 1] == "" then
+                    io.stderr:write(RED .. "Error: " .. flag .. " requires a service ID" .. RESET .. "\n")
+                    os.exit(1)
+                end
+                target = args[i + 1]
+                if flag == "--show-freeze-page" then
+                    action = "set-show-freeze-page"
+                    sfp_enabled = true
+                elseif flag == "--no-show-freeze-page" then
+                    action = "set-show-freeze-page"
+                    sfp_enabled = false
+                elseif flag == "--auto-unfreeze" then
+                    action = "set-unfreeze-on-demand"
+                    uod_enabled = true
+                else
+                    action = "set-unfreeze-on-demand"
+                    uod_enabled = false
+                end
+                i = i + 1
             elseif args[i] == "--vcpu" or args[i] == "-v" then
                 local flag = args[i]
                 if i + 1 > #args or not args[i + 1] or args[i + 1] == "" then
@@ -3069,6 +3097,13 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 os.exit(1)
             end
             print(GREEN .. "Service unfreeze_on_demand set to " .. tostring(uod_enabled) .. ": " .. target .. RESET)
+        elseif action == "set-show-freeze-page" then
+            local result = Un.service_set_show_freeze_page(target, sfp_enabled)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "set-show-freeze-page failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            print(GREEN .. "Service show_freeze_page set to " .. tostring(sfp_enabled) .. ": " .. target .. RESET)
         elseif action == "snapshot" then
             local result = Un.snapshot_service(target, snap)
             if not result then
@@ -3088,7 +3123,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             print(GREEN .. "Service created" .. RESET)
             print(json.encode(result))
         else
-            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--lock ID|--unlock ID|--add-domain ID --domains D|--remove-domain ID --domains D|--set-domains ID --domains D|--redeploy ID [--bootstrap CMD|--bootstrap-file F] [-f FILE]|--freeze ID|--unfreeze ID|--logs ID|--tail ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--snapshot ID [--snapshot-name N] [--hot]|--name NAME [--ports P] [--domains D] [--type T] [--unfreeze-on-demand] [-e KEY=VAL] [--env-file F] [-f FILE] [--bootstrap CMD|--bootstrap-file F]")
+            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--lock ID|--unlock ID|--add-domain ID --domains D|--remove-domain ID --domains D|--set-domains ID --domains D|--redeploy ID [--bootstrap CMD|--bootstrap-file F] [-f FILE]|--freeze ID|--unfreeze ID|--logs ID|--tail ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--show-freeze-page ID|--no-show-freeze-page ID|--auto-unfreeze ID|--no-auto-unfreeze ID|--snapshot ID [--snapshot-name N] [--hot]|--name NAME [--ports P] [--domains D] [--type T] [--unfreeze-on-demand] [-e KEY=VAL] [--env-file F] [-f FILE] [--bootstrap CMD|--bootstrap-file F]")
             os.exit(1)
         end
     elseif cmd == "snapshot" then
@@ -3481,6 +3516,11 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         print("  --tail ID                   Get last 9000 lines of service logs")
         print("  --dump-bootstrap ID [FILE]  Dump bootstrap script from service")
         print("  --dump-file FILE            Output file path for --dump-bootstrap")
+        print("  --show-freeze-page ID       Show freeze page when service is frozen")
+        print("  --no-show-freeze-page ID    Hide freeze page when service is frozen")
+        print("  --auto-unfreeze ID          Enable auto-unfreeze on HTTP request")
+        print("  --no-auto-unfreeze ID       Disable auto-unfreeze on HTTP request")
+        print("  --set-unfreeze-on-demand ID true|false  Set unfreeze_on_demand for service")
         print("")
         print("Image options:")
         print("  --list               List all images")

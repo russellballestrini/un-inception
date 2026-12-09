@@ -1271,6 +1271,21 @@ service_set_unfreeze_on_demand <- function(service_id, enabled, public_key = NUL
     return(TRUE)
 }
 
+#' Set Show-Freeze-Page for Service
+#'
+#' @param service_id Service ID
+#' @param enabled TRUE to show freeze page
+#' @param public_key API public key (optional)
+#' @param secret_key API secret key (optional)
+#' @return TRUE on success
+#' @export
+service_set_show_freeze_page <- function(service_id, enabled, public_key = NULL, secret_key = NULL) {
+    creds <- get_credentials(public_key, secret_key)
+    api_request(paste0("/services/", validate_resource_id(service_id)), creds$public_key, creds$secret_key,
+                method = "PATCH", data = list(show_freeze_page = enabled))
+    return(TRUE)
+}
+
 #' Redeploy Service
 #'
 #' @param service_id Service ID
@@ -3498,6 +3513,19 @@ cmd_service <- function(args) {
         return()
     }
 
+    if (!is.null(args$set_show_freeze_page)) {
+        if (!nzchar(args$set_show_freeze_page)) {
+            cat(sprintf("%sError: --show-freeze-page requires a service ID%s\n", RED, RESET), file = stderr())
+            quit(status = 1)
+        }
+        enabled <- isTRUE(args$set_show_freeze_page_val)
+        payload <- list(show_freeze_page = enabled)
+        result <- api_request(paste0("/services/", validate_resource_id(args$set_show_freeze_page)), public_key, secret_key, method = "PATCH", data = payload)
+        status_msg <- if (enabled) "enabled" else "disabled"
+        cat(sprintf("%sShow-freeze-page %s for service: %s%s\n", GREEN, status_msg, args$set_show_freeze_page, RESET))
+        return()
+    }
+
     if (!is.null(args$snapshot_svc)) {
         payload <- list()
         if (!is.null(args$snapshot_name)) {
@@ -3761,6 +3789,8 @@ parse_args <- function() {
         dump_file = NULL,
         set_unfreeze_on_demand = NULL,
         set_unfreeze_on_demand_val = NULL,
+        set_show_freeze_page = NULL,
+        set_show_freeze_page_val = NULL,
         unfreeze_on_demand = FALSE,
         name = NULL,
         ports = NULL,
@@ -3995,6 +4025,26 @@ parse_args <- function() {
         } else if (arg == "--unfreeze-on-demand") {
             result$unfreeze_on_demand <- TRUE
             i <- i + 1
+        } else if (arg %in% c("--show-freeze-page", "--no-show-freeze-page", "--auto-unfreeze", "--no-auto-unfreeze")) {
+            if (i + 1 > length(args) || !nzchar(args[i + 1])) {
+                cat(sprintf("%sError: %s requires a service ID%s\n", RED, arg, RESET), file = stderr())
+                quit(status = 1)
+            }
+            svc_id <- args[i + 1]
+            if (arg == "--show-freeze-page") {
+                result$set_show_freeze_page <- svc_id
+                result$set_show_freeze_page_val <- TRUE
+            } else if (arg == "--no-show-freeze-page") {
+                result$set_show_freeze_page <- svc_id
+                result$set_show_freeze_page_val <- FALSE
+            } else if (arg == "--auto-unfreeze") {
+                result$set_unfreeze_on_demand <- svc_id
+                result$set_unfreeze_on_demand_val <- "true"
+            } else {
+                result$set_unfreeze_on_demand <- svc_id
+                result$set_unfreeze_on_demand_val <- "false"
+            }
+            i <- i + 2
         } else if (arg == "--name") {
             result$name <- require_arg(args, i + 1, arg)
             i <- i + 2
@@ -4218,6 +4268,11 @@ main <- function() {
         cat("  --remove-domain ID  Remove custom domains (requires --domains)\n", file = stderr())
         cat("  --set-domains ID    Replace all custom domains (requires --domains)\n", file = stderr())
         cat("  --domains DOMAINS   Custom domains (comma-separated)\n", file = stderr())
+        cat("  --show-freeze-page ID     Show freeze page when service is frozen\n", file = stderr())
+        cat("  --no-show-freeze-page ID  Hide freeze page when service is frozen\n", file = stderr())
+        cat("  --auto-unfreeze ID        Enable auto-unfreeze on HTTP request\n", file = stderr())
+        cat("  --no-auto-unfreeze ID     Disable auto-unfreeze on HTTP request\n", file = stderr())
+        cat("  --set-unfreeze-on-demand ID true|false  Set unfreeze_on_demand for service\n", file = stderr())
         cat("\nService env commands:\n", file = stderr())
         cat("  env status <id>     Show vault status\n", file = stderr())
         cat("  env set <id>        Set vault (-e KEY=VALUE or --env-file FILE)\n", file = stderr())

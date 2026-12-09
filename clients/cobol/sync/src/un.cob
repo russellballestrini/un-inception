@@ -1140,6 +1140,36 @@
                END-IF
                PERFORM PARSE-SERVICE-UOD-ARGS
                PERFORM SERVICE-SET-UNFREEZE-ON-DEMAND
+           ELSE IF WS-ARG2 = "--show-freeze-page"
+               OR WS-ARG2 = "--no-show-freeze-page"
+               OR WS-ARG2 = "--auto-unfreeze"
+               OR WS-ARG2 = "--no-auto-unfreeze"
+               MOVE SPACES TO WS-ID
+               MOVE "N" TO WS-ARG-EOF
+               ACCEPT WS-ID FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+               END-ACCEPT
+               IF WS-ARG-EOF = "Y" OR WS-ID = SPACES
+                   OR WS-ID(1:1) = "-"
+                   DISPLAY "Error: " FUNCTION TRIM(WS-ARG2)
+                       " requires a service ID" UPON SYSERR
+                   MOVE 1 TO RETURN-CODE
+                   STOP RUN
+               END-IF
+               EVALUATE WS-ARG2
+                   WHEN "--show-freeze-page"
+                       MOVE "true" TO WS-UOD-ENABLED
+                       PERFORM SERVICE-SET-SHOW-FREEZE-PAGE
+                   WHEN "--no-show-freeze-page"
+                       MOVE "false" TO WS-UOD-ENABLED
+                       PERFORM SERVICE-SET-SHOW-FREEZE-PAGE
+                   WHEN "--auto-unfreeze"
+                       MOVE "true" TO WS-UOD-ENABLED
+                       PERFORM SERVICE-SET-UNFREEZE-ON-DEMAND
+                   WHEN "--no-auto-unfreeze"
+                       MOVE "false" TO WS-UOD-ENABLED
+                       PERFORM SERVICE-SET-UNFREEZE-ON-DEMAND
+               END-EVALUATE
            ELSE IF WS-ARG2 = "--add-domain"
                OR WS-ARG2 = "--remove-domain"
                OR WS-ARG2 = "--set-domains"
@@ -1199,6 +1229,8 @@
                    "--snapshot, --redeploy, --execute, "
                    "--dump-bootstrap, --resize, "
                    "--add-domain, --remove-domain, --set-domains, "
+                   "--show-freeze-page, --no-show-freeze-page, "
+                   "--auto-unfreeze, --no-auto-unfreeze, "
                    "--set-unfreeze-on-demand, --name, or env"
                    UPON SYSERR
                MOVE 1 TO RETURN-CODE
@@ -2683,6 +2715,23 @@
                "--data-binary @- >/dev/null && "
                "printf '\033[32m%s\033[0m\n' "
                """Service unfreeze_on_demand set to $UN_UOD_ENABLED"""
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+
+           PERFORM RUN-SYSTEM-CMD.
+
+       SERVICE-SET-SHOW-FREEZE-PAGE.
+      *> Build and execute set show_freeze_page request with HMAC auth
+           STRING "TS=$(date +%s); "
+               "BODY=$(jq -cn --argjson s ""$UN_UOD_ENABLED"" "
+               "'{show_freeze_page: $s}') || exit 1; "
+               "SIG=$(printf %s ""$TS:PATCH:/services/$UN_ID:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X PATCH ""$UN_API/services/$UN_ID"" "
+               "-H 'Content-Type: application/json' "
+               "--data-binary @- >/dev/null && "
+               "printf '\033[32m%s\033[0m\n' "
+               """Service show_freeze_page set to $UN_UOD_ENABLED"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 

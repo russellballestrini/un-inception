@@ -304,6 +304,7 @@ data ServiceAction = ServiceList | ServiceInfo String | ServiceLogs String | Ser
                    | ServiceCreate | ServiceSnapshot String | ServiceRestore String
                    | ServiceEnv String (Maybe String)  -- action, target
                    | ServiceSetUnfreezeOnDemand String Bool  -- service_id, enabled
+                   | ServiceSetShowFreezePage String Bool    -- service_id, enabled
                    | ServiceAddDomain String
                    | ServiceRemoveDomain String
                    | ServiceSetDomains String
@@ -520,6 +521,18 @@ parseService args = case parseServiceArgs args defaultServiceOpts of
         "0" -> parseServiceArgs rest opts { svcAction = ServiceSetUnfreezeOnDemand id False }
         _ -> Left $ "Error: --set-unfreeze-on-demand requires true or false, got: " ++ val
     parseServiceArgs ("--set-unfreeze-on-demand":_) _ = Left "Error: --set-unfreeze-on-demand requires <service_id> <true|false>"
+    parseServiceArgs ("--show-freeze-page":id:rest) opts
+      | not (null id) && not ("-" `isPrefixOf` id) = parseServiceArgs rest opts { svcAction = ServiceSetShowFreezePage id True }
+    parseServiceArgs ("--show-freeze-page":_) _ = Left "Error: --show-freeze-page requires a service ID"
+    parseServiceArgs ("--no-show-freeze-page":id:rest) opts
+      | not (null id) && not ("-" `isPrefixOf` id) = parseServiceArgs rest opts { svcAction = ServiceSetShowFreezePage id False }
+    parseServiceArgs ("--no-show-freeze-page":_) _ = Left "Error: --no-show-freeze-page requires a service ID"
+    parseServiceArgs ("--auto-unfreeze":id:rest) opts
+      | not (null id) && not ("-" `isPrefixOf` id) = parseServiceArgs rest opts { svcAction = ServiceSetUnfreezeOnDemand id True }
+    parseServiceArgs ("--auto-unfreeze":_) _ = Left "Error: --auto-unfreeze requires a service ID"
+    parseServiceArgs ("--no-auto-unfreeze":id:rest) opts
+      | not (null id) && not ("-" `isPrefixOf` id) = parseServiceArgs rest opts { svcAction = ServiceSetUnfreezeOnDemand id False }
+    parseServiceArgs ("--no-auto-unfreeze":_) _ = Left "Error: --no-auto-unfreeze requires a service ID"
     parseServiceArgs ("--add-domain":id:rest) opts
       | not (null id) && not ("-" `isPrefixOf` id) = parseServiceArgs rest opts { svcAction = ServiceAddDomain id }
     parseServiceArgs ("--add-domain":_) _ = Left "Error: --add-domain requires a service ID"
@@ -918,6 +931,15 @@ serviceSetUnfreezeOnDemand serviceId enabled = do
   apiKey <- getApiKey
   let enabledStr = if enabled then "true" else "false"
   let json = "{\"unfreeze_on_demand\":" ++ enabledStr ++ "}"
+  (exitCode, stdout, _) <- curlPatch apiKey (apiBase ++ "/services/" ++ validateResourceId serviceId) json
+  return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
+
+-- | Set show-freeze-page for a service
+serviceSetShowFreezePage :: String -> Bool -> IO Bool
+serviceSetShowFreezePage serviceId enabled = do
+  apiKey <- getApiKey
+  let enabledStr = if enabled then "true" else "false"
+  let json = "{\"show_freeze_page\":" ++ enabledStr ++ "}"
   (exitCode, stdout, _) <- curlPatch apiKey (apiBase ++ "/services/" ++ validateResourceId serviceId) json
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
@@ -1470,6 +1492,10 @@ printHelp = do
   putStrLn "  --set-domains ID     Replace all custom domains (requires --domains)"
   putStrLn "  --unfreeze-on-demand Enable auto-unfreeze on HTTP request (with --name)"
   putStrLn "  --set-unfreeze-on-demand ID true|false  Enable/disable auto-unfreeze on HTTP request"
+  putStrLn "  --show-freeze-page ID      Show freeze page when service is frozen"
+  putStrLn "  --no-show-freeze-page ID   Hide freeze page when service is frozen"
+  putStrLn "  --auto-unfreeze ID         Enable auto-unfreeze on HTTP request"
+  putStrLn "  --no-auto-unfreeze ID      Disable auto-unfreeze on HTTP request"
   putStrLn "  --dump-bootstrap ID [FILE]  Dump bootstrap script"
   putStrLn "  --dump-file FILE     Save dumped bootstrap script to FILE (with --dump-bootstrap)"
   putStrLn ""
@@ -1948,6 +1974,10 @@ serviceCommand opts = do
       let json = "{\"unfreeze_on_demand\":" ++ (if enabled then "true" else "false") ++ "}"
       (_, stdout, _) <- curlPatch apiKey ((apiBase ++ "/services/") ++ validateResourceId sid) json
       putStrLn $ green ++ "Service unfreeze_on_demand set to " ++ (if enabled then "true" else "false") ++ ": " ++ sid ++ reset
+    ServiceSetShowFreezePage sid enabled -> do
+      let json = "{\"show_freeze_page\":" ++ (if enabled then "true" else "false") ++ "}"
+      (_, _, _) <- curlPatch apiKey ((apiBase ++ "/services/") ++ validateResourceId sid) json
+      putStrLn $ green ++ "Service show_freeze_page set to " ++ (if enabled then "true" else "false") ++ ": " ++ sid ++ reset
     ServiceAddDomain sid -> handleServiceDomains apiKey sid "--add-domain" "add" (svcDomains opts)
     ServiceRemoveDomain sid -> handleServiceDomains apiKey sid "--remove-domain" "remove" (svcDomains opts)
     ServiceSetDomains sid -> handleServiceDomains apiKey sid "--set-domains" "custom_domains" (svcDomains opts)
