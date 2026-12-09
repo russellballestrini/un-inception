@@ -2682,7 +2682,12 @@ function parseArgs(argv: string[]): Args {
       args.network = requireArg(argv, i++, arg);
       i++;
     } else if (arg === '-v' || arg === '--vcpu') {
-      args.vcpu = requireIntArg(argv, i++, arg);
+      const v = requireIntArg(argv, i++, arg);
+      if (v < 1 || v > 8) {
+        console.error(`Error: invalid ${arg} '${v}' (expected integer 1-8)`);
+        process.exit(2);
+      }
+      args.vcpu = v;
       i++;
     } else if (arg === '-k') {
       args.apiKey = requireArg(argv, i++, arg);

@@ -4224,6 +4224,7 @@ struct CliOptions {
     os: Option<String>,            // --os (normalized)
     os_error: Option<String>,      // --os error to report
     vcpu: Option<u32>,             // -v, --vcpu
+    pub vcpu_error: Option<String>, // -v/--vcpu error to report
     yes: bool,                     // -y, --yes
     key_rotate: bool,              // key --rotate
     key_buy_credit: bool,          // key --buy-credit
@@ -4539,11 +4540,40 @@ fn parse_args(args: &[String]) -> CliOptions {
             }
             "-v" | "--vcpu" => {
                 if i + 1 < args.len() {
-                    opts.vcpu = args[i + 1].parse().ok();
+                    let raw = &args[i + 1];
+                    match raw.parse::<u32>() {
+                        Ok(n) if (1..=8).contains(&n) => {
+                            opts.vcpu = Some(n);
+                            opts.vcpu_error = None;
+                        }
+                        _ => {
+                            opts.vcpu_error = Some(format!(
+                                "invalid {} '{}' (expected integer 1-8)",
+                                arg, raw
+                            ));
+                        }
+                    }
                     i += 2;
                 } else {
+                    opts.vcpu_error = Some(format!("{} requires an integer between 1 and 8", arg));
                     i += 1;
                 }
+            }
+            s if s.starts_with("--vcpu=") => {
+                let raw = &s["--vcpu=".len()..];
+                match raw.parse::<u32>() {
+                    Ok(n) if (1..=8).contains(&n) => {
+                        opts.vcpu = Some(n);
+                        opts.vcpu_error = None;
+                    }
+                    _ => {
+                        opts.vcpu_error = Some(format!(
+                            "invalid --vcpu '{}' (expected integer 1-8)",
+                            raw
+                        ));
+                    }
+                }
+                i += 1;
             }
             "-y" | "--yes" => {
                 opts.yes = true;
@@ -6586,6 +6616,11 @@ async fn cli_main_async() -> i32 {
     }
 
     if let Some(ref err) = opts.os_error {
+        eprintln!("Error: {}", err);
+        return EXIT_INVALID_ARGS;
+    }
+
+    if let Some(ref err) = opts.vcpu_error {
         eprintln!("Error: {}", err);
         return EXIT_INVALID_ARGS;
     }

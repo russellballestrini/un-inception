@@ -254,10 +254,22 @@ data class Args(
     var serviceTail: String? = null,
     var serviceSleep: String? = null,
     var serviceWake: String? = null,
+    var serviceLock: String? = null,
+    var serviceUnlock: String? = null,
     var serviceDestroy: String? = null,
     var serviceRedeploy: String? = null,
     var serviceSnapshot: String? = null,
+    var snapshotList: Boolean = false,
+    var snapshotInfo: String? = null,
+    var snapshotDelete: String? = null,
+    var snapshotLock: String? = null,
+    var snapshotUnlock: String? = null,
+    var snapshotRestore: String? = null,
+    var snapshotClone: String? = null,
+    var snapshotType: String? = null,
     var snapshotName: String? = null,
+    var snapshotShell: String? = null,
+    var snapshotPorts: String? = null,
     var snapshotHot: Boolean = false,
     var serviceExecute: String? = null,
     var serviceCommand: String? = null,
@@ -350,6 +362,7 @@ fun main(args: Array<String>) {
         when (parsedArgs.command) {
             "session" -> cmdSession(parsedArgs)
             "service" -> cmdService(parsedArgs)
+            "snapshot" -> cmdSnapshot(parsedArgs)
             "languages" -> cmdLanguages(parsedArgs)
             "key" -> if (parsedArgs.keyRotate) cmdKeyRotate(parsedArgs) else cmdKey(parsedArgs)
             "image" -> cmdImage(parsedArgs)
@@ -628,6 +641,18 @@ fun cmdService(args: Args) {
     if (args.serviceWake != null) {
         apiRequest("/services/${pathSeg(args.serviceWake)}/unfreeze", "POST", null, publicKey, secretKey)
         println("${GREEN}Service unfreezing: ${args.serviceWake}${RESET}")
+        return
+    }
+
+    if (args.serviceLock != null) {
+        serviceLock(args.serviceLock!!, publicKey, secretKey)
+        println("${GREEN}Service locked: ${args.serviceLock}${RESET}")
+        return
+    }
+
+    if (args.serviceUnlock != null) {
+        serviceUnlock(args.serviceUnlock!!, publicKey, secretKey)
+        println("${GREEN}Service unlocked: ${args.serviceUnlock}${RESET}")
         return
     }
 
@@ -940,6 +965,68 @@ fun cmdLanguages(args: Args) {
             println(lang)
         }
     }
+}
+
+fun cmdSnapshot(args: Args) {
+    val (publicKey, secretKey) = getApiKeys(args.apiKey, args.accountIndex)
+
+    if (args.snapshotList) {
+        val snapshots = snapshotList(publicKey, secretKey)
+        println(toJson(mapOf("snapshots" to snapshots)))
+        return
+    }
+
+    if (args.snapshotInfo != null) {
+        val result = snapshotGet(args.snapshotInfo!!, publicKey, secretKey)
+        println(toJson(result))
+        return
+    }
+
+    if (args.snapshotDelete != null) {
+        snapshotDelete(args.snapshotDelete!!, publicKey, secretKey)
+        println("${GREEN}Snapshot deleted: ${args.snapshotDelete}${RESET}")
+        return
+    }
+
+    if (args.snapshotLock != null) {
+        snapshotLock(args.snapshotLock!!, publicKey, secretKey)
+        println("${GREEN}Snapshot locked: ${args.snapshotLock}${RESET}")
+        return
+    }
+
+    if (args.snapshotUnlock != null) {
+        snapshotUnlock(args.snapshotUnlock!!, publicKey, secretKey)
+        println("${GREEN}Snapshot unlocked: ${args.snapshotUnlock}${RESET}")
+        return
+    }
+
+    if (args.snapshotRestore != null) {
+        val result = snapshotRestore(args.snapshotRestore!!, publicKey, secretKey)
+        println("${GREEN}Snapshot restored: ${args.snapshotRestore}${RESET}")
+        println(toJson(result))
+        return
+    }
+
+    if (args.snapshotClone != null) {
+        if (args.snapshotType == null) {
+            System.err.println("${RED}Error: --type required (session or service)${RESET}")
+            exitProcess(1)
+        }
+        val clonedId = snapshotClone(
+            args.snapshotClone!!,
+            args.snapshotType!!,
+            args.snapshotName,
+            args.snapshotPorts,
+            args.snapshotShell,
+            publicKey,
+            secretKey
+        )
+        println("${GREEN}Created from snapshot: ${clonedId ?: "N/A"}${RESET}")
+        return
+    }
+
+    System.err.println("${RED}Error: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, --restore ID, or --clone ID --type TYPE${RESET}")
+    exitProcess(1)
 }
 
 fun cmdImage(args: Args) {
@@ -2100,6 +2187,7 @@ fun parseArgs(args: Array<String>): Args {
         when (args[i]) {
             "session" -> result.command = "session"
             "service" -> result.command = "service"
+            "snapshot" -> result.command = "snapshot"
             "languages" -> result.command = "languages"
             "key" -> result.command = "key"
             "image" -> result.command = "image"
@@ -2136,9 +2224,18 @@ fun parseArgs(args: Array<String>): Args {
                     "session" -> result.sessionList = true
                     "service" -> result.serviceList = true
                     "image" -> result.imageList = true
+                    "snapshot" -> result.snapshotList = true
                 }
             }
-            "-s", "--shell" -> result.sessionShell = args[++i]
+            "-s", "--shell" -> {
+                if (i + 1 >= args.size) {
+                    System.err.println("${RED}Error: ${args[i]} requires a shell name${RESET}")
+                    exitProcess(1)
+                }
+                val v = args[++i]
+                if (result.command == "snapshot") result.snapshotShell = v
+                else result.sessionShell = v
+            }
             "--kill" -> result.sessionKill = args[++i]
             "--boost" -> {
                 if (i + 1 >= args.size) {
@@ -2174,19 +2271,39 @@ fun parseArgs(args: Array<String>): Args {
             }
             "--hot" -> result.snapshotHot = true
             "--name" -> {
+                if (i + 1 >= args.size) {
+                    System.err.println("${RED}Error: --name requires a name${RESET}")
+                    exitProcess(1)
+                }
+                val v = args[++i]
                 when (result.command) {
-                    "image" -> result.imageName = args[++i]
-                    else -> result.serviceName = args[++i]
+                    "image" -> result.imageName = v
+                    "snapshot" -> result.snapshotName = v
+                    else -> result.serviceName = v
                 }
             }
             "--ports" -> {
+                if (i + 1 >= args.size) {
+                    System.err.println("${RED}Error: --ports requires a port list${RESET}")
+                    exitProcess(1)
+                }
+                val v = args[++i]
                 when (result.command) {
-                    "image" -> result.imagePorts = args[++i]
-                    else -> result.servicePorts = args[++i]
+                    "image" -> result.imagePorts = v
+                    "snapshot" -> result.snapshotPorts = v
+                    else -> result.servicePorts = v
                 }
             }
             "--domains" -> result.serviceDomains = args[++i]
-            "--type" -> result.serviceType = args[++i]
+            "--type", "--clone-type" -> {
+                if (i + 1 >= args.size) {
+                    System.err.println("${RED}Error: ${args[i]} requires a type${RESET}")
+                    exitProcess(1)
+                }
+                val v = args[++i]
+                if (result.command == "snapshot") result.snapshotType = v
+                else result.serviceType = v
+            }
             "--bootstrap" -> result.serviceBootstrap = args[++i]
             "--bootstrap-file" -> result.serviceBootstrapFile = args[++i]
             "--logs" -> result.serviceLogs = args[++i]
@@ -2219,19 +2336,59 @@ fun parseArgs(args: Array<String>): Args {
             "--os" -> result.targetOs = parseOsFlag(if (i + 1 < args.size) args[++i] else null)
             "--env-file" -> result.envFile = args[++i]
             "--info" -> {
+                if (i + 1 >= args.size) {
+                    System.err.println("${RED}Error: --info requires an ID${RESET}")
+                    exitProcess(1)
+                }
+                val v = args[++i]
                 when (result.command) {
-                    "service" -> result.serviceInfo = args[++i]
-                    "image" -> result.imageInfo = args[++i]
+                    "service" -> result.serviceInfo = v
+                    "image" -> result.imageInfo = v
+                    "snapshot" -> result.snapshotInfo = v
                 }
             }
             "--delete" -> {
-                if (result.command == "image") result.imageDelete = args[++i]
+                if (i + 1 >= args.size) {
+                    System.err.println("${RED}Error: --delete requires an ID${RESET}")
+                    exitProcess(1)
+                }
+                val v = args[++i]
+                when (result.command) {
+                    "image" -> result.imageDelete = v
+                    "snapshot" -> result.snapshotDelete = v
+                }
             }
             "--lock" -> {
-                if (result.command == "image") result.imageLock = args[++i]
+                if (i + 1 >= args.size) {
+                    System.err.println("${RED}Error: --lock requires an ID${RESET}")
+                    exitProcess(1)
+                }
+                val v = args[++i]
+                when (result.command) {
+                    "service" -> result.serviceLock = v
+                    "snapshot" -> result.snapshotLock = v
+                    "image" -> result.imageLock = v
+                }
             }
             "--unlock" -> {
-                if (result.command == "image") result.imageUnlock = args[++i]
+                if (i + 1 >= args.size) {
+                    System.err.println("${RED}Error: --unlock requires an ID${RESET}")
+                    exitProcess(1)
+                }
+                val v = args[++i]
+                when (result.command) {
+                    "service" -> result.serviceUnlock = v
+                    "snapshot" -> result.snapshotUnlock = v
+                    "image" -> result.imageUnlock = v
+                }
+            }
+            "--restore" -> {
+                if (i + 1 >= args.size) {
+                    System.err.println("${RED}Error: --restore requires a snapshot ID${RESET}")
+                    exitProcess(1)
+                }
+                val v = args[++i]
+                if (result.command == "snapshot") result.snapshotRestore = v
             }
             "--publish" -> {
                 if (result.command == "image") result.imagePublish = args[++i]
@@ -2249,7 +2406,15 @@ fun parseArgs(args: Array<String>): Args {
                 if (result.command == "image") result.imageSpawn = args[++i]
             }
             "--clone" -> {
-                if (result.command == "image") result.imageClone = args[++i]
+                if (i + 1 >= args.size) {
+                    System.err.println("${RED}Error: --clone requires an ID${RESET}")
+                    exitProcess(1)
+                }
+                val v = args[++i]
+                when (result.command) {
+                    "image" -> result.imageClone = v
+                    "snapshot" -> result.snapshotClone = v
+                }
             }
             "--owned", "--shared", "--public" -> {
                 if (result.command == "image") result.imageFilter = args[i].substring(2)
@@ -3102,6 +3267,7 @@ fun printHelp() {
 Usage: kotlin UnKt [options] <source_file>
        kotlin UnKt session [options]
        kotlin UnKt service [options]
+       kotlin UnKt snapshot [options]
        kotlin UnKt image [options]
        kotlin UnKt languages [--json]
        kotlin UnKt key [options]
@@ -3136,6 +3302,8 @@ Service options:
   --tail ID         Get recent logs
   --freeze ID       Freeze service
   --unfreeze ID     Unfreeze service
+  --lock ID         Lock service
+  --unlock ID       Unlock service
   --destroy ID      Destroy service
   --resize ID       Resize service (requires --vcpu N)
   --unfreeze-on-demand ID true|false  Enable/disable auto-unfreeze on HTTP request

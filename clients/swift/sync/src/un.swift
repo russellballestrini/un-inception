@@ -2268,10 +2268,16 @@ class CLIArgs {
                 os = String(arg.dropFirst(5))
             case "-v", "--vcpu":
                 i += 1
-                if i < args.count {
-                    vcpu = Int(args[i]) ?? 1
-                    vcpuExplicit = true
+                guard i < args.count else {
+                    fputs("Error: \(arg) requires an integer between 1 and 8\n", stderr)
+                    exit(2)
                 }
+                guard let n = Int(args[i]), (1...8).contains(n) else {
+                    fputs("Error: invalid \(arg) '\(args[i])' (expected integer 1-8)\n", stderr)
+                    exit(2)
+                }
+                vcpu = n
+                vcpuExplicit = true
             case "-y", "--yes":
                 yes = true
             case "--json":

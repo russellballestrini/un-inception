@@ -1685,6 +1685,27 @@ service_command(["--destroy", ServiceId | _]) ->
             halt(1)
     end;
 
+service_command(["--lock", ServiceId | _]) ->
+    ApiKey = get_api_key(),
+    TmpFile = write_temp_file("{}"),
+    _ = curl_post(ApiKey, "/services/" ++ rid(ServiceId) ++ "/lock", TmpFile),
+    file:delete(TmpFile),
+    io:format("\033[32mService locked: ~s\033[0m~n", [ServiceId]);
+
+service_command(["--unlock", ServiceId | _]) ->
+    ApiKey = get_api_key(),
+    case curl_post_with_sudo(ApiKey, "/services/" ++ rid(ServiceId) ++ "/unlock", "{}") of
+        {ok, _, _} ->
+            io:format("\033[32mService unlocked: ~s\033[0m~n", [ServiceId]);
+        {ok, _} ->
+            io:format("\033[32mService unlocked: ~s\033[0m~n", [ServiceId]);
+        {error, cancelled} ->
+            halt(1);
+        {error, Msg} ->
+            io:format(standard_error, "\033[31mError: ~s\033[0m~n", [Msg]),
+            halt(1)
+    end;
+
 service_command(["--resize", ServiceId, "--vcpu", VcpuStr | _]) ->
     cli_service_resize(ServiceId, VcpuStr);
 

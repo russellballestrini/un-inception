@@ -1007,6 +1007,18 @@ function cmd_service(args)
         return
     end
 
+    if args["lock"] !== nothing
+        service_lock(String(args["lock"]); public_key=public_key, secret_key=secret_key)
+        println("$(GREEN)Service locked: $(args["lock"])$(RESET)")
+        return
+    end
+
+    if args["unlock"] !== nothing
+        service_unlock(String(args["unlock"]); public_key=public_key, secret_key=secret_key)
+        println("$(GREEN)Service unlocked: $(args["unlock"])$(RESET)")
+        return
+    end
+
     if args["redeploy"] !== nothing
         payload = Dict{String,Any}()
         if args["bootstrap"] !== nothing
@@ -1868,6 +1880,10 @@ function main()
             help = "Unfreeze service"
         "--destroy"
             help = "Destroy service"
+        "--lock"
+            help = "Lock service to prevent deletion"
+        "--unlock"
+            help = "Unlock service"
         "--redeploy"
             help = "Redeploy service"
         "--snapshot"

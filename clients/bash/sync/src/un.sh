@@ -65,9 +65,9 @@ _valid_id() {
 # integer may pass (blocks `2,"x":1` style JSON injection). Under the CLI's
 # `set -e` a failed check exits 1.
 _valid_vcpu() {
-    if [[ ! "$1" =~ ^[1-9][0-9]*$ ]]; then
+    if [[ ! "$1" =~ ^[1-9][0-9]*$ ]] || [ "$1" -lt 1 ] || [ "$1" -gt 8 ]; then
         set_error "Invalid vcpu: $1"
-        echo "Error: vcpu must be a positive integer, got: $(printf %q "$1")" >&2
+        echo "Error: vcpu must be an integer between 1 and 8, got: $(printf %q "$1")" >&2
         return 1
     fi
     return 0
@@ -2109,7 +2109,14 @@ cmd_session() {
             --unfreeze) action="unfreeze"; target="$2"; shift ;;
             --boost) action="boost"; target="$2"; shift ;;
             --unboost) action="unboost"; target="$2"; shift ;;
-            -v|--vcpu) vcpu="$2"; shift ;;
+            -v|--vcpu)
+                if [ $# -lt 2 ] || [ -z "$2" ]; then
+                    echo -e "${RED}Error: $1 requires an integer between 1 and 8${RESET}" >&2
+                    exit 1
+                fi
+                _valid_vcpu "$2" || exit 1
+                vcpu="$2"; shift
+                ;;
             --shell)
                 if [ $# -lt 2 ] || [ -z "$2" ]; then
                     echo -e "${RED}Error: --shell requires a value${RESET}" >&2
@@ -2245,7 +2252,14 @@ cmd_service() {
                 ;;
             --redeploy) action="redeploy"; target="$2"; shift ;;
             --resize) action="resize"; target="$2"; shift ;;
-            -v|--vcpu) svc_vcpu="$2"; shift ;;
+            -v|--vcpu)
+                if [ $# -lt 2 ] || [ -z "$2" ]; then
+                    echo -e "${RED}Error: $1 requires an integer between 1 and 8${RESET}" >&2
+                    exit 1
+                fi
+                _valid_vcpu "$2" || exit 1
+                svc_vcpu="$2"; shift
+                ;;
             -n|--network)
                 if [ $# -lt 2 ] || [ -z "$2" ]; then
                     echo -e "${RED}Error: $1 requires a value${RESET}" >&2
@@ -2796,8 +2810,8 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
                     ;;
                 -n|--network) EXEC_NETWORK="$_val" ;;
                 -v|--vcpu)
-                    if ! [[ "$_val" =~ ^[0-9]+$ ]] || [ "$_val" -le 0 ]; then
-                        echo -e "${RED}Error: invalid vcpu '$_val' (expected a positive integer)${RESET}" >&2
+                    if ! [[ "$_val" =~ ^[0-9]+$ ]] || [ "$_val" -lt 1 ] || [ "$_val" -gt 8 ]; then
+                        echo -e "${RED}Error: invalid vcpu '$_val' (expected integer 1-8)${RESET}" >&2
                         exit 1
                     fi
                     _exec_vcpu="$_val"

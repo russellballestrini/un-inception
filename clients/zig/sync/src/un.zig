@@ -2965,7 +2965,19 @@ pub fn main() !u8 {
                 resize = args[i];
             } else if ((mem.eql(u8, args[i], "-v") or mem.eql(u8, args[i], "--vcpu")) and i + 1 < args.len) {
                 i += 1;
-                vcpu = std.fmt.parseInt(i32, args[i], 10) catch 0;
+                var all_digits = args[i].len > 0;
+                for (args[i]) |ch| {
+                    if (ch < '0' or ch > '9') all_digits = false;
+                }
+                const n: i32 = if (all_digits) (std.fmt.parseInt(i32, args[i], 10) catch 0) else 0;
+                if (n < 1 or n > 8) {
+                    std.debug.print("{s}Error: {s} requires an integer 1-8, got: {s}{s}\n", .{ RED, args[i - 1], args[i], RESET });
+                    return 2;
+                }
+                vcpu = n;
+            } else if (mem.eql(u8, args[i], "-v") or mem.eql(u8, args[i], "--vcpu")) {
+                std.debug.print("{s}Error: {s} requires an integer 1-8{s}\n", .{ RED, args[i], RESET });
+                return 2;
             } else if ((mem.eql(u8, args[i], "-e") or mem.eql(u8, args[i], "--env")) and i + 1 < args.len) {
                 i += 1;
                 try svc_envs.append(args[i]);

@@ -4334,7 +4334,21 @@ public class Un {
                     System.err.println("Error: -v/--vcpu requires an argument");
                     System.exit(2);
                 }
-                vcpu = Integer.parseInt(args[++i]);
+                String vcpuRaw = args[++i];
+                if (!vcpuRaw.matches("[0-9]+")) {
+                    System.err.println("Error: --vcpu must be an integer between 1 and 8");
+                    System.exit(2);
+                }
+                try {
+                    vcpu = Integer.parseInt(vcpuRaw);
+                } catch (NumberFormatException e) {
+                    System.err.println("Error: --vcpu must be an integer between 1 and 8");
+                    System.exit(2);
+                }
+                if (vcpu < 1 || vcpu > 8) {
+                    System.err.println("Error: --vcpu must be between 1 and 8");
+                    System.exit(2);
+                }
                 i++;
             } else if (arg.equals("-e") || arg.equals("--env")) {
                 if (i + 1 >= args.length) {

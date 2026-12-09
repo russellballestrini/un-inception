@@ -4420,5 +4420,427 @@ if [ -n "$w53_w4_hits" ]; then
     fail=1
 fi
 
+# Wave 54-1: C++, D, and Kotlin CLIs must dispatch "snapshot" with --list,
+# --info, --delete, --lock, --unlock, and --clone.
+w54_snap_hits=""
+for f in clients/cpp/sync/src/un.cpp clients/d/sync/src/un.d; do
+    [ -f "$f" ] || continue
+    w54_snap_block=$(awk '
+        /^[[:space:]]*(int|void)[[:space:]]+main[[:space:]]*\(/ { in_main = 1 }
+        in_main && !on && $0 ~ /(==[[:space:]]*"snapshot"|strcmp\([^,]+,[[:space:]]*"snapshot"\))/ { on = 1; d = 0; opened = 0 }
+        on {
+            print
+            s = $0
+            o = gsub(/\{/, "{", s); c = gsub(/\}/, "}", s)
+            d += o - c
+            if (o > 0) opened = 1
+            if (opened && d <= 0) exit
+        }
+    ' "$f" 2>/dev/null | grep -vE '^[[:space:]]*(//|\*)')
+    if [ -z "$w54_snap_block" ]; then
+        w54_snap_hits="${w54_snap_hits}${f}: main missing \"snapshot\" CLI dispatch
+"
+    else
+        for flag in --list --info --delete --lock --unlock --clone; do
+            printf '%s\n' "$w54_snap_block" | grep -qF -- "$flag" \
+                || w54_snap_hits="${w54_snap_hits}${f}: snapshot CLI dispatch missing ${flag}
+"
+        done
+    fi
+done
+if [ -f clients/kotlin/sync/src/un.kt ]; then
+    w54_kt_main=$(w39_brace_body clients/kotlin/sync/src/un.kt '^fun[[:space:]]+main\(' | grep -vE '^[[:space:]]*(//|\*)')
+    w54_kt_parse=$(w39_brace_body clients/kotlin/sync/src/un.kt '^fun[[:space:]]+parseArgs\(' | grep -vE '^[[:space:]]*(//|\*)')
+    w54_kt_snap=$(w39_brace_body clients/kotlin/sync/src/un.kt '^fun[[:space:]]+cmdSnapshot\(' | grep -vE '^[[:space:]]*(//|\*)')
+    if ! printf '%s\n' "$w54_kt_main" | grep -qE '"snapshot"[[:space:]]*->|==[[:space:]]*"snapshot"'; then
+        w54_snap_hits="${w54_snap_hits}clients/kotlin/sync/src/un.kt: main missing \"snapshot\" CLI dispatch
+"
+    fi
+    if ! printf '%s\n' "$w54_kt_parse" | grep -qE '"snapshot"[[:space:]]*->|==[[:space:]]*"snapshot"'; then
+        w54_snap_hits="${w54_snap_hits}clients/kotlin/sync/src/un.kt: parseArgs missing \"snapshot\" command handling
+"
+    fi
+    if [ -z "$w54_kt_snap" ]; then
+        w54_snap_hits="${w54_snap_hits}clients/kotlin/sync/src/un.kt: cmdSnapshot not found
+"
+    else
+        for spec in \
+            '--list:snapshotList|/snapshots' \
+            '--info:snapshotGet|snapshotInfo|/snapshots' \
+            '--delete:snapshotDelete|DELETE' \
+            '--lock:snapshotLock|/lock' \
+            '--unlock:snapshotUnlock|/unlock' \
+            '--clone:snapshotClone|/clone'; do
+            fl="${spec%%:*}"
+            pat="${spec#*:}"
+            printf '%s\n' "$w54_kt_snap" | grep -qE "($pat)" \
+                || w54_snap_hits="${w54_snap_hits}clients/kotlin/sync/src/un.kt: cmdSnapshot missing ${fl} handler
+"
+            w54_kt_flag=$(printf '%s\n' "$w54_kt_parse" | awk -v fl="$fl" '
+                !on && index($0, "\"" fl "\"") > 0 { on = 1; d = 0; opened = 0 }
+                on {
+                    print
+                    s = $0
+                    o = gsub(/\{/, "{", s); c = gsub(/\}/, "}", s)
+                    d += o - c
+                    if (o > 0) opened = 1
+                    if ((opened && d <= 0) || (!opened && index($0, "->") > 0 && $0 !~ /\{[[:space:]]*$/)) exit
+                }
+            ')
+            printf '%s\n' "$w54_kt_flag" | grep -qF '"snapshot"' \
+                || w54_snap_hits="${w54_snap_hits}clients/kotlin/sync/src/un.kt: parseArgs ${fl} missing \"snapshot\" branch
+"
+        done
+    fi
+fi
+if [ -n "$w54_snap_hits" ]; then
+    echo "FAIL: snapshot CLI dispatch missing in C++, D, or Kotlin (Wave 54-1)"
+    printf '%s' "$w54_snap_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 54-2: all 14 U1+U2 SDKs must wire --lock & --unlock in service CLI,
+# and Groovy/Kotlin/Dart must not restrict --lock/--unlock to image only.
+w54_svclock_hits=""
+while IFS=$'\t' read -r f hdr lpat upat; do
+    [ -f "$f" ] || continue
+    w54_smain=$(awk '
+        /^[[:space:]]*(int|void)[[:space:]]+main[[:space:]]*\(/ { in_main = 1 }
+        in_main && !on && $0 ~ /==[[:space:]]*"service"/ { on = 1; d = 0; opened = 0 }
+        on {
+            print
+            s = $0
+            o = gsub(/\{/, "{", s); c = gsub(/\}/, "}", s)
+            d += o - c
+            if (o > 0) opened = 1
+            if (opened && d <= 0) exit
+        }
+    ' "$f" 2>/dev/null | grep -vE '^[[:space:]]*(//|\*)')
+    printf '%s\n' "$w54_smain" | grep -qF -- '--lock' \
+        || w54_svclock_hits="${w54_svclock_hits}${f}: main service block missing --lock
+"
+    printf '%s\n' "$w54_smain" | grep -qF -- '--unlock' \
+        || w54_svclock_hits="${w54_svclock_hits}${f}: main service block missing --unlock
+"
+    w54_scmd=$(w39_brace_body "$f" "$hdr" | grep -vE '^[[:space:]]*(//|\*)')
+    printf '%s\n' "$w54_scmd" | grep -qE "($lpat)" \
+        || w54_svclock_hits="${w54_svclock_hits}${f}: cmdService missing lock dispatch
+"
+    printf '%s\n' "$w54_scmd" | grep -qE "($upat)" \
+        || w54_svclock_hits="${w54_svclock_hits}${f}: cmdService missing unlock dispatch
+"
+done <<'EOF_W54_2'
+clients/cpp/sync/src/un.cpp	^void[[:space:]]+cmd_service\(	service_lock|/lock	service_unlock|/unlock
+clients/d/sync/src/un.d	^void[[:space:]]+cmdService\(	serviceLock|/lock	serviceUnlock|/unlock
+EOF_W54_2
+# Groovy / Kotlin / Dart: reject image-only --lock/--unlock gating and require
+# service branch in parseArgs plus lock/unlock in cmdService.
+if [ -f clients/kotlin/sync/src/un.kt ]; then
+    w54_kt_io=$(grep -nHE '^[[:space:]]*if[[:space:]]*\([[:space:]]*result\.command[[:space:]]*==[[:space:]]*"image"[[:space:]]*\)[[:space:]]*result\.image(Lock|Unlock)' \
+        clients/kotlin/sync/src/un.kt 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w54_kt_io" ] && w54_svclock_hits="${w54_svclock_hits}${w54_kt_io}
+"
+    w54_kt_parse2=$(w39_brace_body clients/kotlin/sync/src/un.kt '^fun[[:space:]]+parseArgs\(' | grep -vE '^[[:space:]]*(//|\*)')
+    for fl in --lock --unlock; do
+        w54_kt_fl=$(printf '%s\n' "$w54_kt_parse2" | awk -v fl="$fl" '
+            !on && index($0, "\"" fl "\"") > 0 { on = 1; d = 0; opened = 0 }
+            on {
+                print
+                s = $0
+                o = gsub(/\{/, "{", s); c = gsub(/\}/, "}", s)
+                d += o - c
+                if (o > 0) opened = 1
+                if ((opened && d <= 0) || (!opened && index($0, "->") > 0 && $0 !~ /\{[[:space:]]*$/)) exit
+            }
+        ')
+        printf '%s\n' "$w54_kt_fl" | grep -qF '"service"' \
+            || w54_svclock_hits="${w54_svclock_hits}clients/kotlin/sync/src/un.kt: parseArgs ${fl} missing \"service\" branch
+"
+    done
+    w54_kt_svc=$(w39_brace_body clients/kotlin/sync/src/un.kt '^fun[[:space:]]+cmdService\(' | grep -vE '^[[:space:]]*(//|\*)')
+    printf '%s\n' "$w54_kt_svc" | grep -qE '(serviceLock|/lock)' \
+        || w54_svclock_hits="${w54_svclock_hits}clients/kotlin/sync/src/un.kt: cmdService missing serviceLock
+"
+    printf '%s\n' "$w54_kt_svc" | grep -qE '(serviceUnlock|/unlock)' \
+        || w54_svclock_hits="${w54_svclock_hits}clients/kotlin/sync/src/un.kt: cmdService missing serviceUnlock
+"
+fi
+if [ -f "$gr_src" ]; then
+    w54_gr_io=$(grep -nHE "^[[:space:]]*if[[:space:]]*\\([[:space:]]*args\\.command[[:space:]]*==[[:space:]]*['\"]image['\"][[:space:]]*\\)[[:space:]]*args\\.image(Lock|Unlock)" \
+        "$gr_src" 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w54_gr_io" ] && w54_svclock_hits="${w54_svclock_hits}${w54_gr_io}
+"
+    w54_gr_parse=$(w39_brace_body "$gr_src" '^def[[:space:]]+parseArgs\(' | grep -vE '^[[:space:]]*(//|\*)')
+    for fl in --lock --unlock; do
+        w54_gr_case=$(printf '%s\n' "$w54_gr_parse" | awk -v fl="$fl" '
+            !on && $0 ~ ("case[[:space:]]+[\x27\"]" fl "[\x27\"][[:space:]]*:") { on = 1; next }
+            on && $0 ~ /^[[:space:]]*(case[[:space:]]+|default[[:space:]]*:)/ { exit }
+            on { print }
+        ')
+        printf '%s\n' "$w54_gr_case" | grep -qE "['\"]service['\"]" \
+            || w54_svclock_hits="${w54_svclock_hits}${gr_src}: parseArgs ${fl} missing 'service' branch
+"
+    done
+    w54_gr_svc=$(w39_brace_body "$gr_src" '^def[[:space:]]+cmdService\(' | grep -vE '^[[:space:]]*(//|\*)')
+    printf '%s\n' "$w54_gr_svc" | grep -qE '(serviceLock|/lock)' \
+        || w54_svclock_hits="${w54_svclock_hits}${gr_src}: cmdService missing serviceLock
+"
+    printf '%s\n' "$w54_gr_svc" | grep -qE '(serviceUnlock|/unlock)' \
+        || w54_svclock_hits="${w54_svclock_hits}${gr_src}: cmdService missing serviceUnlock
+"
+fi
+if [ -f clients/dart/sync/src/un.dart ]; then
+    w54_dt_parse=$(w39_brace_body clients/dart/sync/src/un.dart '^Args[[:space:]]+parseArgs\(' | grep -vE '^[[:space:]]*(//|\*)')
+    for fl in --lock --unlock; do
+        w54_dt_case=$(printf '%s\n' "$w54_dt_parse" | awk -v fl="$fl" '
+            !on && $0 ~ ("case[[:space:]]+[\x27\"]" fl "[\x27\"][[:space:]]*:") { on = 1; next }
+            on && $0 ~ /^[[:space:]]*(case[[:space:]]+|default[[:space:]]*:)/ { exit }
+            on { print }
+        ')
+        printf '%s\n' "$w54_dt_case" | grep -qE "['\"]service['\"]" \
+            || w54_svclock_hits="${w54_svclock_hits}clients/dart/sync/src/un.dart: parseArgs ${fl} missing 'service' branch
+"
+    done
+    w54_dt_svc=$(w39_brace_body clients/dart/sync/src/un.dart '^Future<void>[[:space:]]+cmdService\(' | grep -vE '^[[:space:]]*(//|\*)')
+    printf '%s\n' "$w54_dt_svc" | grep -qE '(serviceLock|/lock)' \
+        || w54_svclock_hits="${w54_svclock_hits}clients/dart/sync/src/un.dart: cmdService missing serviceLock
+"
+    printf '%s\n' "$w54_dt_svc" | grep -qE '(serviceUnlock|/unlock)' \
+        || w54_svclock_hits="${w54_svclock_hits}clients/dart/sync/src/un.dart: cmdService missing serviceUnlock
+"
+fi
+if [ -f "$ex_src" ]; then
+    grep -qE 'defp?[[:space:]]+service_command\([[:space:]]*\[[[:space:]]*"--lock"' "$ex_src" \
+        || w54_svclock_hits="${w54_svclock_hits}${ex_src}: service_command missing --lock clause
+"
+    grep -qE 'defp?[[:space:]]+service_command\([[:space:]]*\[[[:space:]]*"--unlock"' "$ex_src" \
+        || w54_svclock_hits="${w54_svclock_hits}${ex_src}: service_command missing --unlock clause
+"
+fi
+if [ -f "$erl_src" ]; then
+    grep -qE '^[[:space:]]*service_command\([[:space:]]*\[[[:space:]]*"--lock"' "$erl_src" \
+        || w54_svclock_hits="${w54_svclock_hits}${erl_src}: service_command missing --lock clause
+"
+    grep -qE '^[[:space:]]*service_command\([[:space:]]*\[[[:space:]]*"--unlock"' "$erl_src" \
+        || w54_svclock_hits="${w54_svclock_hits}${erl_src}: service_command missing --unlock clause
+"
+fi
+if [ -f "$hs_src" ]; then
+    grep -qE 'parseServiceArgs[[:space:]]+\("--lock"' "$hs_src" \
+        || w54_svclock_hits="${w54_svclock_hits}${hs_src}: parseServiceArgs missing --lock
+"
+    grep -qE 'parseServiceArgs[[:space:]]+\("--unlock"' "$hs_src" \
+        || w54_svclock_hits="${w54_svclock_hits}${hs_src}: parseServiceArgs missing --unlock
+"
+    grep -qE 'ServiceLock[[:space:]]' "$hs_src" \
+        || w54_svclock_hits="${w54_svclock_hits}${hs_src}: ServiceLock dispatch missing
+"
+    grep -qE 'ServiceUnlock[[:space:]]' "$hs_src" \
+        || w54_svclock_hits="${w54_svclock_hits}${hs_src}: ServiceUnlock dispatch missing
+"
+fi
+if [ -f "$clj_src" ]; then
+    w54_clj_svc=$(w53_paren_body "$clj_src" '^\(defn[[:space:]]+service-command[[:space:]]' | grep -vE '^[[:space:]]*;')
+    printf '%s\n' "$w54_clj_svc" | grep -qE '(service-lock|/lock)' \
+        || w54_svclock_hits="${w54_svclock_hits}${clj_src}: service-command missing service-lock
+"
+    printf '%s\n' "$w54_clj_svc" | grep -qE '(service-unlock|/unlock)' \
+        || w54_svclock_hits="${w54_svclock_hits}${clj_src}: service-command missing service-unlock
+"
+fi
+if [ -f "$lisp_src" ]; then
+    w54_lisp_svc=$(awk '
+        !on && /\(string=[[:space:]]+\(first[[:space:]]+args\)[[:space:]]+"service"\)/ { on = 1; d = 0 }
+        on {
+            print
+            s = $0
+            sub(/;.*$/, "", s)
+            d += gsub(/\(/, "(", s) - gsub(/\)/, ")", s)
+            if (d <= 0) exit
+        }
+    ' "$lisp_src" 2>/dev/null | grep -vE '^[[:space:]]*;')
+    printf '%s\n' "$w54_lisp_svc" | grep -qF -- '"--lock"' \
+        || w54_svclock_hits="${w54_svclock_hits}${lisp_src}: service CLI missing --lock
+"
+    printf '%s\n' "$w54_lisp_svc" | grep -qF -- '"--unlock"' \
+        || w54_svclock_hits="${w54_svclock_hits}${lisp_src}: service CLI missing --unlock
+"
+fi
+if [ -f "$scm_src" ]; then
+    w54_scm_svc=$(awk '
+        !on && /\(equal\?[[:space:]]+\(car[[:space:]]+args\)[[:space:]]+"service"\)/ { on = 1; d = 0 }
+        on {
+            print
+            s = $0
+            sub(/;.*$/, "", s)
+            d += gsub(/\(/, "(", s) - gsub(/\)/, ")", s)
+            if (d <= 0) exit
+        }
+    ' "$scm_src" 2>/dev/null | grep -vE '^[[:space:]]*;')
+    printf '%s\n' "$w54_scm_svc" | grep -qF -- '"--lock"' \
+        || w54_svclock_hits="${w54_svclock_hits}${scm_src}: service CLI missing --lock
+"
+    printf '%s\n' "$w54_scm_svc" | grep -qF -- '"--unlock"' \
+        || w54_svclock_hits="${w54_svclock_hits}${scm_src}: service CLI missing --unlock
+"
+fi
+if [ -f clients/lua/sync/src/un.lua ]; then
+    w54_lua_svc=$(awk '
+        /^[[:space:]]*elseif[[:space:]]+cmd[[:space:]]*==[[:space:]]*"service"[[:space:]]+then/ { on = 1; next }
+        on && /^[[:space:]]*elseif[[:space:]]+cmd[[:space:]]*==[[:space:]]*"/ { exit }
+        on { print }
+    ' clients/lua/sync/src/un.lua 2>/dev/null | grep -vE '^[[:space:]]*--')
+    printf '%s\n' "$w54_lua_svc" | grep -qF -- '"--lock"' \
+        || w54_svclock_hits="${w54_svclock_hits}clients/lua/sync/src/un.lua: service CLI missing --lock
+"
+    printf '%s\n' "$w54_lua_svc" | grep -qF -- '"--unlock"' \
+        || w54_svclock_hits="${w54_svclock_hits}clients/lua/sync/src/un.lua: service CLI missing --unlock
+"
+fi
+if [ -f clients/julia/sync/src/un.jl ]; then
+    w54_jl_svc=$(awk '
+        /^function[[:space:]]+cmd_service\(/ { on = 1; print; next }
+        on && /^end[[:space:]]*$/ { print; exit }
+        on { print }
+    ' clients/julia/sync/src/un.jl 2>/dev/null | grep -vE '^[[:space:]]*#')
+    printf '%s\n' "$w54_jl_svc" | grep -qE '(service_lock|/lock)' \
+        || w54_svclock_hits="${w54_svclock_hits}clients/julia/sync/src/un.jl: cmd_service missing service_lock
+"
+    printf '%s\n' "$w54_jl_svc" | grep -qE '(service_unlock|/unlock)' \
+        || w54_svclock_hits="${w54_svclock_hits}clients/julia/sync/src/un.jl: cmd_service missing service_unlock
+"
+fi
+if [ -f clients/raku/sync/src/un.raku ]; then
+    w54_rk_svc=$(w39_brace_body clients/raku/sync/src/un.raku '^sub[[:space:]]+cmd-service\(' | grep -vE '^[[:space:]]*#')
+    printf '%s\n' "$w54_rk_svc" | grep -qF -- '--lock' \
+        || w54_svclock_hits="${w54_svclock_hits}clients/raku/sync/src/un.raku: cmd-service missing --lock
+"
+    printf '%s\n' "$w54_rk_svc" | grep -qF -- '--unlock' \
+        || w54_svclock_hits="${w54_svclock_hits}clients/raku/sync/src/un.raku: cmd-service missing --unlock
+"
+fi
+if [ -n "$w54_svclock_hits" ]; then
+    echo "FAIL: service CLI --lock/--unlock wiring missing or image-only gated (Wave 54-2)"
+    printf '%s' "$w54_svclock_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 54-3: reject unguarded --vcpu parse patterns across U1-U4.
+w54_vcpu_hits=""
+for spec in \
+    'clients/d/sync/src/un.d:(vcpu|resizeVcpu)[[:space:]]*=[[:space:]]*to!int\(args\[\+\+i\]\)' \
+    'clients/nim/sync/src/un.nim:vcpu[[:space:]]*=[[:space:]]*parseInt\(args\[i\+1\]\)' \
+    'clients/fsharp/sync/src/un.fs:int[[:space:]]+argv\.\[i\]' \
+    'clients/java/sync/src/Un.java:vcpu[[:space:]]*=[[:space:]]*Integer\.parseInt\(args\[\+\+i\]\)' \
+    'clients/java/async/src/UnsandboxAsync.java:vcpu[[:space:]]*=[[:space:]]*Integer\.parseInt\(args\[\+\+i\]\)' \
+    'clients/crystal/sync/src/un.cr:args\[:vcpu\][[:space:]]*=[[:space:]]*v\.to_i' \
+    'clients/fortran/sync/src/un.f90:read\(arg,[[:space:]]*\*\)[[:space:]]*resize_vcpu' \
+    'clients/raku/sync/src/un.raku:\$vcpu[[:space:]]*=[[:space:]]*@args\[\$i\]\.Int' \
+    'clients/perl/sync/src/un.pl:\$options\{vcpu\}[[:space:]]*=[[:space:]]*int\(\$ARGV\[\+\+\$i\]\)' \
+    'clients/php/sync/src/un.php:\(int\)\(\$argv\[\$i\][[:space:]]*\?\?[[:space:]]*1\)' \
+    'clients/php/async/src/UnsandboxAsync.php:\(int\)\(\$argv\[\$i\][[:space:]]*\?\?[[:space:]]*1\)' \
+    'clients/swift/sync/src/un.swift:Int\(args\[i\]\)[[:space:]]*\?\?[[:space:]]*1' \
+    'clients/objective-c/sync/src/un.m:\[\[args[[:space:]]+objectAtIndex:\+\+i\][[:space:]]+intValue\]' \
+    'clients/rust/sync/src/lib.rs:opts\.vcpu[[:space:]]*=[[:space:]]*args\[i[[:space:]]*\+[[:space:]]*1\]\.parse\(\)\.ok\(\)' \
+    'clients/rust/async/src/lib.rs:opts\.vcpu[[:space:]]*=[[:space:]]*args\[i[[:space:]]*\+[[:space:]]*1\]\.parse\(\)\.ok\(\)'; do
+    f="${spec%%:*}"
+    pat="${spec#*:}"
+    [ -f "$f" ] || continue
+    h=$(grep -nHE -- "$pat" "$f" 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$h" ] && w54_vcpu_hits="${w54_vcpu_hits}${h}
+"
+done
+# Zig: reject unguarded parseInt(i32, args[i], 10) catch 0 without 1..8 bounds check.
+if [ -f clients/zig/sync/src/un.zig ]; then
+    w54_zig_v=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*\/\//) continue
+                if (L[i] !~ /parseInt\(i32,[[:space:]]*args\[i\],[[:space:]]*10\)[[:space:]]*catch[[:space:]]*0/) continue
+                ctx = L[i]
+                for (j = i + 1; j <= i + 3 && j <= NR; j++) ctx = ctx " " L[j]
+                if (L[i] ~ /vcpu[[:space:]]*=/ || ctx !~ /<[[:space:]]*1/ || ctx !~ />[[:space:]]*8/) {
+                    print FILENAME ":" i ":" L[i]
+                }
+            }
+        }
+    ' clients/zig/sync/src/un.zig 2>/dev/null)
+    [ -n "$w54_zig_v" ] && w54_vcpu_hits="${w54_vcpu_hits}${w54_zig_v}
+"
+fi
+# .NET sync & async: reject int.TryParse(args[++i], out result.Vcpu) without < 1 / > 8 bounds.
+for dnf in clients/dotnet/sync/src/Un.cs clients/dotnet/async/src/Un.cs; do
+    [ -f "$dnf" ] || continue
+    w54_dn_v=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*\/\//) continue
+                if (L[i] !~ /int\.TryParse\(args\[\+\+i\],[[:space:]]*out[[:space:]]+result\.Vcpu\)/) continue
+                ctx = L[i]
+                for (j = i + 1; j <= i + 3 && j <= NR; j++) ctx = ctx " " L[j]
+                if (ctx !~ /<[[:space:]]*1/ || ctx !~ />[[:space:]]*8/) {
+                    print FILENAME ":" i ":" L[i]
+                }
+            }
+        }
+    ' "$dnf" 2>/dev/null)
+    [ -n "$w54_dn_v" ] && w54_vcpu_hits="${w54_vcpu_hits}${w54_dn_v}
+"
+done
+if [ -n "$w54_vcpu_hits" ]; then
+    echo "FAIL: unguarded --vcpu parsing regression (Wave 54-3)"
+    printf '%s' "$w54_vcpu_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 54-4: failed/timeout/cancelled status guards must accompany exit_code
+# handling in Perl, Python sync/async, Lua, Crystal, Groovy, Dart, and Elixir.
+w54_rc_hits=""
+w54_check_exit_status() {
+    local f="$1" pat="$2" win="$3"
+    [ -f "$f" ] || return 0
+    W54_PAT="$pat" awk -v W="$win" '
+        BEGIN { P = ENVIRON["W54_PAT"] }
+        function iscomment(s) { return s ~ /^[[:space:]]*(\/\/|#|;|--|\*)/ }
+        { L[NR] = $0 }
+        END {
+            found = 0
+            for (i = 1; i <= NR; i++) {
+                if (iscomment(L[i]) || L[i] !~ P) continue
+                found++
+                lo = (i - 3 > 1) ? i - 3 : 1
+                hi = (i + W < NR) ? i + W : NR
+                ctx = ""
+                for (j = lo; j <= hi; j++) if (!iscomment(L[j])) ctx = ctx " " L[j]
+                if (ctx !~ /failed/ || ctx !~ /timeout/ || ctx !~ /cancelled/) {
+                    print FILENAME ":" i ": exit_code without failed/timeout/cancelled guard: " L[i]
+                }
+            }
+            if (!found) print FILENAME ": no exit_code handler matched"
+        }
+    ' "$f" 2>/dev/null
+}
+while IFS=$'\t' read -r f win pat; do
+    h=$(w54_check_exit_status "$f" "$pat" "$win")
+    [ -n "$h" ] && w54_rc_hits="${w54_rc_hits}${h}
+"
+done <<'EOF_W54_4'
+clients/perl/sync/src/un.pl	6	\$result->\{exit_code\}[[:space:]]*//
+clients/python/sync/src/un.py	30	(result|exec_result)\.get\("exit_code",
+clients/python/async/src/un_async.py	30	(result|exec_result)\.get\("exit_code",
+clients/lua/sync/src/un.lua	12	tonumber\(result\.exit_code\)
+clients/crystal/sync/src/un.cr	18	result\["exit_code"\]\?
+clients/groovy/sync/src/un.groovy	12	(def[[:space:]]+ec[[:space:]]*=[[:space:]]*result\.exit_code|output\.exit_code[[:space:]]+instanceof)
+clients/dart/sync/src/un.dart	18	result\['exit_code'\]
+clients/elixir/sync/src/un.ex	12	(job\["exit_code"\]|extract_json_int\(response,[[:space:]]*"exit_code"\)|case[[:space:]]+result\["exit_code"\])
+EOF_W54_4
+if [ -n "$w54_rc_hits" ]; then
+    echo "FAIL: exit_code handling missing failed/timeout/cancelled status guard (Wave 54-4)"
+    printf '%s' "$w54_rc_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

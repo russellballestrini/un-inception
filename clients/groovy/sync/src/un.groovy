@@ -2429,6 +2429,8 @@ class Args {
     String serviceTail = null
     String serviceSleep = null
     String serviceWake = null
+    String serviceLock = null
+    String serviceUnlock = null
     String serviceDestroy = null
     String serviceRedeploy = null
     String serviceExecute = null
@@ -2446,6 +2448,8 @@ class Args {
     Boolean snapshotList = false
     String snapshotInfo = null
     String snapshotDelete = null
+    String snapshotLock = null
+    String snapshotUnlock = null
     String snapshotClone = null
     String snapshotType = null
     String snapshotName = null
@@ -2802,6 +2806,18 @@ def cmdSnapshot(args) {
         return
     }
 
+    if (args.snapshotLock) {
+        snapshotLock(args.snapshotLock, [publicKey: publicKey, secretKey: secretKey])
+        println("${GREEN}Snapshot locked: ${args.snapshotLock}${RESET}")
+        return
+    }
+
+    if (args.snapshotUnlock) {
+        snapshotUnlock(args.snapshotUnlock, [publicKey: publicKey, secretKey: secretKey])
+        println("${GREEN}Snapshot unlocked: ${args.snapshotUnlock}${RESET}")
+        return
+    }
+
     if (args.snapshotClone) {
         if (!args.snapshotType) {
             System.err.println("${RED}Error: --type required (session or service)${RESET}")
@@ -2817,7 +2833,7 @@ def cmdSnapshot(args) {
         return
     }
 
-    System.err.println("Error: Use --list, --info ID, --delete ID, or --clone ID --type TYPE")
+    System.err.println("Error: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, or --clone ID --type TYPE")
     System.exit(1)
 }
 
@@ -3354,6 +3370,18 @@ def cmdService(args) {
         return
     }
 
+    if (args.serviceLock) {
+        serviceLock(args.serviceLock, [publicKey: publicKey, secretKey: secretKey])
+        println("${GREEN}Service locked: ${args.serviceLock}${RESET}")
+        return
+    }
+
+    if (args.serviceUnlock) {
+        serviceUnlock(args.serviceUnlock, [publicKey: publicKey, secretKey: secretKey])
+        println("${GREEN}Service unlocked: ${args.serviceUnlock}${RESET}")
+        return
+    }
+
     if (args.serviceDestroy) {
         executeDestructive("/services/${pathId(args.serviceDestroy, 'service ID')}", 'DELETE', null, publicKey, secretKey)
         println("${GREEN}Service destroyed: ${args.serviceDestroy}${RESET}")
@@ -3413,6 +3441,7 @@ def cmdService(args) {
         if (output.stdout) print("${BLUE}${output.stdout}${RESET}")
         if (output.stderr) System.err.print("${RED}${output.stderr}${RESET}")
         def rc = (output.exit_code instanceof Number) ? ((Number) output.exit_code).intValue() : 0
+        if (rc == 0 && (output.status?.toString() in ['failed', 'timeout', 'cancelled'])) rc = 1
         if (rc != 0) System.exit(rc > 0 && rc < 256 ? rc : 1)
         return
     }
@@ -3664,10 +3693,24 @@ def parseArgs(argv) {
                 else args.snapshotClone = argv[++i]
                 break
             case '--lock':
-                if (args.command == 'image') args.imageLock = argv[++i]
+                if (i + 1 >= argv.size()) {
+                    System.err.println("${RED}Error: --lock requires an ID${RESET}")
+                    System.exit(1)
+                }
+                def lockId = argv[++i]
+                if (args.command == 'service') args.serviceLock = lockId
+                else if (args.command == 'snapshot') args.snapshotLock = lockId
+                else if (args.command == 'image') args.imageLock = lockId
                 break
             case '--unlock':
-                if (args.command == 'image') args.imageUnlock = argv[++i]
+                if (i + 1 >= argv.size()) {
+                    System.err.println("${RED}Error: --unlock requires an ID${RESET}")
+                    System.exit(1)
+                }
+                def unlockId = argv[++i]
+                if (args.command == 'service') args.serviceUnlock = unlockId
+                else if (args.command == 'snapshot') args.snapshotUnlock = unlockId
+                else if (args.command == 'image') args.imageUnlock = unlockId
                 break
             case '--publish':
                 if (args.command == 'image') args.imagePublish = argv[++i]

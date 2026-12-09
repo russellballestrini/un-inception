@@ -2305,6 +2305,46 @@ void serviceEnvDelete(NSString* serviceId, NSString* publicKey, NSString* secret
 // CLI Commands
 // ============================================================================
 
+int UNParseVcpuCLI(NSString* flag, NSArray* args, NSUInteger* idx) {
+    NSString* raw;
+    const char* s;
+    size_t j;
+    size_t len;
+    long val;
+
+    if (*idx + 1 >= [args count]) {
+        fprintf(stderr, "%sError: %s requires an integer between 1 and 8%s\n",
+                [RED UTF8String], [flag UTF8String], [RESET UTF8String]);
+        exit(1);
+    }
+    *idx = *idx + 1;
+    raw = [args objectAtIndex:*idx];
+    s = [raw UTF8String];
+    len = s ? strlen(s) : 0;
+    if (len == 0) {
+        fprintf(stderr, "%sError: %s must be an integer between 1 and 8%s\n",
+                [RED UTF8String], [flag UTF8String], [RESET UTF8String]);
+        exit(1);
+    }
+    val = 0;
+    for (j = 0; j < len; j++) {
+        if (s[j] < '0' || s[j] > '9') {
+            fprintf(stderr, "%sError: %s must be an integer between 1 and 8%s\n",
+                    [RED UTF8String], [flag UTF8String], [RESET UTF8String]);
+            exit(1);
+        }
+        if (val <= 8) {
+            val = val * 10 + (long)(s[j] - '0');
+        }
+    }
+    if (val < 1 || val > 8) {
+        fprintf(stderr, "%sError: %s must be between 1 and 8%s\n",
+                [RED UTF8String], [flag UTF8String], [RESET UTF8String]);
+        exit(1);
+    }
+    return (int)val;
+}
+
 void cmdExecute(NSArray* args) {
     NSString* publicKey, *secretKey;
     UNGetApiKeysCLI(&publicKey, &secretKey);
@@ -2339,8 +2379,8 @@ void cmdExecute(NSArray* args) {
                 artifacts = YES;
             } else if (([arg isEqualToString:@"-n"] || [arg isEqualToString:@"--network"]) && i + 1 < [args count]) {
                 network = [args objectAtIndex:++i];
-            } else if (([arg isEqualToString:@"-v"] || [arg isEqualToString:@"--vcpu"]) && i + 1 < [args count]) {
-                vcpu = [[args objectAtIndex:++i] intValue];
+            } else if ([arg isEqualToString:@"-v"] || [arg isEqualToString:@"--vcpu"]) {
+                vcpu = UNParseVcpuCLI(arg, args, &i);
             } else if (![arg hasPrefix:@"-"]) {
                 sourceFile = arg;
             }
@@ -2571,8 +2611,8 @@ void cmdSession(NSArray* args) {
                 [inputFiles addObject:[args objectAtIndex:++i]];
             } else if (([arg isEqualToString:@"-n"] || [arg isEqualToString:@"--network"]) && i + 1 < [args count]) {
                 network = [args objectAtIndex:++i];
-            } else if (([arg isEqualToString:@"-v"] || [arg isEqualToString:@"--vcpu"]) && i + 1 < [args count]) {
-                vcpu = [[args objectAtIndex:++i] intValue];
+            } else if ([arg isEqualToString:@"-v"] || [arg isEqualToString:@"--vcpu"]) {
+                vcpu = UNParseVcpuCLI(arg, args, &i);
             }
         }
     }
@@ -2858,8 +2898,8 @@ void cmdService(NSArray* args) {
                 envFile = [args objectAtIndex:++i];
             } else if (([arg isEqualToString:@"-n"] || [arg isEqualToString:@"--network"]) && i + 1 < [args count]) {
                 network = [args objectAtIndex:++i];
-            } else if (([arg isEqualToString:@"-v"] || [arg isEqualToString:@"--vcpu"]) && i + 1 < [args count]) {
-                vcpu = [[args objectAtIndex:++i] intValue];
+            } else if ([arg isEqualToString:@"-v"] || [arg isEqualToString:@"--vcpu"]) {
+                vcpu = UNParseVcpuCLI(arg, args, &i);
             } else if ([arg isEqualToString:@"--unfreeze-on-demand"]) {
                 unfreezeOnDemand = YES;
             } else if ([arg isEqualToString:@"--set-unfreeze-on-demand"] && i + 2 < [args count]) {

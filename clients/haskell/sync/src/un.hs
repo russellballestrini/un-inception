@@ -295,6 +295,7 @@ data ServiceOpts = ServiceOpts
 
 data ServiceAction = ServiceList | ServiceInfo String | ServiceLogs String
                    | ServiceSleep String | ServiceWake String | ServiceDestroy String
+                   | ServiceLock String | ServiceUnlock String
                    | ServiceResize String | ServiceRedeploy String | ServiceExecute String String | ServiceDumpBootstrap String (Maybe String)
                    | ServiceCreate | ServiceSnapshot String | ServiceRestore String
                    | ServiceEnv String (Maybe String)  -- action, target
@@ -416,10 +417,15 @@ parseImage args = return $ parseImageArgs args defaultImageOpts
     parseImageArgs (_:rest) opts = parseImageArgs rest opts
 
 parseSession :: [String] -> IO SessionOpts
-parseSession args = return $ parseSessionArgs args defaultSessionOpts
+parseSession args = case parseSessionArgs args defaultSessionOpts of
+  Right opts -> return opts
+  Left msg -> do
+    hPutStrLn stderr $ red ++ msg ++ reset
+    exitFailure
   where
     defaultSessionOpts = SessionOpts SessionCreate Nothing Nothing Nothing [] Nothing Nothing False
-    parseSessionArgs [] opts = opts
+    parseSessionArgs :: [String] -> SessionOpts -> Either String SessionOpts
+    parseSessionArgs [] opts = Right opts
     parseSessionArgs ("--list":rest) opts = parseSessionArgs rest opts { sessAction = SessionList }
     parseSessionArgs ("--kill":id:rest) opts = parseSessionArgs rest opts { sessAction = SessionKill id }
     parseSessionArgs ("--boost":id:rest) opts = parseSessionArgs rest opts { sessAction = SessionBoost id }
@@ -433,13 +439,16 @@ parseSession args = return $ parseSessionArgs args defaultSessionOpts
     parseSessionArgs ("--hot":rest) opts = parseSessionArgs rest opts { sessHot = True }
     parseSessionArgs ("-n":net:rest) opts = parseSessionArgs rest opts { sessNetwork = Just net }
     parseSessionArgs ("--network":net:rest) opts = parseSessionArgs rest opts { sessNetwork = Just net }
-    parseSessionArgs ("-v":v:rest) opts = parseSessionArgs rest opts { sessVcpu = Just (parseVcpu v) }
-    parseSessionArgs ("--vcpu":v:rest) opts = parseSessionArgs rest opts { sessVcpu = Just (parseVcpu v) }
+    parseSessionArgs ("-v":v:rest) opts = case reads v :: [(Int, String)] of
+      [(n, "")] | n >= 1 && n <= 8 -> parseSessionArgs rest opts { sessVcpu = Just n }
+      _ -> Left $ "Error: -v requires an integer 1-8, got: " ++ v
+    parseSessionArgs ("-v":[]) _ = Left "Error: -v requires an integer 1-8"
+    parseSessionArgs ("--vcpu":v:rest) opts = case reads v :: [(Int, String)] of
+      [(n, "")] | n >= 1 && n <= 8 -> parseSessionArgs rest opts { sessVcpu = Just n }
+      _ -> Left $ "Error: --vcpu requires an integer 1-8, got: " ++ v
+    parseSessionArgs ("--vcpu":[]) _ = Left "Error: --vcpu requires an integer 1-8"
     parseSessionArgs ("-f":f:rest) opts = parseSessionArgs rest opts { sessFiles = sessFiles opts ++ [f] }
     parseSessionArgs (_:rest) opts = parseSessionArgs rest opts
-    parseVcpu s = case reads s of
-      [(n, "")] -> n
-      _ -> -1
 
 parseService :: [String] -> IO ServiceOpts
 parseService args = case parseServiceArgs args defaultServiceOpts of
@@ -457,6 +466,10 @@ parseService args = case parseServiceArgs args defaultServiceOpts of
     parseServiceArgs ("--freeze":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceSleep id }
     parseServiceArgs ("--unfreeze":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceWake id }
     parseServiceArgs ("--destroy":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceDestroy id }
+    parseServiceArgs ("--lock":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceLock id }
+    parseServiceArgs ("--lock":[]) _ = Left "Error: --lock requires a service ID"
+    parseServiceArgs ("--unlock":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceUnlock id }
+    parseServiceArgs ("--unlock":[]) _ = Left "Error: --unlock requires a service ID"
     parseServiceArgs ("--resize":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceResize id }
     parseServiceArgs ("--redeploy":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceRedeploy id }
     parseServiceArgs ("--snapshot":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceSnapshot id }
@@ -1681,6 +1694,17 @@ serviceCommand opts = do
       result <- curlDeleteWithSudo apiKey ((apiBase ++ "/services/") ++ validateResourceId sid)
       case result of
         SudoSuccess _ -> putStrLn $ green ++ "Service destroyed: " ++ sid ++ reset
+        SudoCancelled -> exitFailure
+        SudoError msg -> do
+          hPutStrLn stderr $ red ++ "Error: " ++ msg ++ reset
+          exitFailure
+    ServiceLock sid -> do
+      (_, _, _) <- curlPost apiKey ((apiBase ++ "/services/") ++ validateResourceId sid ++ "/lock") "{}"
+      putStrLn $ green ++ "Service locked: " ++ sid ++ reset
+    ServiceUnlock sid -> do
+      result <- curlPostWithSudo apiKey ((apiBase ++ "/services/") ++ validateResourceId sid ++ "/unlock") "{}"
+      case result of
+        SudoSuccess _ -> putStrLn $ green ++ "Service unlocked: " ++ sid ++ reset
         SudoCancelled -> exitFailure
         SudoError msg -> do
           hPutStrLn stderr $ red ++ "Error: " ++ msg ++ reset

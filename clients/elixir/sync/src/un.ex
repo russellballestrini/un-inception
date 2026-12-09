@@ -1611,24 +1611,42 @@ defmodule Un do
     case safe_mini_json(response) do
       %{} = m ->
         job = unwrap_job_result(m)
-        exit_code = if is_integer(job["exit_code"]), do: job["exit_code"], else: nil
+        raw_exit_code = if is_integer(job["exit_code"]), do: job["exit_code"], else: nil
+        terminal_err = job["status"] in ["failed", "timeout", "cancelled"]
+
+        {exit_code, success} =
+          if terminal_err and raw_exit_code in [nil, 0] do
+            {1, false}
+          else
+            {raw_exit_code || 0, not terminal_err and raw_exit_code == 0}
+          end
 
         %{
-          success: exit_code == 0,
+          success: success,
           stdout: json_string_or_nil(job["stdout"]) || "",
           stderr: json_string_or_nil(job["stderr"]) || "",
-          exit_code: exit_code || 0,
+          exit_code: exit_code,
           job_id: json_string_or_nil(job["job_id"]),
           language: json_string_or_nil(job["language"]),
           execution_time: nil
         }
 
       _ ->
+        raw_exit_code = extract_json_int(response, "exit_code")
+        terminal_err = extract_json_value(response, "status") in ["failed", "timeout", "cancelled"]
+
+        {exit_code, success} =
+          if terminal_err and raw_exit_code in [nil, 0] do
+            {1, false}
+          else
+            {raw_exit_code || 0, not terminal_err and raw_exit_code == 0}
+          end
+
         %{
-          success: extract_json_int(response, "exit_code") == 0,
+          success: success,
           stdout: extract_json_value(response, "stdout") || "",
           stderr: extract_json_value(response, "stderr") || "",
-          exit_code: extract_json_int(response, "exit_code") || 0,
+          exit_code: exit_code,
           job_id: extract_json_value(response, "job_id"),
           language: extract_json_value(response, "language"),
           execution_time: nil
@@ -2196,6 +2214,27 @@ defmodule Un do
         IO.puts("#{@green}Service destroyed: #{service_id}#{@reset}")
       {:ok, _} ->
         IO.puts("#{@green}Service destroyed: #{service_id}#{@reset}")
+      {:error, :cancelled} ->
+        System.halt(1)
+      {:error, msg} ->
+        IO.puts(:stderr, "#{@red}Error: #{msg}#{@reset}")
+        System.halt(1)
+    end
+  end
+
+  defp service_command(["--lock", service_id | _]) do
+    api_key = get_api_key()
+    curl_post(api_key, "/services/#{cli_resource_id(service_id)}/lock", "{}")
+    IO.puts("#{@green}Service locked: #{service_id}#{@reset}")
+  end
+
+  defp service_command(["--unlock", service_id | _]) do
+    api_key = get_api_key()
+    case curl_post_with_sudo(api_key, "/services/#{cli_resource_id(service_id)}/unlock", "{}") do
+      {:ok, _, _} ->
+        IO.puts("#{@green}Service unlocked: #{service_id}#{@reset}")
+      {:ok, _} ->
+        IO.puts("#{@green}Service unlocked: #{service_id}#{@reset}")
       {:error, :cancelled} ->
         System.halt(1)
       {:error, msg} ->

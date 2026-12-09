@@ -947,6 +947,10 @@ def cmd_session(args)
       STDERR.print RED, stderr, RESET
     end
     rc = result["exit_code"]?.try(&.as_i?) || 0
+    status = result["status"]?.try(&.as_s?)
+    if rc == 0 && status && ["failed", "timeout", "cancelled"].includes?(status)
+      rc = 1
+    end
     exit(rc > 0 && rc < 256 ? rc : 1) if rc != 0
     return
   end
@@ -2077,6 +2081,10 @@ def cmd_service(args)
       STDERR.print RED, stderr, RESET
     end
     rc = result["exit_code"]?.try(&.as_i?) || 0
+    status = result["status"]?.try(&.as_s?)
+    if rc == 0 && status && ["failed", "timeout", "cancelled"].includes?(status)
+      rc = 1
+    end
     exit(rc > 0 && rc < 256 ? rc : 1) if rc != 0
     return
   end
@@ -2469,7 +2477,15 @@ def main
     opts.on("--dump-bootstrap=ID", "Dump bootstrap script") { |id| args[:dump_bootstrap] = id }
     opts.on("--dump-file=FILE", "File to save bootstrap (with --dump-bootstrap)") { |file| args[:dump_file] = file }
     opts.on("--resize=ID", "Resize service vCPU") { |id| args[:resize] = id }
-    opts.on("-v VCPU", "--vcpu=VCPU", "vCPU count (1-8) for resize/boost") { |v| args[:vcpu] = v.to_i }
+    opts.on("-v VCPU", "--vcpu=VCPU", "vCPU count (1-8) for resize/boost") { |v|
+      n = v.matches?(/\A[0-9]+\z/) ? v.to_i? : nil
+      if n && n >= 1 && n <= 8
+        args[:vcpu] = n
+      else
+        STDERR.puts "#{RED}Error: --vcpu must be an integer between 1 and 8#{RESET}"
+        exit 1
+      end
+    }
     opts.on("--name=NAME", "Service/snapshot name") { |n| args[:name] = n }
     opts.on("--ports=PORTS", "Comma-separated ports") { |p| args[:ports] = p }
     opts.on("--domains=DOMAINS", "Comma-separated domains") { |d| args[:domains] = d }

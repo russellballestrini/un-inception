@@ -2032,7 +2032,12 @@ Requires a partner API key with log access enabled."
                         exit 1
                     }
                     incr i
-                    set svc_vcpu [lindex $args $i]
+                    set val [lindex $args $i]
+                    if {![string is integer -strict $val] || $val < 1 || $val > 8} {
+                        puts stderr "${RED}Error: $arg requires an integer 1-8, got: $val${RESET}"
+                        exit 1
+                    }
+                    set svc_vcpu $val
                 }
                 -e - --env {
                     if {$i + 1 >= [llength $args]} {
@@ -2727,8 +2732,8 @@ Environment:
                     }
                     -n - --network { set exec_network $val }
                     -v - --vcpu {
-                        if {![string is integer -strict $val] || $val <= 0} {
-                            puts stderr "${RED}Error: invalid vcpu '$val' (expected a positive integer)${RESET}"
+                        if {![string is integer -strict $val] || $val < 1 || $val > 8} {
+                            puts stderr "${RED}Error: invalid vcpu '$val' (expected integer 1-8)${RESET}"
                             exit 1
                         }
                         set exec_vcpu $val

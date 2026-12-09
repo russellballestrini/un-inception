@@ -3192,6 +3192,7 @@ type CLIOptions struct {
 	Network   string
 	OS        string // --os: "linux" or "freebsd"; empty means omit the field
 	VCPU      int
+	VCPUError string
 	Yes       bool
 	Help      bool
 
@@ -5740,11 +5741,27 @@ func parseGlobalFlags(args []string) (*CLIOptions, []string) {
 				opts.OS = osMissingValue
 			}
 		case arg == "-v" || arg == "--vcpu":
-			if i+1 < len(args) {
-				if v, err := strconv.Atoi(args[i+1]); err == nil {
+			if i+1 >= len(args) {
+				opts.VCPUError = fmt.Sprintf("%s requires an integer between 1 and 8", arg)
+			} else {
+				raw := args[i+1]
+				v, err := strconv.Atoi(raw)
+				if err != nil || v < 1 || v > 8 {
+					opts.VCPUError = fmt.Sprintf("invalid %s '%s' (expected integer 1-8)", arg, raw)
+				} else {
 					opts.VCPU = v
+					opts.VCPUError = ""
 				}
 				i++
+			}
+		case strings.HasPrefix(arg, "--vcpu="):
+			raw := strings.TrimPrefix(arg, "--vcpu=")
+			v, err := strconv.Atoi(raw)
+			if err != nil || v < 1 || v > 8 {
+				opts.VCPUError = fmt.Sprintf("invalid --vcpu '%s' (expected integer 1-8)", raw)
+			} else {
+				opts.VCPU = v
+				opts.VCPUError = ""
 			}
 		case arg == "-y" || arg == "--yes":
 			opts.Yes = true
@@ -5794,6 +5811,10 @@ func CliMain() {
 		os.Exit(ExitInvalidArgs)
 	} else {
 		opts.OS = osName
+	}
+	if opts.VCPUError != "" {
+		fmt.Fprintf(os.Stderr, "Error: %s\n", opts.VCPUError)
+		os.Exit(ExitInvalidArgs)
 	}
 
 	if opts.Help && len(remaining) == 0 {

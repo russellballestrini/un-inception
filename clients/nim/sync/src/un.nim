@@ -2351,6 +2351,30 @@ proc extractOsFlag(params: seq[string]): seq[string] =
       quit(1)
     inc i
 
+proc parseVcpuArg(args: seq[string], i: var int): int =
+  if i + 1 >= args.len:
+    stderr.writeLine(RED & "Error: " & args[i] & " requires an integer between 1 and 8" & RESET)
+    quit(1)
+  inc i
+  let raw = args[i]
+  if raw.len == 0:
+    stderr.writeLine(RED & "Error: --vcpu must be an integer between 1 and 8" & RESET)
+    quit(1)
+  for ch in raw:
+    if ch < '0' or ch > '9':
+      stderr.writeLine(RED & "Error: --vcpu must be an integer between 1 and 8" & RESET)
+      quit(1)
+  var val = 0
+  try:
+    val = parseInt(raw)
+  except ValueError:
+    stderr.writeLine(RED & "Error: --vcpu must be an integer between 1 and 8" & RESET)
+    quit(1)
+  if val < 1 or val > 8:
+    stderr.writeLine(RED & "Error: --vcpu must be between 1 and 8" & RESET)
+    quit(1)
+  return val
+
 proc main() =
   let cliParams = extractOsFlag(commandLineParams())
   var argPublicKey = ""
@@ -2594,7 +2618,7 @@ proc main() =
       of "--hot": hot = true
       of "--shell": shell = args[i+1]; inc i
       of "-n", "--network": network = args[i+1]; inc i
-      of "-v", "--vcpu": vcpu = parseInt(args[i+1]); inc i
+      of "-v", "--vcpu": vcpu = parseVcpuArg(args, i)
       of "--tmux": tmux = true
       of "--screen": screen = true
       of "-k":
@@ -2684,7 +2708,7 @@ proc main() =
         if i + 1 < args.len: snapshotName = args[i+1]; inc i
       of "--hot": hot = true
       of "-n", "--network": network = args[i+1]; inc i
-      of "-v", "--vcpu": vcpu = parseInt(args[i+1]); resizeVcpu = vcpu; inc i
+      of "-v", "--vcpu": vcpu = parseVcpuArg(args, i); resizeVcpu = vcpu
       of "-k":
         if i + 1 < args.len:
           if secretKey == "": publicKey = args[i+1]
@@ -2729,7 +2753,7 @@ proc main() =
         quit(1)
       outDir = args[i+1]; artifacts = true; inc i
     of "-n", "--network": network = args[i+1]; inc i
-    of "-v", "--vcpu": vcpu = parseInt(args[i+1]); inc i
+    of "-v", "--vcpu": vcpu = parseVcpuArg(args, i)
     of "-k":
       if i + 1 < args.len:
         if secretKey == "": publicKey = args[i+1]

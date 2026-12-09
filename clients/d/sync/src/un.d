@@ -2038,7 +2038,7 @@ void cmdSession(bool list, string kill, string shell, string network, int vcpu, 
     writeln(execCurl(cmd));
 }
 
-void cmdService(string name, string ports, string bootstrap, string bootstrapFile, string type, bool list, string info, string logs, string tail, string sleep, string wake, string destroy, string resize, int resizeVcpu, string execute, string command, string dumpBootstrap, string dumpFile, string unfreezeOnDemand, bool unfreezeOnDemandEnabled, bool createUnfreezeOnDemand, string network, int vcpu, string[] inputFiles, string[] svcEnvs, string svcEnvFile, string envAction, string envTarget, string publicKey, string secretKey, string domains = "", string snapshot = "", string snapshotName = "", bool hot = false, string redeploy = "") {
+void cmdService(string name, string ports, string bootstrap, string bootstrapFile, string type, bool list, string info, string logs, string tail, string sleep, string wake, string destroy, string resize, int resizeVcpu, string execute, string command, string dumpBootstrap, string dumpFile, string unfreezeOnDemand, bool unfreezeOnDemandEnabled, bool createUnfreezeOnDemand, string network, int vcpu, string[] inputFiles, string[] svcEnvs, string svcEnvFile, string envAction, string envTarget, string publicKey, string secretKey, string domains = "", string snapshot = "", string snapshotName = "", bool hot = false, string redeploy = "", string lock = "", string unlock = "") {
     // Handle env subcommand
     if (!envAction.empty) {
         cmdServiceEnv(envAction, envTarget, svcEnvs, svcEnvFile, publicKey, secretKey);
@@ -2088,6 +2088,16 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
         string cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ "/services/" ~ wake ~ "/unfreeze"), authHeaders);
         execCurl(cmd);
         writefln("%sService unfreezing: %s%s", GREEN, wake, RESET);
+        return;
+    }
+
+    if (!lock.empty) {
+        writeln(serviceLock(lock, publicKey, secretKey));
+        return;
+    }
+
+    if (!unlock.empty) {
+        writeln(serviceUnlock(unlock, publicKey, secretKey));
         return;
     }
 
@@ -2962,6 +2972,26 @@ int rotateKey(string publicKey, string secretKey, string otpArg, string csvPath)
     return 0;
 }
 
+int parseVcpuCli(string flag, string[] args, ref size_t i) {
+    if (i + 1 >= args.length) {
+        stderr.writefln("%sError: %s requires an integer 1-8%s", RED, flag, RESET);
+        exit(1);
+    }
+    string val = args[++i];
+    int parsed = 0;
+    try {
+        parsed = to!int(val);
+    } catch (ConvException) {
+        stderr.writefln("%sError: %s requires an integer 1-8, got: %s%s", RED, flag, val, RESET);
+        exit(1);
+    }
+    if (parsed < 1 || parsed > 8) {
+        stderr.writefln("%sError: %s requires an integer 1-8, got: %s%s", RED, flag, val, RESET);
+        exit(1);
+    }
+    return parsed;
+}
+
 int main(string[] args) {
     if (!extractOsFlag(args)) return 1;
 
@@ -3032,6 +3062,7 @@ int main(string[] args) {
         stderr.writefln("       %s session [--list|--kill ID|--boost ID [--vcpu N]|--unboost ID|--snapshot ID [--snapshot-name NAME] [--hot]]", args[0]);
         stderr.writefln("       %s service [options]", args[0]);
         stderr.writefln("       %s service env <action> <service_id> [options]", args[0]);
+        stderr.writefln("       %s snapshot [options]", args[0]);
         stderr.writefln("       %s image [options]", args[0]);
         stderr.writefln("       %s key [options]", args[0]);
         stderr.writefln("       %s key --buy-credit        (buy credit)", args[0]);
@@ -3105,24 +3136,7 @@ int main(string[] args) {
             else if (args[i] == "--shell" && i+1 < args.length) shell = args[++i];
             else if ((args[i] == "-n" || args[i] == "--network") && i+1 < args.length) network = args[++i];
             else if (args[i] == "-v" || args[i] == "--vcpu") {
-                string flag = args[i];
-                if (i + 1 >= args.length) {
-                    stderr.writefln("%sError: %s requires an integer 1-8%s", RED, flag, RESET);
-                    return 1;
-                }
-                string val = args[++i];
-                int parsed = 0;
-                try {
-                    parsed = to!int(val);
-                } catch (Exception) {
-                    stderr.writefln("%sError: %s requires an integer 1-8, got: %s%s", RED, flag, val, RESET);
-                    return 1;
-                }
-                if (parsed < 1 || parsed > 8) {
-                    stderr.writefln("%sError: %s requires an integer 1-8, got: %s%s", RED, flag, val, RESET);
-                    return 1;
-                }
-                vcpu = parsed;
+                vcpu = parseVcpuCli(args[i], args, i);
                 vcpuSet = true;
             }
             else if (args[i] == "--tmux") tmux = true;
@@ -3160,6 +3174,7 @@ int main(string[] args) {
         string envAction, envTarget;
         string domains;
         string snapshot, snapshotName, redeploy;
+        string lock, unlock;
         bool hot = false;
 
         // Check for env subcommand
@@ -3189,6 +3204,20 @@ int main(string[] args) {
             else if (args[i] == "--tail" && i+1 < args.length) tail = args[++i];
             else if (args[i] == "--freeze" && i+1 < args.length) sleep = args[++i];
             else if (args[i] == "--unfreeze" && i+1 < args.length) wake = args[++i];
+            else if (args[i] == "--lock") {
+                if (i + 1 >= args.length) {
+                    stderr.writefln("%sError: --lock requires a service ID%s", RED, RESET);
+                    return 1;
+                }
+                lock = args[++i];
+            }
+            else if (args[i] == "--unlock") {
+                if (i + 1 >= args.length) {
+                    stderr.writefln("%sError: --unlock requires a service ID%s", RED, RESET);
+                    return 1;
+                }
+                unlock = args[++i];
+            }
             else if (args[i] == "--destroy" && i+1 < args.length) destroy = args[++i];
             else if (args[i] == "--snapshot") {
                 if (i + 1 >= args.length) {
@@ -3215,8 +3244,8 @@ int main(string[] args) {
             else if (args[i] == "--unfreeze-on-demand-enabled" && i+1 < args.length) unfreezeOnDemandEnabled = args[++i] == "true";
             else if (args[i] == "--with-unfreeze-on-demand") createUnfreezeOnDemand = true;
             else if ((args[i] == "-n" || args[i] == "--network") && i+1 < args.length) network = args[++i];
-            else if ((args[i] == "-v" || args[i] == "--vcpu") && i+1 < args.length) {
-                vcpu = to!int(args[++i]);
+            else if (args[i] == "-v" || args[i] == "--vcpu") {
+                vcpu = parseVcpuCli(args[i], args, i);
                 resizeVcpu = vcpu;
             }
             else if (args[i] == "-f" && i+1 < args.length) inputFiles ~= args[++i];
@@ -3226,8 +3255,118 @@ int main(string[] args) {
             else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
         }
 
-        cmdService(name, ports, bootstrap, bootstrapFile, type, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, unfreezeOnDemand, unfreezeOnDemandEnabled, createUnfreezeOnDemand, network, vcpu, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains, snapshot, snapshotName, hot, redeploy);
+        cmdService(name, ports, bootstrap, bootstrapFile, type, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, unfreezeOnDemand, unfreezeOnDemandEnabled, createUnfreezeOnDemand, network, vcpu, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains, snapshot, snapshotName, hot, redeploy, lock, unlock);
         return 0;
+    }
+
+    if (args[1] == "snapshot") {
+        bool list = false;
+        string info, del, lock, unlock, restore;
+        string clone, cloneType, name, ports, shell;
+
+        for (size_t i = 2; i < args.length; i++) {
+            if (args[i] == "--help" || args[i] == "-h") {
+                writefln("Usage: %s snapshot [options]", args[0]);
+                writeln("");
+                writeln("Snapshot options:");
+                writeln("  -l, --list               List all snapshots");
+                writeln("  --info ID                Get snapshot details");
+                writeln("  --delete ID              Delete a snapshot");
+                writeln("  --lock ID                Lock snapshot to prevent deletion");
+                writeln("  --unlock ID              Unlock snapshot");
+                writeln("  --restore ID             Restore from snapshot");
+                writeln("  --clone ID               Clone snapshot (requires --type session|service)");
+                writeln("  --type TYPE              Clone target type: session or service");
+                writeln("  --name NAME              Name for cloned session or service");
+                writeln("  --ports PORTS            Comma-separated ports for cloned service");
+                writeln("  --shell SHELL            Shell for cloned session");
+                return 0;
+            }
+            else if (args[i] == "--list" || args[i] == "-l") list = true;
+            else if (args[i] == "--info") {
+                if (i + 1 >= args.length) { stderr.writefln("%sError: --info requires a snapshot ID%s", RED, RESET); return 1; }
+                info = args[++i];
+            }
+            else if (args[i] == "--delete") {
+                if (i + 1 >= args.length) { stderr.writefln("%sError: --delete requires a snapshot ID%s", RED, RESET); return 1; }
+                del = args[++i];
+            }
+            else if (args[i] == "--lock") {
+                if (i + 1 >= args.length) { stderr.writefln("%sError: --lock requires a snapshot ID%s", RED, RESET); return 1; }
+                lock = args[++i];
+            }
+            else if (args[i] == "--unlock") {
+                if (i + 1 >= args.length) { stderr.writefln("%sError: --unlock requires a snapshot ID%s", RED, RESET); return 1; }
+                unlock = args[++i];
+            }
+            else if (args[i] == "--restore") {
+                if (i + 1 >= args.length) { stderr.writefln("%sError: --restore requires a snapshot ID%s", RED, RESET); return 1; }
+                restore = args[++i];
+            }
+            else if (args[i] == "--clone") {
+                if (i + 1 >= args.length) { stderr.writefln("%sError: --clone requires a snapshot ID%s", RED, RESET); return 1; }
+                clone = args[++i];
+            }
+            else if (args[i] == "--type" || args[i] == "--clone-type") {
+                if (i + 1 >= args.length) { stderr.writefln("%sError: %s requires a type (session or service)%s", RED, args[i], RESET); return 1; }
+                cloneType = args[++i];
+            }
+            else if (args[i] == "--name") {
+                if (i + 1 >= args.length) { stderr.writefln("%sError: --name requires a name%s", RED, RESET); return 1; }
+                name = args[++i];
+            }
+            else if (args[i] == "--ports") {
+                if (i + 1 >= args.length) { stderr.writefln("%sError: --ports requires a port list%s", RED, RESET); return 1; }
+                ports = args[++i];
+            }
+            else if (args[i] == "--shell") {
+                if (i + 1 >= args.length) { stderr.writefln("%sError: --shell requires a shell name%s", RED, RESET); return 1; }
+                shell = args[++i];
+            }
+            else if (args[i] == "-k" && i+1 < args.length) { string kv = args[++i]; if (secretKey.empty) publicKey = kv; }
+            else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
+        }
+
+        if (publicKey.empty) {
+            stderr.writefln("%sError: UNSANDBOX_PUBLIC_KEY or UNSANDBOX_API_KEY not set%s", RED, RESET);
+            return 1;
+        }
+
+        if (list) {
+            writeln(snapshotList(publicKey, secretKey));
+            return 0;
+        }
+        if (!info.empty) {
+            writeln(snapshotGet(info, publicKey, secretKey));
+            return 0;
+        }
+        if (!del.empty) {
+            writeln(snapshotDelete(del, publicKey, secretKey));
+            return 0;
+        }
+        if (!lock.empty) {
+            writeln(snapshotLock(lock, publicKey, secretKey));
+            return 0;
+        }
+        if (!unlock.empty) {
+            writeln(snapshotUnlock(unlock, publicKey, secretKey));
+            return 0;
+        }
+        if (!restore.empty) {
+            writeln(snapshotRestore(restore, publicKey, secretKey));
+            return 0;
+        }
+        if (!clone.empty) {
+            if (cloneType.empty) {
+                stderr.writefln("%sError: --clone requires --type (session or service)%s", RED, RESET);
+                return 1;
+            }
+            writeln(snapshotClone(clone, cloneType, name, ports, shell, publicKey, secretKey));
+            return 0;
+        }
+
+        stderr.writefln("%sError: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, --restore ID, or --clone ID --type TYPE%s", RED, RESET);
+        return 1;
     }
 
     if (args[1] == "key") {
@@ -3338,7 +3477,7 @@ int main(string[] args) {
         else if (args[i] == "-a" || args[i] == "--artifacts") artifacts = true;
         else if ((args[i] == "-o" || args[i] == "--output") && i+1 < args.length) { outputDir = args[++i]; artifacts = true; }
         else if ((args[i] == "-n" || args[i] == "--network") && i+1 < args.length) network = args[++i];
-        else if ((args[i] == "-v" || args[i] == "--vcpu") && i+1 < args.length) vcpu = to!int(args[++i]);
+        else if (args[i] == "-v" || args[i] == "--vcpu") vcpu = parseVcpuCli(args[i], args, i);
         else if (args[i] == "-k" && i+1 < args.length) { string kv = args[++i]; if (secretKey.empty) publicKey = kv; }
         else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
         else if (args[i].startsWith("-")) {

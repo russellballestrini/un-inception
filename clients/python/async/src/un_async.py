@@ -4603,6 +4603,8 @@ async def _handle_service_command(args, public_key: str, secret_key: str):
             rc = int(exec_result.get("exit_code", 0) or 0)
         except (TypeError, ValueError):
             rc = 1
+        if rc == 0 and exec_result.get("status") in ("failed", "timeout", "cancelled"):
+            rc = 1
         if rc != 0:
             sys.stdout.flush()
             sys.exit(rc if 0 < rc < 256 else 1)

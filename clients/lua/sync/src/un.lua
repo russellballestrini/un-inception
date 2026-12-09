@@ -1886,6 +1886,11 @@ local function finish_execute(result, exec_opts)
         failures = save_artifacts(result.artifacts, exec_opts.output_dir)
     end
     local rc = tonumber(result.exit_code) or 0
+    local status = result.status
+    if rc == 0 and (status == "failed" or status == "timeout" or status == "cancelled") then
+        io.stderr:write(RED .. "Error: job " .. tostring(status) .. RESET .. "\n")
+        rc = 1
+    end
     if rc ~= 0 then os.exit((rc > 0 and rc < 256) and rc or 1) end
     os.exit(failures > 0 and 1 or 0)
 end
@@ -2560,6 +2565,22 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 action = "destroy"
                 i = i + 1
                 target = args[i]
+            elseif args[i] == "--lock" then
+                if i + 1 > #args or not args[i + 1] or args[i + 1] == "" or args[i + 1]:sub(1, 1) == "-" then
+                    io.stderr:write(RED .. "Error: --lock requires a service ID" .. RESET .. "\n")
+                    os.exit(1)
+                end
+                action = "lock"
+                i = i + 1
+                target = args[i]
+            elseif args[i] == "--unlock" then
+                if i + 1 > #args or not args[i + 1] or args[i + 1] == "" or args[i + 1]:sub(1, 1) == "-" then
+                    io.stderr:write(RED .. "Error: --unlock requires a service ID" .. RESET .. "\n")
+                    os.exit(1)
+                end
+                action = "unlock"
+                i = i + 1
+                target = args[i]
             elseif args[i] == "--redeploy" then
                 action = "redeploy"
                 i = i + 1
@@ -2591,12 +2612,19 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 i = i + 1
                 target = args[i]
             elseif args[i] == "--vcpu" or args[i] == "-v" then
-                i = i + 1
-                create.vcpu = tonumber(args[i])
-                if not create.vcpu then
-                    io.stderr:write(RED .. "Error: --vcpu requires an integer (1-8)" .. RESET .. "\n")
+                local flag = args[i]
+                if i + 1 > #args or not args[i + 1] or args[i + 1] == "" then
+                    io.stderr:write(RED .. "Error: " .. flag .. " requires an integer (1-8)" .. RESET .. "\n")
                     os.exit(1)
                 end
+                i = i + 1
+                local raw = args[i]
+                local n = tonumber(raw)
+                if not n or n ~= math.floor(n) or n < 1 or n > 8 then
+                    io.stderr:write(RED .. "Error: " .. flag .. " requires an integer (1-8), got: " .. tostring(raw) .. RESET .. "\n")
+                    os.exit(1)
+                end
+                create.vcpu = n
             elseif args[i] == "-n" or args[i] == "--network" then
                 if i + 1 > #args or not args[i + 1] or args[i + 1] == "" then
                     io.stderr:write(RED .. "Error: " .. args[i] .. " requires a network mode" .. RESET .. "\n")
@@ -2686,6 +2714,20 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 os.exit(1)
             end
             print(GREEN .. "Service destroyed: " .. target .. RESET)
+        elseif action == "lock" then
+            local result = Un.service_lock(target)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            print(GREEN .. "Service locked: " .. target .. RESET)
+        elseif action == "unlock" then
+            local result = Un.service_unlock(target)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            print(GREEN .. "Service unlocked: " .. target .. RESET)
         elseif action == "redeploy" then
             if not target or target == "" then
                 io.stderr:write(RED .. "Error: --redeploy requires a service ID" .. RESET .. "\n")
@@ -2787,7 +2829,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             print(GREEN .. "Service created" .. RESET)
             print(json.encode(result))
         else
-            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--redeploy ID [--bootstrap CMD|--bootstrap-file F] [-f FILE]|--freeze ID|--unfreeze ID|--logs ID|--execute ID CMD|--resize ID -v N|--snapshot ID [--snapshot-name N] [--hot]|--name NAME [--ports P] [--domains D] [--type T] [-e KEY=VAL] [--env-file F] [-f FILE] [--bootstrap CMD|--bootstrap-file F]")
+            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--lock ID|--unlock ID|--redeploy ID [--bootstrap CMD|--bootstrap-file F] [-f FILE]|--freeze ID|--unfreeze ID|--logs ID|--execute ID CMD|--resize ID -v N|--snapshot ID [--snapshot-name N] [--hot]|--name NAME [--ports P] [--domains D] [--type T] [-e KEY=VAL] [--env-file F] [-f FILE] [--bootstrap CMD|--bootstrap-file F]")
             os.exit(1)
         end
     elseif cmd == "snapshot" then

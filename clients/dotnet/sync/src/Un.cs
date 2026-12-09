@@ -1552,7 +1552,7 @@ Args ParseArgs(string[] args)
         else if (arg == "-v" || arg == "--vcpu")
         {
             result.VcpuSpecified = true;
-            if (i + 1 >= args.Length || !int.TryParse(args[++i], out result.Vcpu))
+            if (i + 1 >= args.Length || !int.TryParse(args[++i], out result.Vcpu) || result.Vcpu < 1 || result.Vcpu > 8)
             {
                 Console.Error.WriteLine($"{RED}Error: --vcpu must be an integer between 1 and 8{RESET}");
                 Environment.Exit(1);

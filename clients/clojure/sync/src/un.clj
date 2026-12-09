@@ -1132,6 +1132,8 @@
 ;; --domains a.com,b.com on service create, sent as "custom_domains"
 (def ^:private service-custom-domains (atom nil))
 
+(declare service-lock service-unlock)
+
 (defn service-command [action sid name ports bootstrap bootstrap-file service-type network vcpu input-files envs env-file unfreeze-on-demand]
   (let [api-key (get-api-key)]
     (case action
@@ -1152,6 +1154,8 @@
                      (binding [*out* *err*]
                        (println (str red "Error destroying service" reset)))
                      (System/exit 1))))
+      :lock (service-lock sid)
+      :unlock (service-unlock sid)
       :redeploy (if sid
                   (let [bootstrap-part (when bootstrap (str "\"bootstrap\":\"" (escape-json bootstrap) "\""))
                         bootstrap-content-part (when bootstrap-file
@@ -2547,6 +2551,24 @@
       (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
              :destroy (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
+      (and (= mode :service) (= (first args) "--lock"))
+      (if (or (< (count args) 2) (str/blank? (second args)) (.startsWith ^String (second args) "-"))
+        (do
+          (binding [*out* *err*]
+            (println (str red "Error: --lock requires service ID" reset)))
+          (System/exit 1))
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               :lock (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
+      (and (= mode :service) (= (first args) "--unlock"))
+      (if (or (< (count args) 2) (str/blank? (second args)) (.startsWith ^String (second args) "-"))
+        (do
+          (binding [*out* *err*]
+            (println (str red "Error: --unlock requires service ID" reset)))
+          (System/exit 1))
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               :unlock (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
       (and (= mode :service) (= (first args) "--redeploy"))
       (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
              :redeploy (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
@@ -2639,11 +2661,21 @@
              service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
       (#{"-v" "--vcpu"} (first args))
-      (let [parsed-vcpu (if (>= (count args) 2)
-                          (try (Integer/parseInt (second args)) (catch Exception _ -1))
-                          -1)]
-        (recur (rest (rest args)) file env-vars artifacts out-dir network parsed-vcpu session-action session-id session-shell session-input-files
-               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+      (if (< (count args) 2)
+        (do
+          (binding [*out* *err*]
+            (println (str red "Error: " (first args) " requires an integer (1-8)" reset)))
+          (System/exit 1))
+        (let [raw-vcpu (second args)
+              parsed-vcpu (when (re-matches #"\d+" raw-vcpu)
+                            (try (Integer/parseInt raw-vcpu) (catch Exception _ nil)))]
+          (if (and (integer? parsed-vcpu) (<= 1 parsed-vcpu 8))
+            (recur (rest (rest args)) file env-vars artifacts out-dir network parsed-vcpu session-action session-id session-shell session-input-files
+                   service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+            (do
+              (binding [*out* *err*]
+                (println (str red "Error: " (first args) " requires an integer (1-8), got: " raw-vcpu reset)))
+              (System/exit 1)))))
 
       ;; Source file
       (and (= mode :execute) (not (.startsWith (first args) "-")) (nil? file))

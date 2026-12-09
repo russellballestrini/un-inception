@@ -3094,6 +3094,10 @@ module UnAsync
           options[:network] = v
         end
         opts.on('-v', '--vcpu N', Integer, 'vCPU count (1-8)') do |v|
+          unless v.between?(1, 8)
+            $stderr.puts "Error: invalid --vcpu '#{v}' (expected integer 1-8)"
+            exit(EXIT_INVALID_ARGS)
+          end
           options[:vcpu] = v
           options[:vcpu_set] = true
         end

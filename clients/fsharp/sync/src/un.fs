@@ -2514,7 +2514,22 @@ let parseArgs (argv: string[]) =
             i <- i + 1
             args.Os <- Some (normalizeOs (if i < argv.Length then argv.[i] else ""))
         | arg when arg.StartsWith("--os=") -> args.Os <- Some (normalizeOs (arg.Substring(5)))
-        | "-v" | "--vcpu" -> i <- i + 1; args.Vcpu <- int argv.[i]
+        | "-v" | "--vcpu" ->
+            if i + 1 < argv.Length then
+                i <- i + 1
+                let raw = argv.[i]
+                let isAsciiDigit (c: char) = c >= '0' && c <= '9'
+                if String.IsNullOrEmpty(raw) || not (Seq.forall isAsciiDigit raw) then
+                    eprintfn "%sError: --vcpu must be an integer between 1 and 8%s" red reset
+                    exit 1
+                match Int32.TryParse(raw) with
+                | true, n when n >= 1 && n <= 8 -> args.Vcpu <- n
+                | _ ->
+                    eprintfn "%sError: --vcpu must be an integer between 1 and 8%s" red reset
+                    exit 1
+            else
+                eprintfn "%sError: --vcpu requires an integer between 1 and 8%s" red reset
+                exit 1
         | "-e" | "--env" -> i <- i + 1; args.Env.Add(argv.[i])
         | "--env-file" -> i <- i + 1; args.EnvFile <- Some argv.[i]
         | "-f" | "--files" -> i <- i + 1; args.Files.Add(argv.[i])

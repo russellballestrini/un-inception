@@ -3015,7 +3015,12 @@ function parseArgs(args) {
       result.network = requireArg(args, i++, arg);
       i++;
     } else if (arg === '-v' || arg === '--vcpu') {
-      result.vcpu = requireIntArg(args, i++, arg);
+      const v = requireIntArg(args, i++, arg);
+      if (v < 1 || v > 8) {
+        console.error(`Error: invalid ${arg} '${v}' (expected integer 1-8)`);
+        process.exit(2);
+      }
+      result.vcpu = v;
       i++;
     } else if (arg === '-y' || arg === '--yes') {
       result.yes = true;

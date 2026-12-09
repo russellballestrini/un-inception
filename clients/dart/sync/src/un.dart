@@ -180,6 +180,8 @@ class Args {
   String? serviceTail;
   String? serviceSleep;
   String? serviceWake;
+  String? serviceLock;
+  String? serviceUnlock;
   String? serviceDestroy;
   String? serviceRedeploy;
   String? serviceResize;
@@ -1243,6 +1245,16 @@ Future<void> cmdService(Args args) async {
     return;
   }
 
+  if (args.serviceLock != null) {
+    await serviceLock(args.serviceLock!, publicKey, secretKey);
+    return;
+  }
+
+  if (args.serviceUnlock != null) {
+    await serviceUnlock(args.serviceUnlock!, publicKey, secretKey);
+    return;
+  }
+
   if (args.serviceUnfreezeOnDemand != null) {
     final payload = {'unfreeze_on_demand': args.serviceUnfreezeOnDemandEnabled};
     await apiRequestCurl('/services/${validatePathSegment(args.serviceUnfreezeOnDemand)}', 'PATCH', jsonEncode(payload), publicKey, secretKey);
@@ -1354,8 +1366,12 @@ Future<void> cmdService(Args args) async {
       stderr.write('$red$stderrText$reset');
     }
     final exitCode = result['exit_code'];
-    if (exitCode is num && exitCode.toInt() != 0) {
-      final rc = exitCode.toInt();
+    var rc = (exitCode is num) ? exitCode.toInt() : 0;
+    final status = result['status']?.toString();
+    if (rc == 0 && (status == 'failed' || status == 'timeout' || status == 'cancelled')) {
+      rc = 1;
+    }
+    if (rc != 0) {
       exit(rc > 0 && rc < 256 ? rc : 1);
     }
     return;
@@ -2800,17 +2816,31 @@ Args parseArgs(List<String> argv) {
         }
         break;
       case '--lock':
-        if (args.command == 'image') {
-          args.imageLock = argv[++i];
+        if (i + 1 >= argv.length) {
+          stderr.writeln('${red}Error: --lock requires an ID$reset');
+          exit(1);
+        }
+        final lockId = argv[++i];
+        if (args.command == 'service') {
+          args.serviceLock = lockId;
+        } else if (args.command == 'image') {
+          args.imageLock = lockId;
         } else if (args.command == 'snapshot') {
-          args.snapshotLock = argv[++i];
+          args.snapshotLock = lockId;
         }
         break;
       case '--unlock':
-        if (args.command == 'image') {
-          args.imageUnlock = argv[++i];
+        if (i + 1 >= argv.length) {
+          stderr.writeln('${red}Error: --unlock requires an ID$reset');
+          exit(1);
+        }
+        final unlockId = argv[++i];
+        if (args.command == 'service') {
+          args.serviceUnlock = unlockId;
+        } else if (args.command == 'image') {
+          args.imageUnlock = unlockId;
         } else if (args.command == 'snapshot') {
-          args.snapshotUnlock = argv[++i];
+          args.snapshotUnlock = unlockId;
         }
         break;
       case '--publish':

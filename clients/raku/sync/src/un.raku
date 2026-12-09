@@ -2093,6 +2093,25 @@ sub uri-encode(Str $s) {
     return $s.subst(/<-[A..Za..z0..9\-_.~]>/, { .encode.list.map({ '%' ~ .fmt('%02X') }).join }, :g);
 }
 
+sub parse-vcpu-arg(@args, Int $i --> Int) {
+    my $flag = @args[$i];
+    unless $i + 1 < @args.elems {
+        note "{$RED}Error: $flag requires an integer 1-8{$RESET}";
+        exit 1;
+    }
+    my $raw = @args[$i + 1] // '';
+    unless $raw ~~ /^ \d+ $/ {
+        note "{$RED}Error: $flag requires an integer 1-8, got: $raw{$RESET}";
+        exit 1;
+    }
+    my Int $n = $raw.Int;
+    unless 1 <= $n <= 8 {
+        note "{$RED}Error: $flag requires an integer 1-8, got: $raw{$RESET}";
+        exit 1;
+    }
+    return $n;
+}
+
 sub cmd-execute(@args, Int :$account-index = -1) {
     my ($public-key, $secret-key) = get-credentials(:$account-index);
     my $source-file = '';
@@ -2135,8 +2154,8 @@ sub cmd-execute(@args, Int :$account-index = -1) {
                 $network = @args[$i];
             }
             when '-v' | '--vcpu' {
+                $vcpu = parse-vcpu-arg(@args, $i);
                 $i++;
-                $vcpu = @args[$i].Int;
             }
             default {
                 if @args[$i].starts-with('-') {
@@ -2329,19 +2348,9 @@ sub cmd-session(@args, Int :$account-index = -1) {
                 $network = @args[$i];
             }
             when '-v' | '--vcpu' {
-                my $flag = @args[$i];
-                if $i + 1 >= @args.elems {
-                    note "{$RED}Error: $flag requires an integer 1-8{$RESET}";
-                    exit 1;
-                }
-                $i++;
-                my $raw = @args[$i];
-                unless $raw ~~ /^ \d+ $/ && 1 <= $raw.Int <= 8 {
-                    note "{$RED}Error: $flag requires an integer 1-8, got: $raw{$RESET}";
-                    exit 1;
-                }
-                $vcpu = $raw.Int;
+                $vcpu = parse-vcpu-arg(@args, $i);
                 $vcpu-set = True;
+                $i++;
             }
             when '-f' {
                 $i++;
@@ -2430,6 +2439,8 @@ sub cmd-service(@args, Int :$account-index = -1) {
     my $sleep-id = '';
     my $wake-id = '';
     my $destroy-id = '';
+    my $lock-id = '';
+    my $unlock-id = '';
     my $redeploy-id = '';
     my $resize-id = '';
     my $snapshot-id = '';
@@ -2495,6 +2506,22 @@ sub cmd-service(@args, Int :$account-index = -1) {
                 $i++;
                 $destroy-id = @args[$i];
             }
+            when '--lock' {
+                if $i + 1 >= @args.elems || !@args[$i + 1].defined || @args[$i + 1] eq '' || @args[$i + 1].starts-with('-') {
+                    note "{$RED}Error: --lock requires a service ID{$RESET}";
+                    exit 1;
+                }
+                $i++;
+                $lock-id = @args[$i];
+            }
+            when '--unlock' {
+                if $i + 1 >= @args.elems || !@args[$i + 1].defined || @args[$i + 1] eq '' || @args[$i + 1].starts-with('-') {
+                    note "{$RED}Error: --unlock requires a service ID{$RESET}";
+                    exit 1;
+                }
+                $i++;
+                $unlock-id = @args[$i];
+            }
             when '--redeploy' {
                 $i++;
                 $redeploy-id = @args[$i];
@@ -2557,8 +2584,8 @@ sub cmd-service(@args, Int :$account-index = -1) {
                 $network = @args[$i];
             }
             when '-v' | '--vcpu' {
+                $vcpu = parse-vcpu-arg(@args, $i);
                 $i++;
-                $vcpu = @args[$i].Int;
             }
             when '-e' | '--env' {
                 if $i + 1 >= @args.elems {
@@ -2694,6 +2721,18 @@ sub cmd-service(@args, Int :$account-index = -1) {
             note "{$RED}Error: Failed to destroy service (HTTP $status){$RESET}";
             exit 1;
         }
+        return;
+    }
+
+    if $lock-id {
+        service-lock(cli-path-id($lock-id, 'service ID'), :$public-key, :$secret-key);
+        say "{$GREEN}Service locked: $lock-id{$RESET}";
+        return;
+    }
+
+    if $unlock-id {
+        service-unlock(cli-path-id($unlock-id, 'service ID'), :$public-key, :$secret-key);
+        say "{$GREEN}Service unlocked: $unlock-id{$RESET}";
         return;
     }
 

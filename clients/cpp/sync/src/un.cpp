@@ -2673,7 +2673,7 @@ static string resolve_service_exec_job(const string& initial, const string& publ
     return result;
 }
 
-void cmd_service(const string& name, const string& ports, const string& type, const string& bootstrap, const string& bootstrap_file, const vector<string>& files, bool list, const string& info, const string& logs, const string& tail, const string& sleep, const string& wake, const string& destroy, const string& resize, const string& execute, const string& command, const string& dump_bootstrap, const string& dump_file, const string& redeploy, const string& network, int vcpu, const vector<string>& envs, const string& env_file, const string& env_action, const string& env_target, const string& set_unfreeze_on_demand_id, int set_unfreeze_on_demand_enabled, int unfreeze_on_demand, const string& public_key, const string& secret_key, const string& domains = "") {
+void cmd_service(const string& name, const string& ports, const string& type, const string& bootstrap, const string& bootstrap_file, const vector<string>& files, bool list, const string& info, const string& logs, const string& tail, const string& sleep, const string& wake, const string& destroy, const string& resize, const string& execute, const string& command, const string& dump_bootstrap, const string& dump_file, const string& redeploy, const string& network, int vcpu, const vector<string>& envs, const string& env_file, const string& env_action, const string& env_target, const string& set_unfreeze_on_demand_id, int set_unfreeze_on_demand_enabled, int unfreeze_on_demand, const string& public_key, const string& secret_key, const string& domains = "", const string& lock = "", const string& unlock = "") {
     // Handle service env subcommand
     if (!env_action.empty()) {
         cmd_service_env(env_action, env_target, envs, env_file, public_key, secret_key);
@@ -2730,6 +2730,24 @@ void cmd_service(const string& name, const string& ports, const string& type, co
         string cmd = "curl -s -X POST " + shell_quote(API_BASE + "/services/" + wake + "/unfreeze") + " " + auth_headers;
         exec_curl(cmd);
         cout << GREEN << "Service unfreezing: " << wake << RESET << endl;
+        return;
+    }
+
+    if (!lock.empty()) {
+        require_path_id(lock);
+        string result = service_lock(lock, public_key, secret_key);
+        cout << result << endl;
+        string err;
+        if (json_object_string(result, "error", err)) exit(1);
+        return;
+    }
+
+    if (!unlock.empty()) {
+        require_path_id(unlock);
+        string result = service_unlock(unlock, public_key, secret_key);
+        cout << result << endl;
+        string err;
+        if (json_object_string(result, "error", err)) exit(1);
         return;
     }
 
@@ -3805,6 +3823,7 @@ int main(int argc, char* argv[]) {
         cerr << "       " << argv[0] << " languages [--json]" << endl;
         cerr << "       " << argv[0] << " session [--list|--kill ID|--freeze ID|--unfreeze ID|--boost ID [--vcpu N]|--unboost ID|--snapshot ID]" << endl;
         cerr << "       " << argv[0] << " service [options]" << endl;
+        cerr << "       " << argv[0] << " snapshot [options]" << endl;
         cerr << "       " << argv[0] << " image [options]" << endl;
         cerr << "       " << argv[0] << " key [options]" << endl;
         cerr << "       " << argv[0] << " key --buy-credit (buy credit)" << endl;
@@ -3816,6 +3835,131 @@ int main(int argc, char* argv[]) {
 
     // paas has its own flags (-n, -l, -f mean lines/level/follow there)
     if (cmd_type == "paas") return cmd_paas(argc, argv, public_key, secret_key);
+
+    if (cmd_type == "snapshot") {
+        bool list = false;
+        string info_id, delete_id, lock_id, unlock_id, restore_id;
+        string clone_id, clone_type, name, ports, shell;
+
+        for (int i = 2; i < argc; i++) {
+            string arg = argv[i];
+            if (arg == "--help" || arg == "-h") {
+                cout << "Usage: " << argv[0] << " snapshot [options]" << endl << endl;
+                cout << "Snapshot options:" << endl;
+                cout << "  -l, --list               List all snapshots" << endl;
+                cout << "  --info ID                Get snapshot details" << endl;
+                cout << "  --delete ID              Delete a snapshot" << endl;
+                cout << "  --lock ID                Lock snapshot to prevent deletion" << endl;
+                cout << "  --unlock ID              Unlock snapshot" << endl;
+                cout << "  --restore ID             Restore from snapshot" << endl;
+                cout << "  --clone ID               Clone snapshot (requires --type session|service)" << endl;
+                cout << "  --type TYPE              Clone target type: session or service" << endl;
+                cout << "  --name NAME              Name for cloned session or service" << endl;
+                cout << "  --ports PORTS            Comma-separated ports for cloned service" << endl;
+                cout << "  --shell SHELL            Shell for cloned session" << endl;
+                return 0;
+            }
+            else if (arg == "--list" || arg == "-l") list = true;
+            else if (arg == "--info") {
+                if (i+1 >= argc) { cerr << RED << "Error: --info requires a snapshot ID" << RESET << endl; return 1; }
+                info_id = argv[++i];
+            }
+            else if (arg == "--delete") {
+                if (i+1 >= argc) { cerr << RED << "Error: --delete requires a snapshot ID" << RESET << endl; return 1; }
+                delete_id = argv[++i];
+            }
+            else if (arg == "--lock") {
+                if (i+1 >= argc) { cerr << RED << "Error: --lock requires a snapshot ID" << RESET << endl; return 1; }
+                lock_id = argv[++i];
+            }
+            else if (arg == "--unlock") {
+                if (i+1 >= argc) { cerr << RED << "Error: --unlock requires a snapshot ID" << RESET << endl; return 1; }
+                unlock_id = argv[++i];
+            }
+            else if (arg == "--restore") {
+                if (i+1 >= argc) { cerr << RED << "Error: --restore requires a snapshot ID" << RESET << endl; return 1; }
+                restore_id = argv[++i];
+            }
+            else if (arg == "--clone") {
+                if (i+1 >= argc) { cerr << RED << "Error: --clone requires a snapshot ID" << RESET << endl; return 1; }
+                clone_id = argv[++i];
+            }
+            else if (arg == "--type" || arg == "--clone-type") {
+                if (i+1 >= argc) { cerr << RED << "Error: " << arg << " requires a type (session or service)" << RESET << endl; return 1; }
+                clone_type = argv[++i];
+            }
+            else if (arg == "--name") {
+                if (i+1 >= argc) { cerr << RED << "Error: --name requires a name" << RESET << endl; return 1; }
+                name = argv[++i];
+            }
+            else if (arg == "--ports") {
+                if (i+1 >= argc) { cerr << RED << "Error: --ports requires a port list" << RESET << endl; return 1; }
+                ports = argv[++i];
+            }
+            else if (arg == "--shell") {
+                if (i+1 >= argc) { cerr << RED << "Error: --shell requires a shell name" << RESET << endl; return 1; }
+                shell = argv[++i];
+            }
+            else if (arg == "-k" && i+1 < argc) { string kv = argv[++i]; if (secret_key.empty()) public_key = kv; }
+            else if (arg == "--account" && i+1 < argc) i++;  // already handled in first pass
+        }
+
+        if (list) {
+            string result = snapshot_list(public_key, secret_key);
+            cout << result << endl;
+            string err;
+            return json_object_string(result, "error", err) ? 1 : 0;
+        }
+        if (!info_id.empty()) {
+            require_path_id(info_id);
+            string result = snapshot_get(info_id, public_key, secret_key);
+            cout << result << endl;
+            string err;
+            return json_object_string(result, "error", err) ? 1 : 0;
+        }
+        if (!delete_id.empty()) {
+            require_path_id(delete_id);
+            string result = snapshot_delete(delete_id, public_key, secret_key);
+            cout << result << endl;
+            string err;
+            return json_object_string(result, "error", err) ? 1 : 0;
+        }
+        if (!lock_id.empty()) {
+            require_path_id(lock_id);
+            string result = snapshot_lock(lock_id, public_key, secret_key);
+            cout << result << endl;
+            string err;
+            return json_object_string(result, "error", err) ? 1 : 0;
+        }
+        if (!unlock_id.empty()) {
+            require_path_id(unlock_id);
+            string result = snapshot_unlock(unlock_id, public_key, secret_key);
+            cout << result << endl;
+            string err;
+            return json_object_string(result, "error", err) ? 1 : 0;
+        }
+        if (!restore_id.empty()) {
+            require_path_id(restore_id);
+            string result = snapshot_restore(restore_id, public_key, secret_key);
+            cout << result << endl;
+            string err;
+            return json_object_string(result, "error", err) ? 1 : 0;
+        }
+        if (!clone_id.empty()) {
+            require_path_id(clone_id);
+            if (clone_type.empty()) {
+                cerr << RED << "Error: --clone requires --type (session or service)" << RESET << endl;
+                return 1;
+            }
+            string result = snapshot_clone(clone_id, clone_type, name, ports, shell, public_key, secret_key);
+            cout << result << endl;
+            string err;
+            return json_object_string(result, "error", err) ? 1 : 0;
+        }
+
+        cerr << RED << "Error: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, --restore ID, or --clone ID --type TYPE" << RESET << endl;
+        return 1;
+    }
 
     if (cmd_type == "image") {
         bool list = false;
@@ -3989,6 +4133,7 @@ int main(int argc, char* argv[]) {
         int set_unfreeze_on_demand_enabled = -1;  // -1 = not specified, 0 = false, 1 = true
         int unfreeze_on_demand = -1;  // For service creation
         string domains, snapshot_id, snapshot_name;
+        string lock_id, unlock_id;
         bool snapshot_hot = false;
 
         for (int i = 2; i < argc; i++) {
@@ -4020,6 +4165,20 @@ int main(int argc, char* argv[]) {
             else if (arg == "--tail" && i+1 < argc) tail = argv[++i];
             else if (arg == "--freeze" && i+1 < argc) sleep = argv[++i];
             else if (arg == "--unfreeze" && i+1 < argc) wake = argv[++i];
+            else if (arg == "--lock") {
+                if (i+1 >= argc) {
+                    cerr << RED << "Error: --lock requires a service ID" << RESET << endl;
+                    return 1;
+                }
+                lock_id = argv[++i];
+            }
+            else if (arg == "--unlock") {
+                if (i+1 >= argc) {
+                    cerr << RED << "Error: --unlock requires a service ID" << RESET << endl;
+                    return 1;
+                }
+                unlock_id = argv[++i];
+            }
             else if (arg == "--destroy" && i+1 < argc) destroy = argv[++i];
             else if (arg == "--resize" && i+1 < argc) resize = argv[++i];
             else if (arg == "--execute" && i+1 < argc) execute = argv[++i];
@@ -4056,7 +4215,7 @@ int main(int argc, char* argv[]) {
             return json_object_string(result, "error", err) ? 1 : 0;
         }
 
-        cmd_service(name, ports, type, bootstrap, bootstrap_file, files, list, info, logs, tail, sleep, wake, destroy, resize, execute, command, dump_bootstrap, dump_file, redeploy, network, vcpu, envs, env_file, env_action, env_target, set_unfreeze_on_demand_id, set_unfreeze_on_demand_enabled, unfreeze_on_demand, public_key, secret_key, domains);
+        cmd_service(name, ports, type, bootstrap, bootstrap_file, files, list, info, logs, tail, sleep, wake, destroy, resize, execute, command, dump_bootstrap, dump_file, redeploy, network, vcpu, envs, env_file, env_action, env_target, set_unfreeze_on_demand_id, set_unfreeze_on_demand_enabled, unfreeze_on_demand, public_key, secret_key, domains, lock_id, unlock_id);
         return 0;
     }
 

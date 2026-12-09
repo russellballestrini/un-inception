@@ -1473,6 +1473,7 @@ sub cmd_execute {
 
     my $rc = $result->{exit_code} // 0;
     $rc = 1 unless $rc =~ /^-?\d+$/;
+    $rc = 1 if $rc == 0 && ($result->{status} // '') =~ /^(failed|timeout|cancelled)$/;
     exit($rc > 0 && $rc < 256 ? $rc : 1) if $rc != 0;
     exit 0;
 }
@@ -1673,6 +1674,7 @@ sub cmd_service {
         print STDERR $result->{stderr} if $result->{stderr};
         my $rc = $result->{exit_code} // 0;
         $rc = 1 unless $rc =~ /^-?\d+$/;
+        $rc = 1 if $rc == 0 && ($result->{status} // '') =~ /^(failed|timeout|cancelled)$/;
         exit($rc > 0 && $rc < 256 ? $rc : 1) if $rc != 0;
         return;
     }
@@ -2406,7 +2408,16 @@ sub main {
         } elsif ($arg eq '-n' || $arg eq '--network') {
             $options{network} = $ARGV[++$i];
         } elsif ($arg eq '-v' || $arg eq '--vcpu') {
-            $options{vcpu} = int($ARGV[++$i]);
+            if ($i + 1 >= @ARGV) {
+                print STDERR "${RED}Error: $arg requires an integer value (1-8)${RESET}\n";
+                exit 1;
+            }
+            my $raw = $ARGV[++$i];
+            if ($raw !~ /^\d+$/ || $raw < 1 || $raw > 8) {
+                print STDERR "${RED}Error: invalid $arg '$raw' (expected integer 1-8)${RESET}\n";
+                exit 1;
+            }
+            $options{vcpu} = int($raw);
         } elsif ($arg eq '-s' || $arg eq '--shell') {
             ++$i;
             $options{language} = $ARGV[$i] if !$options{command};

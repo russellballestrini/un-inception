@@ -918,11 +918,15 @@ function Invoke-Session {
         $payload = @{}
         if ($CmdArgs -contains "--vcpu" -or $CmdArgs -contains "-v") {
             $vIdx = if ($CmdArgs -contains "--vcpu") { [array]::IndexOf($CmdArgs, "--vcpu") } else { [array]::IndexOf($CmdArgs, "-v") }
-            if ($vIdx + 1 -ge $CmdArgs.Count) {
+            if ($vIdx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$vIdx + 1]) {
                 Write-Error "Error: --vcpu requires a value"
                 exit 1
             }
-            $vcpuValue = [int]$CmdArgs[$vIdx + 1]
+            $vStr = "$($CmdArgs[$vIdx + 1])"
+            $vcpuValue = 0
+            if ($vStr -match '^\d+$') {
+                try { $vcpuValue = [int]$vStr } catch { $vcpuValue = 0 }
+            }
             if ($vcpuValue -lt 1 -or $vcpuValue -gt 8) {
                 Write-Error "Error: vCPU must be between 1 and 8"
                 exit 1
@@ -2125,20 +2129,22 @@ function Invoke-Service {
 
         # Get vcpu value from --vcpu or -v
         $vcpuValue = 0
-        if ($CmdArgs -contains "--vcpu") {
-            $vIdx = [array]::IndexOf($CmdArgs, "--vcpu")
-            $vcpuValue = [int]$CmdArgs[$vIdx + 1]
-        } elseif ($CmdArgs -contains "-v") {
-            $vIdx = [array]::IndexOf($CmdArgs, "-v")
-            $vcpuValue = [int]$CmdArgs[$vIdx + 1]
-        }
-
-        if ($vcpuValue -le 0) {
+        if ($CmdArgs -contains "--vcpu" -or $CmdArgs -contains "-v") {
+            $vIdx = if ($CmdArgs -contains "--vcpu") { [array]::IndexOf($CmdArgs, "--vcpu") } else { [array]::IndexOf($CmdArgs, "-v") }
+            if ($vIdx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$vIdx + 1]) {
+                Write-Error "Error: --vcpu requires a value"
+                exit 1
+            }
+            $vStr = "$($CmdArgs[$vIdx + 1])"
+            if ($vStr -match '^\d+$') {
+                try { $vcpuValue = [int]$vStr } catch { $vcpuValue = 0 }
+            }
+            if ($vcpuValue -lt 1 -or $vcpuValue -gt 8) {
+                Write-Error "Error: vCPU must be between 1 and 8"
+                exit 1
+            }
+        } else {
             Write-Error "Error: --resize requires --vcpu or -v"
-            exit 1
-        }
-        if ($vcpuValue -lt 1 -or $vcpuValue -gt 8) {
-            Write-Error "Error: vCPU must be between 1 and 8"
             exit 1
         }
 
@@ -2966,12 +2972,20 @@ if ($effectiveArgs[0] -eq "session") {
             }
             { $_ -eq "-n" -or $_ -eq "--network" } { $network = $effectiveArgs[$i+1]; $i++ }
             { $_ -eq "-v" -or $_ -eq "--vcpu" } {
-                $v = "$($effectiveArgs[$i+1])"
-                if ($v -notmatch '^[0-9]+$' -or [int]$v -le 0) {
-                    [Console]::Error.WriteLine("Error: invalid vcpu '$v' (expected a positive integer)")
+                if (($i + 1) -ge $effectiveArgs.Count -or -not $effectiveArgs[$i+1]) {
+                    [Console]::Error.WriteLine("Error: $($effectiveArgs[$i]) requires a value")
                     exit 1
                 }
-                $vcpu = [int]$v
+                $v = "$($effectiveArgs[$i+1])"
+                $vcpuVal = 0
+                if ($v -match '^\d+$') {
+                    try { $vcpuVal = [int]$v } catch { $vcpuVal = 0 }
+                }
+                if ($vcpuVal -lt 1 -or $vcpuVal -gt 8) {
+                    [Console]::Error.WriteLine("Error: --vcpu must be an integer between 1 and 8")
+                    exit 1
+                }
+                $vcpu = $vcpuVal
                 $i++
             }
             { $_ -eq "-s" -or $_ -eq "--shell" } { $inlineLanguage = $effectiveArgs[$i+1]; $i++ }

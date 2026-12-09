@@ -3404,7 +3404,15 @@ HELP;
                 }
             } elseif ($arg === '-v' || $arg === '--vcpu') {
                 $i++;
-                $opts['vcpu'] = (int)($argv[$i] ?? 1);
+                if (!isset($argv[$i])) {
+                    $this->cliError("{$arg} requires an integer between 1 and 8");
+                    exit(2);
+                }
+                if (!preg_match('/^\d+$/', $argv[$i]) || (int)$argv[$i] < 1 || (int)$argv[$i] > 8) {
+                    $this->cliError("invalid {$arg} '{$argv[$i]}' (expected integer 1-8)");
+                    exit(2);
+                }
+                $opts['vcpu'] = (int)$argv[$i];
             } elseif ($arg === '-y' || $arg === '--yes') {
                 $opts['yes'] = true;
             } elseif ($arg === '-h' || $arg === '--help') {

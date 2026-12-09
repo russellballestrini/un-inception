@@ -1992,7 +1992,7 @@ contains
         character(len=1024) :: boot_file
         character(len=4096) :: bootstrap
         character(len=256) :: snap_name
-        integer :: i, stat, resize_vcpu, boot_unit
+        integer :: i, stat, ios, resize_vcpu, boot_unit
         logical :: list_mode, hot_mode
 
         list_mode = .false.
@@ -2182,8 +2182,15 @@ contains
             else if (trim(arg) == '--vcpu' .or. trim(arg) == '-v') then
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, arg)
-                    read(arg, *) resize_vcpu
                     i = i + 1
+                    read(arg, *, iostat=ios) resize_vcpu
+                    if (ios /= 0 .or. resize_vcpu < 1 .or. resize_vcpu > 8) then
+                        write(0, '(A)') 'Error: --vcpu must be between 1 and 8'
+                        stop 1
+                    end if
+                else
+                    write(0, '(A)') 'Error: --vcpu requires a value'
+                    stop 1
                 end if
             else if (trim(arg) == '--dump-bootstrap') then
                 operation = 'dump-bootstrap'
