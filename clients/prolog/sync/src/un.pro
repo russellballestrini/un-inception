@@ -792,22 +792,31 @@ service_resize(ServiceId, Vcpu) :-
         [Vcpu, Vcpu, Ram]),
     signed_shell(SecretKey, Cmd, 0).
 
-% Service redeploy (re-run bootstrap in place, optional --bootstrap / --bootstrap-file)
+% Service redeploy (re-run bootstrap in place, optional --bootstrap / --bootstrap-file / -f / --file)
 service_redeploy(ServiceId) :-
-    service_redeploy(ServiceId, '', '').
+    service_redeploy(ServiceId, '', '', []).
 
 service_redeploy(ServiceId, Bootstrap, BootstrapFile) :-
+    service_redeploy(ServiceId, Bootstrap, BootstrapFile, []).
+
+service_redeploy(ServiceId, Bootstrap, BootstrapFile, InputFiles) :-
     get_secret_key(SecretKey),
     (   BootstrapFile \= '', \+ exists_file(BootstrapFile)
     ->  format(user_error, 'Error: Bootstrap file not found: ~w~n', [BootstrapFile]),
         halt(1)
     ;   true
     ),
+    build_file_args(InputFiles, FileArgs),
     un_env(['UN_ID'=ServiceId, 'UN_BOOTSTRAP'=Bootstrap, 'UN_BOOTSTRAP_FILE'=BootstrapFile]),
     atomic_list_concat([
-        'BODY=$(jq -cn \'if env.UN_BOOTSTRAP != "" then {bootstrap: env.UN_BOOTSTRAP} else {} end\') || exit 1; ',
+        'INPUT_FILES=""; ',
+        FileArgs,
+        ' BODY=$(jq -cn \'if env.UN_BOOTSTRAP != "" then {bootstrap: env.UN_BOOTSTRAP} else {} end\') || exit 1; ',
         'if [ -n "$UN_BOOTSTRAP_FILE" ]; then ',
         'BODY=$(printf %s "$BODY" | jq -c --rawfile bc "$UN_BOOTSTRAP_FILE" \'. + {bootstrap_content: $bc}\') || exit 1; ',
+        'fi; ',
+        'if [ -n "$INPUT_FILES" ]; then ',
+        'BODY=$(printf %s "$BODY" | jq -c --argjson f "[$INPUT_FILES]" \'. + {input_files: $f}\') || exit 1; ',
         'fi; ',
         'TIMESTAMP=$(date +%s); ',
         'MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/redeploy:$BODY"; ',
@@ -1447,9 +1456,10 @@ handle_env_action(Action, _, _, _) :-
     write(user_error, 'Usage: un.pro service env <status|set|export|delete> <service_id>\n'),
     halt(1).
 
-% Parse env arguments for -e and --env-file
+% Parse env arguments for -e/--env and --env-file
 parse_env_args([], Envs, EnvFile, Envs, EnvFile).
-parse_env_args(['-e', EnvVal|Rest], Envs, EnvFile, EnvsOut, EnvFileOut) :-
+parse_env_args([Flag, EnvVal|Rest], Envs, EnvFile, EnvsOut, EnvFileOut) :-
+    memberchk(Flag, ['-e', '--env']), !,
     (   Envs \= ''
     ->  format(atom(NewEnvs), '~w\\n~w', [Envs, EnvVal])
     ;   NewEnvs = EnvVal
@@ -1460,24 +1470,43 @@ parse_env_args(['--env-file', EnvFileVal|Rest], Envs, _, EnvsOut, EnvFileOut) :-
 parse_env_args([_|Rest], Envs, EnvFile, EnvsOut, EnvFileOut) :-
     parse_env_args(Rest, Envs, EnvFile, EnvsOut, EnvFileOut).
 
-% Parse optional --bootstrap / --bootstrap-file flags after --redeploy ID
-parse_redeploy_opts([], Bootstrap, BootstrapFile, Bootstrap, BootstrapFile).
-parse_redeploy_opts(['--bootstrap', Val|Rest], _, BootstrapFile, BootstrapOut, BootstrapFileOut) :- !,
-    parse_redeploy_opts(Rest, Val, BootstrapFile, BootstrapOut, BootstrapFileOut).
-parse_redeploy_opts(['--bootstrap'], _, _, _, _) :- !,
+% Parse optional --bootstrap / --bootstrap-file / -f / --file flags after --redeploy ID
+parse_redeploy_opts([], Bootstrap, BootstrapFile, InputFiles, Bootstrap, BootstrapFile, InputFiles).
+parse_redeploy_opts(['--bootstrap', Val|Rest], _, BootstrapFile, InputFiles, BootstrapOut, BootstrapFileOut, InputFilesOut) :- !,
+    parse_redeploy_opts(Rest, Val, BootstrapFile, InputFiles, BootstrapOut, BootstrapFileOut, InputFilesOut).
+parse_redeploy_opts(['--bootstrap'], _, _, _, _, _, _) :- !,
     write(user_error, 'Error: --bootstrap requires a value\n'),
     halt(1).
-parse_redeploy_opts(['--bootstrap-file', Val|Rest], Bootstrap, _, BootstrapOut, BootstrapFileOut) :- !,
-    parse_redeploy_opts(Rest, Bootstrap, Val, BootstrapOut, BootstrapFileOut).
-parse_redeploy_opts(['--bootstrap-file'], _, _, _, _) :- !,
+parse_redeploy_opts(['--bootstrap-file', Val|Rest], Bootstrap, _, InputFiles, BootstrapOut, BootstrapFileOut, InputFilesOut) :- !,
+    parse_redeploy_opts(Rest, Bootstrap, Val, InputFiles, BootstrapOut, BootstrapFileOut, InputFilesOut).
+parse_redeploy_opts(['--bootstrap-file'], _, _, _, _, _, _) :- !,
     write(user_error, 'Error: --bootstrap-file requires a path\n'),
     halt(1).
-parse_redeploy_opts([Arg|Rest], Bootstrap, BootstrapFile, BootstrapOut, BootstrapFileOut) :-
+parse_redeploy_opts([Flag, FilePath|Rest], Bootstrap, BootstrapFile, InputFiles, BootstrapOut, BootstrapFileOut, InputFilesOut) :-
+    memberchk(Flag, ['-f', '--file']), !,
+    (   exists_file(FilePath)
+    ->  append(InputFiles, [FilePath], NewInputFiles),
+        parse_redeploy_opts(Rest, Bootstrap, BootstrapFile, NewInputFiles, BootstrapOut, BootstrapFileOut, InputFilesOut)
+    ;   format(user_error, 'Error: File not found: ~w~n', [FilePath]),
+        halt(1)
+    ).
+parse_redeploy_opts([Flag], _, _, _, _, _, _) :-
+    memberchk(Flag, ['-f', '--file']), !,
+    write(user_error, 'Error: -f/--file requires a path\n'),
+    halt(1).
+parse_redeploy_opts([Arg|Rest], Bootstrap, BootstrapFile, InputFiles, BootstrapOut, BootstrapFileOut, InputFilesOut) :-
     (   atom(Arg), atom_concat('--bootstrap=', BVal, Arg)
-    ->  parse_redeploy_opts(Rest, BVal, BootstrapFile, BootstrapOut, BootstrapFileOut)
+    ->  parse_redeploy_opts(Rest, BVal, BootstrapFile, InputFiles, BootstrapOut, BootstrapFileOut, InputFilesOut)
     ;   atom(Arg), atom_concat('--bootstrap-file=', BFVal, Arg)
-    ->  parse_redeploy_opts(Rest, Bootstrap, BFVal, BootstrapOut, BootstrapFileOut)
-    ;   parse_redeploy_opts(Rest, Bootstrap, BootstrapFile, BootstrapOut, BootstrapFileOut)
+    ->  parse_redeploy_opts(Rest, Bootstrap, BFVal, InputFiles, BootstrapOut, BootstrapFileOut, InputFilesOut)
+    ;   atom(Arg), atom_concat('--file=', FVal, Arg)
+    ->  (   exists_file(FVal)
+        ->  append(InputFiles, [FVal], NewInputFiles),
+            parse_redeploy_opts(Rest, Bootstrap, BootstrapFile, NewInputFiles, BootstrapOut, BootstrapFileOut, InputFilesOut)
+        ;   format(user_error, 'Error: File not found: ~w~n', [FVal]),
+            halt(1)
+        )
+    ;   parse_redeploy_opts(Rest, Bootstrap, BootstrapFile, InputFiles, BootstrapOut, BootstrapFileOut, InputFilesOut)
     ).
 
 % Parse service arguments
@@ -1502,9 +1531,9 @@ parse_service_args(['--unfreeze', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :-
 parse_service_args(['--destroy', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, or_halt(service_destroy(ServiceId)).
 parse_service_args(['--lock', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, or_halt(service_lock(ServiceId)).
 parse_service_args(['--unlock', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, or_halt(service_unlock(ServiceId)).
-parse_service_args(['--redeploy', ServiceId|Rest], _, _, Bootstrap, BootstrapFile, _, _, _, _, _, _) :- !,
-    parse_redeploy_opts(Rest, Bootstrap, BootstrapFile, FinalBootstrap, FinalBootstrapFile),
-    or_halt(service_redeploy(ServiceId, FinalBootstrap, FinalBootstrapFile)).
+parse_service_args(['--redeploy', ServiceId|Rest], _, _, Bootstrap, BootstrapFile, _, InputFiles, _, _, _, _) :- !,
+    parse_redeploy_opts(Rest, Bootstrap, BootstrapFile, InputFiles, FinalBootstrap, FinalBootstrapFile, FinalInputFiles),
+    or_halt(service_redeploy(ServiceId, FinalBootstrap, FinalBootstrapFile, FinalInputFiles)).
 parse_service_args(['--redeploy'], _, _, _, _, _, _, _, _, _, _) :- !,
     write(user_error, 'Error: --redeploy requires service ID\n'),
     halt(1).
@@ -1572,7 +1601,8 @@ parse_service_args([Flag, VcpuAtom|Rest], Name, Ports, Bootstrap, BootstrapFile,
     memberchk(Flag, ['-v', '--vcpu']), !,
     set_vcpu_env(VcpuAtom),
     parse_service_args(Rest, Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut).
-parse_service_args(['-e', EnvVal|Rest], Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut) :-
+parse_service_args([Flag, EnvVal|Rest], Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut) :-
+    memberchk(Flag, ['-e', '--env']), !,
     (   Envs \= ''
     ->  format(atom(NewEnvs), '~w\\n~w', [Envs, EnvVal])
     ;   NewEnvs = EnvVal
@@ -1580,7 +1610,8 @@ parse_service_args(['-e', EnvVal|Rest], Name, Ports, Bootstrap, BootstrapFile, S
     parse_service_args(Rest, Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, NewEnvs, EnvFile, Action, InputFilesOut).
 parse_service_args(['--env-file', EnvFileVal|Rest], Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, _, Action, InputFilesOut) :-
     parse_service_args(Rest, Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFileVal, Action, InputFilesOut).
-parse_service_args(['-f', FilePath|Rest], Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut) :-
+parse_service_args([Flag, FilePath|Rest], Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut) :-
+    memberchk(Flag, ['-f', '--file']), !,
     (   exists_file(FilePath)
     ->  append(InputFiles, [FilePath], NewInputFiles),
         parse_service_args(Rest, Name, Ports, Bootstrap, BootstrapFile, ServiceType, NewInputFiles, Envs, EnvFile, Action, InputFilesOut)

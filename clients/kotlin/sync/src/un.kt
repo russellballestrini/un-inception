@@ -255,6 +255,7 @@ data class Args(
     var serviceSleep: String? = null,
     var serviceWake: String? = null,
     var serviceDestroy: String? = null,
+    var serviceRedeploy: String? = null,
     var serviceSnapshot: String? = null,
     var snapshotName: String? = null,
     var snapshotHot: Boolean = false,
@@ -607,6 +608,39 @@ fun cmdService(args: Args) {
     if (args.serviceDestroy != null) {
         apiRequestDestructive("/services/${pathSeg(args.serviceDestroy)}", "DELETE", null, publicKey, secretKey)
         println("${GREEN}Service destroyed: ${args.serviceDestroy}${RESET}")
+        return
+    }
+
+    if (args.serviceRedeploy != null) {
+        val payload = mutableMapOf<String, Any>()
+        if (args.serviceBootstrap != null) {
+            payload["bootstrap"] = args.serviceBootstrap!!
+        }
+        if (args.serviceBootstrapFile != null) {
+            val file = File(args.serviceBootstrapFile!!)
+            if (file.exists()) {
+                payload["bootstrap_content"] = file.readText()
+            } else {
+                System.err.println("${RED}Error: Bootstrap file not found: ${args.serviceBootstrapFile}${RESET}")
+                exitProcess(1)
+            }
+        }
+        if (args.files.isNotEmpty()) {
+            val inputFiles = args.files.map { filepath ->
+                val file = java.io.File(filepath)
+                if (!file.exists()) {
+                    System.err.println("${RED}Error: Input file not found: $filepath${RESET}")
+                    exitProcess(1)
+                }
+                mapOf(
+                    "filename" to file.name,
+                    "content" to java.util.Base64.getEncoder().encodeToString(file.readBytes())
+                )
+            }
+            payload["input_files"] = inputFiles
+        }
+        apiRequest("/services/${pathSeg(args.serviceRedeploy)}/redeploy", "POST", payload, publicKey, secretKey)
+        println("${GREEN}Service redeploying: ${args.serviceRedeploy}${RESET}")
         return
     }
 
@@ -2124,6 +2158,7 @@ fun parseArgs(args: Array<String>): Args {
             "--freeze" -> result.serviceSleep = args[++i]
             "--unfreeze" -> result.serviceWake = args[++i]
             "--destroy" -> result.serviceDestroy = args[++i]
+            "--redeploy" -> result.serviceRedeploy = args[++i]
             "--resize" -> result.serviceResize = args[++i]
             "--unfreeze-on-demand" -> {
                 result.serviceUnfreezeOnDemand = args[++i]

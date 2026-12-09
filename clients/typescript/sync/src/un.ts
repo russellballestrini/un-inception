@@ -2635,7 +2635,7 @@ function parseArgs(argv: string[]): Args {
       }
       args.os = os;
       i++;
-    } else if (arg === '-e') {
+    } else if (arg === '-e' || arg === '--env') {
       args.env.push(requireArg(argv, i++, arg));
       i++;
     } else if (arg === '-f') {

@@ -1187,8 +1187,11 @@ function Un.service_redeploy(service_id, opts)
     opts = opts or {}
     local body = {}
     if opts.bootstrap then body.bootstrap = opts.bootstrap end
+    if opts.bootstrap_content then body.bootstrap_content = opts.bootstrap_content end
+    if opts.input_files then body.input_files = opts.input_files end
     if not Un.path_id(service_id, "service id") then return nil end
-    return Un.api_request("POST", "/services/" .. service_id .. "/redeploy", body, opts)
+    local payload = next(body) == nil and "{}" or body
+    return Un.api_request("POST", "/services/" .. service_id .. "/redeploy", payload, opts)
 end
 
 function Un.service_logs(service_id, opts)
@@ -1748,6 +1751,29 @@ end
 
 -- Decode standard (or URL-safe) base64; returns nil on malformed input.
 local B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local function base64_encode(data)
+    if type(data) ~= "string" then return "" end
+    local out = {}
+    local len = #data
+    local idx = 1
+    while idx <= len do
+        local b1 = data:byte(idx) or 0
+        local b2 = data:byte(idx + 1)
+        local b3 = data:byte(idx + 2)
+        local n = b1 * 65536 + (b2 or 0) * 256 + (b3 or 0)
+        local c1 = math.floor(n / 262144) % 64 + 1
+        local c2 = math.floor(n / 4096) % 64 + 1
+        local c3 = math.floor(n / 64) % 64 + 1
+        local c4 = n % 64 + 1
+        out[#out + 1] = B64_ALPHABET:sub(c1, c1)
+        out[#out + 1] = B64_ALPHABET:sub(c2, c2)
+        out[#out + 1] = b2 and B64_ALPHABET:sub(c3, c3) or "="
+        out[#out + 1] = b3 and B64_ALPHABET:sub(c4, c4) or "="
+        idx = idx + 3
+    end
+    return table.concat(out)
+end
+
 local function base64_decode(data)
     if type(data) ~= "string" then return nil end
     data = data:gsub("%s", ""):gsub("%-", "+"):gsub("_", "/"):gsub("=+$", "")
@@ -2516,6 +2542,10 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 action = "destroy"
                 i = i + 1
                 target = args[i]
+            elseif args[i] == "--redeploy" then
+                action = "redeploy"
+                i = i + 1
+                target = args[i]
             elseif args[i] == "--freeze" then
                 action = "freeze"
                 i = i + 1
@@ -2583,6 +2613,23 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 end
                 create.env_file = fh:read("*a")
                 fh:close()
+            elseif args[i] == "-f" or args[i] == "--files" then
+                if i + 1 > #args or not args[i + 1] or args[i + 1] == "" then
+                    io.stderr:write(RED .. "Error: " .. args[i] .. " requires a file path" .. RESET .. "\n")
+                    os.exit(1)
+                end
+                i = i + 1
+                local fpath = args[i]
+                local fh = io.open(fpath, "rb")
+                if not fh then
+                    io.stderr:write(RED .. "Error: Input file not found: " .. tostring(fpath) .. RESET .. "\n")
+                    os.exit(1)
+                end
+                local fcontent = fh:read("*a")
+                fh:close()
+                create.input_files = create.input_files or {}
+                local fname = fpath:match("([^/\\]+)$") or fpath
+                table.insert(create.input_files, { filename = fname, content = base64_encode(fcontent) })
             end
             i = i + 1
         end
@@ -2621,6 +2668,21 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 os.exit(1)
             end
             print(GREEN .. "Service destroyed: " .. target .. RESET)
+        elseif action == "redeploy" then
+            if not target or target == "" then
+                io.stderr:write(RED .. "Error: --redeploy requires a service ID" .. RESET .. "\n")
+                os.exit(1)
+            end
+            local redeploy_opts = {}
+            if create.bootstrap then redeploy_opts.bootstrap = create.bootstrap end
+            if create.bootstrap_content then redeploy_opts.bootstrap_content = create.bootstrap_content end
+            if create.input_files then redeploy_opts.input_files = create.input_files end
+            local result = Un.service_redeploy(target, redeploy_opts)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "redeploy failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            print(GREEN .. "Service redeploying: " .. target .. RESET)
         elseif action == "freeze" then
             local result = Un.service_freeze(target)
             if not result then
@@ -2707,7 +2769,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             print(GREEN .. "Service created" .. RESET)
             print(json.encode(result))
         else
-            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--freeze ID|--unfreeze ID|--logs ID|--execute ID CMD|--resize ID -v N|--snapshot ID [--snapshot-name N] [--hot]|--name NAME [--ports P] [--domains D] [--type T] [-e KEY=VAL] [--env-file F] [--bootstrap CMD|--bootstrap-file F]")
+            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--redeploy ID [--bootstrap CMD|--bootstrap-file F] [-f FILE]|--freeze ID|--unfreeze ID|--logs ID|--execute ID CMD|--resize ID -v N|--snapshot ID [--snapshot-name N] [--hot]|--name NAME [--ports P] [--domains D] [--type T] [-e KEY=VAL] [--env-file F] [-f FILE] [--bootstrap CMD|--bootstrap-file F]")
             os.exit(1)
         end
     elseif cmd == "snapshot" then

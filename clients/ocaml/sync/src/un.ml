@@ -2956,6 +2956,36 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
      | None ->
        Printf.fprintf stderr "Error: --destroy requires service ID\n";
        exit 1)
+  | "redeploy" ->
+    (match name with
+     | Some sid ->
+       let parts = [] in
+       let parts = match bootstrap with
+         | Some b -> Printf.sprintf "\"bootstrap\":\"%s\"" (escape_json b) :: parts
+         | None -> parts
+       in
+       let parts = match bootstrap_file with
+         | Some f ->
+           if not (Sys.file_exists f) then begin
+             Printf.fprintf stderr "%sError: Bootstrap file not found: %s%s\n" red f reset;
+             exit 1
+           end;
+           let content = read_file f in
+           Printf.sprintf "\"bootstrap_content\":\"%s\"" (escape_json content) :: parts
+         | None -> parts
+       in
+       let input_files_json = build_input_files_json input_files in
+       let parts =
+         if String.length input_files_json > 1 then
+           String.sub input_files_json 1 (String.length input_files_json - 1) :: parts
+         else parts
+       in
+       let json = "{" ^ String.concat "," (List.rev parts) ^ "}" in
+       let _ = curl_post api_key ("/services/" ^ cli_resource_id sid ^ "/redeploy") json in
+       Printf.printf "%sService redeploying: %s%s\n" green sid reset
+     | None ->
+       Printf.fprintf stderr "Error: --redeploy requires service ID\n";
+       exit 1)
   | "resize" ->
     (match (name, vcpu) with
      | (Some sid, Some v) ->
@@ -3753,7 +3783,7 @@ let main () =
     let input_files = parse_input_files [] rest in
     let rec parse_envs acc = function
       | [] -> List.rev acc
-      | "-e" :: kv :: rest -> parse_envs (kv :: acc) rest
+      | ("-e" | "--env") :: kv :: rest -> parse_envs (kv :: acc) rest
       | _ :: rest -> parse_envs acc rest
     in
     let envs = parse_envs [] rest in
@@ -3775,6 +3805,7 @@ let main () =
       | "--freeze" :: id :: rest -> parse_service "sleep" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--unfreeze" :: id :: rest -> parse_service "wake" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--destroy" :: id :: rest -> parse_service "destroy" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--redeploy" :: id :: rest -> parse_service "redeploy" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--resize" :: id :: rest -> parse_service "resize" (Some id) ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--vcpu" :: v :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network (Some (int_of_string v)) unfreeze_on_demand env_file rest
       | "--execute" :: id :: "--command" :: cmd :: rest -> parse_service "execute" (Some id) ports (Some cmd) bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
@@ -3791,7 +3822,7 @@ let main () =
       | "--domains" :: d :: rest -> cli_service_domains := Some d; parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--unfreeze-on-demand" :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu true env_file rest
       | "--set-unfreeze-on-demand" :: id :: enabled :: rest -> parse_service "set_unfreeze_on_demand" (Some id) (Some enabled) bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
-      | "-e" :: _ :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest (* skip -e, already parsed *)
+      | ("-e" | "--env") :: _ :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest (* skip -e/--env, already parsed *)
       | "-f" :: _ :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest (* skip -f, already parsed *)
       | _ :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
     in
@@ -3799,7 +3830,7 @@ let main () =
   | args ->
     let rec parse_execute file env_vars artifacts out_dir network vcpu = function
       | [] -> execute_command file env_vars artifacts out_dir network vcpu
-      | "-e" :: kv :: rest ->
+      | ("-e" | "--env") :: kv :: rest ->
         (try
           let eq_pos = String.index kv '=' in
           let k = String.sub kv 0 eq_pos in

@@ -1772,6 +1772,39 @@ service_command(["--restore", SnapshotId | _Rest]) ->
     io:format("\033[32mService restored from snapshot\033[0m~n"),
     io:format("~s~n", [Response]);
 
+service_command(["--redeploy", ServiceId | Rest]) ->
+    ApiKey = get_api_key(),
+    Bootstrap = get_service_bootstrap(Rest),
+    BootstrapFile = get_service_bootstrap_file(Rest),
+    InputFiles = get_input_files(Rest),
+    BootstrapPart = case Bootstrap of
+        undefined -> [];
+        B -> ["\"bootstrap\":\"" ++ escape_json(B) ++ "\""]
+    end,
+    BootstrapContentPart = case BootstrapFile of
+        undefined -> [];
+        BF ->
+            case file:read_file(BF) of
+                {ok, ContentBin} ->
+                    Content = binary_to_list(ContentBin),
+                    ["\"bootstrap_content\":\"" ++ escape_json(Content) ++ "\""];
+                {error, _} ->
+                    io:format(standard_error, "\033[31mError: Bootstrap file not found: ~s\033[0m~n", [BF]),
+                    halt(1)
+            end
+    end,
+    InputFilesPart = case build_input_files_json(InputFiles) of
+        "" -> [];
+        "," ++ IFJson -> [IFJson];
+        IFJson -> [IFJson]
+    end,
+    Parts = BootstrapPart ++ BootstrapContentPart ++ InputFilesPart,
+    Json = "{" ++ string:join(Parts, ",") ++ "}",
+    TmpFile = write_temp_file(Json),
+    _ = curl_post(ApiKey, "/services/" ++ rid(ServiceId) ++ "/redeploy", TmpFile),
+    file:delete(TmpFile),
+    io:format("\033[32mService redeploying: ~s\033[0m~n", [ServiceId]);
+
 %% Service env vault subcommand: service env <action> <id> [options]
 service_command(["env", "status", ServiceId | _]) ->
     service_env_status(ServiceId);
@@ -3701,6 +3734,7 @@ get_env_vars(Args) -> get_env_vars(Args, []).
 
 get_env_vars([], Acc) -> lists:reverse(Acc);
 get_env_vars(["-e", EnvVar | Rest], Acc) -> get_env_vars(Rest, [EnvVar | Acc]);
+get_env_vars(["--env", EnvVar | Rest], Acc) -> get_env_vars(Rest, [EnvVar | Acc]);
 get_env_vars([_ | Rest], Acc) -> get_env_vars(Rest, Acc).
 
 get_env_file([]) -> undefined;

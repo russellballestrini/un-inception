@@ -16619,7 +16619,7 @@ jobs_cleanup:
         } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
             i++;
             network_mode = argv[i];
-        } else if (strcmp(argv[i], "-e") == 0 && i + 1 < argc) {
+        } else if ((strcmp(argv[i], "-e") == 0 || strcmp(argv[i], "--env") == 0) && i + 1 < argc) {
             i++;
             char *eq = strchr(argv[i], '=');
             if (!eq) {

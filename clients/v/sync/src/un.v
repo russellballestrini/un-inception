@@ -3428,7 +3428,7 @@ fn main() {
 					i++
 					dump_file = args[i]
 				}
-				'-e' {
+				'-e', '--env' {
 					i++
 					svc_envs << args[i]
 				}
@@ -3829,7 +3829,7 @@ fn main() {
 	mut i := 1
 	for i < args.len {
 		match args[i] {
-			'-e' {
+			'-e', '--env' {
 				i++
 				envs << args[i]
 			}

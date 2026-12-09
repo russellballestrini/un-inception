@@ -2038,7 +2038,7 @@ void cmdSession(bool list, string kill, string shell, string network, int vcpu, 
     writeln(execCurl(cmd));
 }
 
-void cmdService(string name, string ports, string bootstrap, string bootstrapFile, string type, bool list, string info, string logs, string tail, string sleep, string wake, string destroy, string resize, int resizeVcpu, string execute, string command, string dumpBootstrap, string dumpFile, string unfreezeOnDemand, bool unfreezeOnDemandEnabled, bool createUnfreezeOnDemand, string network, int vcpu, string[] inputFiles, string[] svcEnvs, string svcEnvFile, string envAction, string envTarget, string publicKey, string secretKey, string domains = "", string snapshot = "", string snapshotName = "", bool hot = false) {
+void cmdService(string name, string ports, string bootstrap, string bootstrapFile, string type, bool list, string info, string logs, string tail, string sleep, string wake, string destroy, string resize, int resizeVcpu, string execute, string command, string dumpBootstrap, string dumpFile, string unfreezeOnDemand, bool unfreezeOnDemandEnabled, bool createUnfreezeOnDemand, string network, int vcpu, string[] inputFiles, string[] svcEnvs, string svcEnvFile, string envAction, string envTarget, string publicKey, string secretKey, string domains = "", string snapshot = "", string snapshotName = "", bool hot = false, string redeploy = "") {
     // Handle env subcommand
     if (!envAction.empty) {
         cmdServiceEnv(envAction, envTarget, svcEnvs, svcEnvFile, publicKey, secretKey);
@@ -2125,6 +2125,33 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
         execCurl(cmd);
         int ram = resizeVcpu * 2;
         writefln("%sService resized to %d vCPU, %d GB RAM%s", GREEN, resizeVcpu, ram, RESET);
+        return;
+    }
+
+    if (!redeploy.empty) {
+        string[] fields;
+        if (!bootstrap.empty) {
+            fields ~= format(`"bootstrap":"%s"`, escapeJson(bootstrap));
+        }
+        if (!bootstrapFile.empty) {
+            if (exists(bootstrapFile)) {
+                string bootCode = readText(bootstrapFile);
+                fields ~= format(`"bootstrap_content":"%s"`, escapeJson(bootCode));
+            } else {
+                stderr.writefln("%sError: Bootstrap file not found: %s%s", RED, bootstrapFile, RESET);
+                exit(1);
+            }
+        }
+        string inputFilesJson = buildInputFilesJson(inputFiles);
+        if (!inputFilesJson.empty) {
+            fields ~= inputFilesJson[1 .. $];
+        }
+        string json = "{" ~ fields.join(",") ~ "}";
+        string path = format("/services/%s/redeploy", pathId(redeploy));
+        string authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey);
+        string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(json));
+        execCurl(cmd);
+        writefln("%sService redeploying: %s%s", GREEN, redeploy, RESET);
         return;
     }
 
@@ -3132,7 +3159,7 @@ int main(string[] args) {
         string svcEnvFile;
         string envAction, envTarget;
         string domains;
-        string snapshot, snapshotName;
+        string snapshot, snapshotName, redeploy;
         bool hot = false;
 
         // Check for env subcommand
@@ -3140,7 +3167,7 @@ int main(string[] args) {
             if (args.length > 3) envAction = args[3];
             if (args.length > 4 && !args[4].startsWith("-")) envTarget = args[4];
             for (size_t i = 5; i < args.length; i++) {
-                if (args[i] == "-e" && i+1 < args.length) svcEnvs ~= args[++i];
+                if ((args[i] == "-e" || args[i] == "--env") && i+1 < args.length) svcEnvs ~= args[++i];
                 else if (args[i] == "--env-file" && i+1 < args.length) svcEnvFile = args[++i];
                 else if (args[i] == "-k" && i+1 < args.length) { string kv = args[++i]; if (secretKey.empty) publicKey = kv; }
                 else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
@@ -3179,6 +3206,7 @@ int main(string[] args) {
             }
             else if (args[i] == "--hot") hot = true;
             else if (args[i] == "--resize" && i+1 < args.length) resize = args[++i];
+            else if (args[i] == "--redeploy" && i+1 < args.length) redeploy = args[++i];
             else if (args[i] == "--execute" && i+1 < args.length) execute = args[++i];
             else if (args[i] == "--command" && i+1 < args.length) command = args[++i];
             else if (args[i] == "--dump-bootstrap" && i+1 < args.length) dumpBootstrap = args[++i];
@@ -3192,13 +3220,13 @@ int main(string[] args) {
                 resizeVcpu = vcpu;
             }
             else if (args[i] == "-f" && i+1 < args.length) inputFiles ~= args[++i];
-            else if (args[i] == "-e" && i+1 < args.length) svcEnvs ~= args[++i];
+            else if ((args[i] == "-e" || args[i] == "--env") && i+1 < args.length) svcEnvs ~= args[++i];
             else if (args[i] == "--env-file" && i+1 < args.length) svcEnvFile = args[++i];
             else if (args[i] == "-k" && i+1 < args.length) { string kv = args[++i]; if (secretKey.empty) publicKey = kv; }
             else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
         }
 
-        cmdService(name, ports, bootstrap, bootstrapFile, type, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, unfreezeOnDemand, unfreezeOnDemandEnabled, createUnfreezeOnDemand, network, vcpu, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains, snapshot, snapshotName, hot);
+        cmdService(name, ports, bootstrap, bootstrapFile, type, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, unfreezeOnDemand, unfreezeOnDemandEnabled, createUnfreezeOnDemand, network, vcpu, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains, snapshot, snapshotName, hot, redeploy);
         return 0;
     }
 
@@ -3306,7 +3334,7 @@ int main(string[] args) {
     int vcpu = 0;
 
     for (size_t i = 1; i < args.length; i++) {
-        if (args[i] == "-e" && i+1 < args.length) envs ~= args[++i];
+        if ((args[i] == "-e" || args[i] == "--env") && i+1 < args.length) envs ~= args[++i];
         else if (args[i] == "-a" || args[i] == "--artifacts") artifacts = true;
         else if ((args[i] == "-o" || args[i] == "--output") && i+1 < args.length) { outputDir = args[++i]; artifacts = true; }
         else if ((args[i] == "-n" || args[i] == "--network") && i+1 < args.length) network = args[++i];

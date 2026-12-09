@@ -2254,6 +2254,34 @@ defmodule Un do
     IO.puts(response)
   end
 
+  defp service_command(["--redeploy", service_id | rest]) do
+    api_key = get_api_key()
+    bootstrap = get_opt(rest, "--bootstrap", nil, nil)
+    bootstrap_file = get_opt(rest, "--bootstrap-file", nil, nil)
+    input_files = get_all_opts(rest, "-f")
+
+    bootstrap_part = if bootstrap, do: "\"bootstrap\":\"#{escape_json(bootstrap)}\"", else: nil
+    bootstrap_content_part =
+      if bootstrap_file do
+        case File.read(bootstrap_file) do
+          {:ok, content} -> "\"bootstrap_content\":\"#{escape_json(content)}\""
+          {:error, _} ->
+            IO.puts(:stderr, "#{@red}Error: Bootstrap file not found: #{bootstrap_file}#{@reset}")
+            System.halt(1)
+        end
+      else
+        nil
+      end
+    input_files_raw = build_input_files_json(input_files)
+    input_files_part =
+      if input_files_raw != "", do: String.trim_leading(input_files_raw, ","), else: nil
+
+    parts = Enum.reject([bootstrap_part, bootstrap_content_part, input_files_part], &is_nil/1)
+    json = "{#{Enum.join(parts, ",")}}"
+    curl_post(api_key, "/services/#{cli_resource_id(service_id)}/redeploy", json)
+    IO.puts("#{@green}Service redeploying: #{service_id}#{@reset}")
+  end
+
   defp service_command(["--execute", service_id, "--command", command | _]) do
     api_key = get_api_key()
     json = "{\"command\":\"#{escape_json(command)}\"}"
@@ -2322,7 +2350,7 @@ defmodule Un do
   end
 
   defp service_command(["env", "set", service_id | rest]) do
-    envs = get_all_opts(rest, "-e")
+    envs = get_all_opts(rest, ["-e", "--env"])
     env_file = get_opt(rest, "--env-file", nil, nil)
     if Enum.empty?(envs) and is_nil(env_file) do
       IO.puts(:stderr, "#{@red}Error: service env set requires -e or --env-file#{@reset}")
@@ -2374,7 +2402,7 @@ defmodule Un do
     vcpu = get_opt(args, "--vcpu", "-v", nil)
     service_type = get_opt(args, "--type", nil, nil)
     input_files = get_all_opts(args, "-f")
-    envs = get_all_opts(args, "-e")
+    envs = get_all_opts(args, ["-e", "--env"])
     env_file = get_opt(args, "--env-file", nil, nil)
 
     ports_json = if ports, do: ",\"ports\":[#{ports_json_list(ports)}]", else: ""
@@ -3732,11 +3760,11 @@ defmodule Un do
   defp parse_exec_args(["--output=" <> dir | rest], file, opts),
     do: parse_exec_args(rest, file, Map.put(opts, :out_dir, dir))
 
-  defp parse_exec_args(["-e", kv | rest], file, opts) do
+  defp parse_exec_args([flag, kv | rest], file, opts) when flag in ["-e", "--env"] do
     case String.split(kv, "=", parts: 2) do
       [k, v] when k != "" -> parse_exec_args(rest, file, %{opts | env: [{k, v} | opts.env]})
       _ ->
-        IO.puts(:stderr, "Error: -e expects KEY=VALUE, got #{inspect(kv)}")
+        IO.puts(:stderr, "Error: #{flag} expects KEY=VALUE, got #{inspect(kv)}")
         System.halt(1)
     end
   end
@@ -3751,7 +3779,7 @@ defmodule Un do
     do: parse_exec_args(rest, file, Map.put(opts, :vcpu, cli_vcpu(n)))
 
   defp parse_exec_args([flag | _rest], _file, _opts)
-       when flag in ["-s", "-o", "--output", "-e", "-f", "-n", "--network", "-v", "--vcpu"] do
+       when flag in ["-s", "-o", "--output", "-e", "--env", "-f", "-n", "--network", "-v", "--vcpu"] do
     IO.puts(:stderr, "Error: #{flag} requires a value")
     System.halt(1)
   end
@@ -3780,6 +3808,14 @@ defmodule Un do
   defp get_all_opts(args, flag), do: get_all_opts(args, flag, [])
 
   defp get_all_opts([], _flag, acc), do: Enum.reverse(acc)
+
+  defp get_all_opts([arg, value | rest], flags, acc) when is_list(flags) do
+    if arg in flags do
+      get_all_opts(rest, flags, [value | acc])
+    else
+      get_all_opts([value | rest], flags, acc)
+    end
+  end
 
   defp get_all_opts([arg, value | rest], flag, acc) when arg == flag do
     get_all_opts(rest, flag, [value | acc])

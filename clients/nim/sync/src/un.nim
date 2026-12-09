@@ -2642,7 +2642,7 @@ proc main() =
       i = 4
       while i < args.len:
         case args[i]
-        of "-e": svcEnvs.add(args[i+1]); inc i
+        of "-e", "--env": svcEnvs.add(args[i+1]); inc i
         of "--env-file": svcEnvFile = args[i+1]; inc i
         of "-k":
           if i + 1 < args.len:
@@ -2687,7 +2687,7 @@ proc main() =
         if i + 1 < args.len:
           if secretKey == "": publicKey = args[i+1]
           inc i
-      of "-e": svcEnvs.add(args[i+1]); inc i
+      of "-e", "--env": svcEnvs.add(args[i+1]); inc i
       of "--env-file": svcEnvFile = args[i+1]; inc i
       of "--unfreeze-on-demand": unfreezeOnDemand = true
       of "--set-unfreeze-on-demand":
@@ -2719,7 +2719,7 @@ proc main() =
   i = 0
   while i < args.len:
     case args[i]
-    of "-e": envs.add(args[i+1]); inc i
+    of "-e", "--env": envs.add(args[i+1]); inc i
     of "-a", "--artifacts": artifacts = true
     of "-o", "--output":
       if i + 1 >= args.len:

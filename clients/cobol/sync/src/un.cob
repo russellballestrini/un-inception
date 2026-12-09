@@ -1559,7 +1559,7 @@
                    ACCEPT WS-BOOTSTRAP-FILE FROM ARGUMENT-VALUE
                ELSE IF WS-ARG3 = "--unfreeze-on-demand"
                    ACCEPT WS-UNFREEZE-ON-DEMAND FROM ARGUMENT-VALUE
-               ELSE IF WS-ARG3 = "-e"
+               ELSE IF WS-ARG3 = "-e" OR WS-ARG3 = "--env"
                    ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
                    IF WS-SVC-ENVS NOT = SPACES
                        STRING FUNCTION TRIM(WS-SVC-ENVS) X"0A"
@@ -1610,10 +1610,10 @@
            END-PERFORM.
 
        PARSE-SERVICE-ENV-ARGS.
-      *> Parse -e and --env-file for env set command
+      *> Parse -e/--env and --env-file for env set command
            ACCEPT WS-ARG3 FROM ARGUMENT-VALUE.
            PERFORM UNTIL WS-ARG3 = SPACES
-               IF WS-ARG3 = "-e"
+               IF WS-ARG3 = "-e" OR WS-ARG3 = "--env"
                    ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
                    IF WS-SVC-ENVS NOT = SPACES
                        STRING FUNCTION TRIM(WS-SVC-ENVS) X"0A"

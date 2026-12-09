@@ -2059,7 +2059,7 @@ contains
                 end if
             else if (trim(arg) == '--hot') then
                 hot_mode = .true.
-            else if (trim(arg) == '-e') then
+            else if (trim(arg) == '-e' .or. trim(arg) == '--env') then
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, arg)
                     if (len_trim(svc_envs) > 0) then

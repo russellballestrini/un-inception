@@ -2377,7 +2377,7 @@ sub main {
         if ($arg eq 'session' || $arg eq 'service' || $arg eq 'snapshot' ||
             $arg eq 'image' || $arg eq 'key' || $arg eq 'languages') {
             $options{command} = $arg;
-        } elsif ($arg eq '-e') {
+        } elsif ($arg eq '-e' || $arg eq '--env') {
             push @{$options{env}}, $ARGV[++$i];
         } elsif ($arg eq '-f') {
             push @{$options{files}}, $ARGV[++$i];

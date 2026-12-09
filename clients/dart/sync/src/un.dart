@@ -181,6 +181,7 @@ class Args {
   String? serviceSleep;
   String? serviceWake;
   String? serviceDestroy;
+  String? serviceRedeploy;
   String? serviceResize;
   int serviceResizeVcpu = 0;
   String? serviceExecute;
@@ -1235,6 +1236,41 @@ Future<void> cmdService(Args args) async {
       stderr.writeln('${red}Error: Failed to destroy service (HTTP $statusCode)$reset');
       exit(1);
     }
+    return;
+  }
+
+  if (args.serviceRedeploy != null) {
+    final payload = <String, dynamic>{};
+    if (args.serviceBootstrap != null) {
+      payload['bootstrap'] = args.serviceBootstrap;
+    }
+    if (args.serviceBootstrapFile != null) {
+      final file = File(args.serviceBootstrapFile!);
+      if (await file.exists()) {
+        payload['bootstrap_content'] = await file.readAsString();
+      } else {
+        stderr.writeln('${red}Error: Bootstrap file not found: ${args.serviceBootstrapFile}$reset');
+        exit(1);
+      }
+    }
+    if (args.files.isNotEmpty) {
+      final inputFiles = <Map<String, String>>[];
+      for (final filepath in args.files) {
+        final file = File(filepath);
+        if (!await file.exists()) {
+          stderr.writeln('${red}Error: Input file not found: $filepath$reset');
+          exit(1);
+        }
+        final content = await file.readAsBytes();
+        inputFiles.add({
+          'filename': filepath.split('/').last,
+          'content': base64Encode(content),
+        });
+      }
+      payload['input_files'] = inputFiles;
+    }
+    await apiRequestCurl('/services/${validatePathSegment(args.serviceRedeploy)}/redeploy', 'POST', jsonEncode(payload), publicKey, secretKey);
+    print('${green}Service redeploying: ${args.serviceRedeploy}$reset');
     return;
   }
 
@@ -2660,6 +2696,9 @@ Args parseArgs(List<String> argv) {
       case '--destroy':
         args.serviceDestroy = argv[++i];
         break;
+      case '--redeploy':
+        args.serviceRedeploy = argv[++i];
+        break;
       case '--resize':
         args.serviceResize = argv[++i];
         break;
@@ -2914,6 +2953,7 @@ Service options:
   --show-freeze-page ID   Set show-freeze-page for service
   --show-freeze-page-enabled BOOL   Enable/disable (default: true)
   --destroy ID      Destroy service
+  --redeploy ID     Redeploy service
   --execute ID      Execute command in service
   --command CMD     Command to execute (with --execute)
   --dump-bootstrap ID   Dump bootstrap script

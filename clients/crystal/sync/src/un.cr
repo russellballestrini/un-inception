@@ -2582,7 +2582,7 @@ def main
             # Parse remaining args for -e
             i = 4
             while i < before.size
-              if before[i] == "-e" && i + 1 < before.size
+              if (before[i] == "-e" || before[i] == "--env") && i + 1 < before.size
                 args[:svc_envs].as(Array(String)) << before[i + 1]
                 i += 2
               else

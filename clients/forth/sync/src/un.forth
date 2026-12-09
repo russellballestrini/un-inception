@@ -969,7 +969,7 @@ variable pa-i
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
     r@ write-sk
-    s\" BOOTSTRAP=''; BOOTSTRAP_FILE=''" r@ write-line throw
+    s\" BOOTSTRAP=''; BOOTSTRAP_FILE=''; INPUT_FILES=''" r@ write-line throw
     4 r@ write-set-args
     s\" while [ $# -gt 0 ]; do" r@ write-line throw
     s\"   case \"$1\" in" r@ write-line throw
@@ -981,6 +981,17 @@ variable pa-i
     s\"       if [ $# -lt 2 ]; then echo 'Error: --bootstrap-file requires a path' >&2; exit 1; fi" r@ write-line throw
     s\"       shift; BOOTSTRAP_FILE=$1 ;;" r@ write-line throw
     s\"     --bootstrap-file=*) BOOTSTRAP_FILE=${1#--bootstrap-file=} ;;" r@ write-line throw
+    s\"     -f|--file)" r@ write-line throw
+    s\"       if [ $# -lt 2 ]; then echo 'Error: -f/--file requires a path' >&2; exit 1; fi" r@ write-line throw
+    s\"       shift; FILE=$1" r@ write-line throw
+    s\"       if [ -f \"$FILE\" ]; then" r@ write-line throw
+    s\"         BASENAME=$(basename -- \"$FILE\")" r@ write-line throw
+    s\"         OBJ=$(base64 -- \"$FILE\" | tr -d '\\r\\n' | jq -cRs --arg f \"$BASENAME\" '{filename: $f, content: .}') || exit 1" r@ write-line throw
+    s\"         INPUT_FILES=${INPUT_FILES:+$INPUT_FILES,}$OBJ" r@ write-line throw
+    s\"       else" r@ write-line throw
+    s\"         echo \"Error: File not found: $FILE\" >&2" r@ write-line throw
+    s\"         exit 1" r@ write-line throw
+    s\"       fi ;;" r@ write-line throw
     s\"   esac" r@ write-line throw
     s\"   shift" r@ write-line throw
     s\" done" r@ write-line throw
@@ -988,6 +999,9 @@ variable pa-i
     s\" if [ -n \"$BOOTSTRAP_FILE\" ]; then" r@ write-line throw
     s\"   [ ! -f \"$BOOTSTRAP_FILE\" ] && printf '\\033[31mError: Bootstrap file not found: %s\\033[0m\\n' \"$BOOTSTRAP_FILE\" >&2 && exit 1" r@ write-line throw
     s\"   BODY=$(printf '%s' \"$BODY\" | jq -c --rawfile bc \"$BOOTSTRAP_FILE\" '. + {bootstrap_content: $bc}') || exit 1" r@ write-line throw
+    s\" fi" r@ write-line throw
+    s\" if [ -n \"$INPUT_FILES\" ]; then" r@ write-line throw
+    s\"   BODY=$(printf '%s' \"$BODY\" | jq -c --argjson f \"[$INPUT_FILES]\" '. + {input_files: $f}') || exit 1" r@ write-line throw
     s\" fi" r@ write-line throw
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/services/$SERVICE_ID/redeploy:$BODY\"" r@ write-line throw
@@ -1042,7 +1056,7 @@ variable pa-i
     s\" ENV_CONTENT=''; ENV_FILE=''" r@ write-line throw
     s\" while [ $# -gt 0 ]; do" r@ write-line throw
     s\"   case \"$1\" in" r@ write-line throw
-    s\"     -e) shift; VAL=${1-}" r@ write-line throw
+    s\"     -e|--env) shift; VAL=${1-}" r@ write-line throw
     s\"       if [ -n \"$ENV_CONTENT\" ]; then ENV_CONTENT=\"$ENV_CONTENT\"$'\\n'\"$VAL\"; else ENV_CONTENT=$VAL; fi ;;" r@ write-line throw
     s\"     --env-file) shift; ENV_FILE=${1-} ;;" r@ write-line throw
     s\"   esac" r@ write-line throw
@@ -1307,7 +1321,7 @@ variable pa-i
     s\"     -v|--vcpu) shift; VCPU=${1-}; case \"$VCPU\" in [1-8]) ;; *) echo 'Error: --vcpu must be between 1 and 8' >&2; exit 1 ;; esac ;;" r@ write-line throw
     s\"     --bootstrap) shift; BOOTSTRAP=${1-} ;;" r@ write-line throw
     s\"     --bootstrap-file) shift; BOOTSTRAP_FILE=${1-} ;;" r@ write-line throw
-    s\"     -e) shift; VAL=${1-}" r@ write-line throw
+    s\"     -e|--env) shift; VAL=${1-}" r@ write-line throw
     s\"       if [ -n \"$ENV_CONTENT\" ]; then ENV_CONTENT=\"$ENV_CONTENT\"$'\\n'\"$VAL\"; else ENV_CONTENT=$VAL; fi ;;" r@ write-line throw
     s\"     --env-file) shift; ENV_FILE=${1-} ;;" r@ write-line throw
     s\"     -f) shift; FILE=${1-}" r@ write-line throw

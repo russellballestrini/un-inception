@@ -531,12 +531,13 @@ function Build-EnvContent {
 $MAX_ENV_CONTENT_SIZE = 65536
 
 function Invoke-ServiceRedeploy {
-    param($ServiceId, $Bootstrap = $null, $BootstrapContent = $null)
+    param($ServiceId, $Bootstrap = $null, $BootstrapContent = $null, $InputFiles = $null)
 
     $payload = @{}
     if ($Bootstrap) { $payload["bootstrap"] = $Bootstrap }
     if ($BootstrapContent) { $payload["bootstrap_content"] = $BootstrapContent }
-    $body = if ($payload.Count -gt 0) { $payload | ConvertTo-Json -Compress } else { "{}" }
+    if ($InputFiles -and $InputFiles.Count -gt 0) { $payload["input_files"] = @($InputFiles) }
+    $body = if ($payload.Count -gt 0) { $payload | ConvertTo-Json -Depth 10 -Compress } else { "{}" }
     return Invoke-Api -Endpoint "/services/$(Assert-PathId $ServiceId)/redeploy" -Method "POST" -Body $body
 }
 
@@ -1913,7 +1914,7 @@ function Invoke-Service {
                     }
                 }
             }
-        } elseif ($CmdArgs[$i] -eq "-e" -and ($i + 1) -lt $CmdArgs.Count) {
+        } elseif (($CmdArgs[$i] -eq "-e" -or $CmdArgs[$i] -eq "--env") -and ($i + 1) -lt $CmdArgs.Count) {
             $envs += $CmdArgs[$i + 1]
             $i++
         } elseif ($CmdArgs[$i] -eq "--env-file" -and ($i + 1) -lt $CmdArgs.Count) {
@@ -2034,7 +2035,28 @@ function Invoke-Service {
                 exit 1
             }
         }
-        Invoke-ServiceRedeploy -ServiceId $serviceId -Bootstrap $bootstrap -BootstrapContent $bootstrapContent | Out-Null
+        $inputFiles = @()
+        for ($i = 0; $i -lt $CmdArgs.Count; $i++) {
+            if ($CmdArgs[$i] -ceq "-f" -or $CmdArgs[$i] -eq "--file") {
+                if (($i + 1) -ge $CmdArgs.Count -or -not $CmdArgs[$i + 1]) {
+                    Write-Error "Error: $($CmdArgs[$i]) requires a file"
+                    exit 1
+                }
+                $filepath = $CmdArgs[$i + 1]
+                if (-not (Test-Path $filepath)) {
+                    Write-Error "Error: Input file not found: $filepath"
+                    exit 1
+                }
+                $content = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $filepath -ErrorAction Stop).ProviderPath)
+                $b64Content = [Convert]::ToBase64String($content)
+                $inputFiles += @{
+                    filename = [System.IO.Path]::GetFileName($filepath)
+                    content = $b64Content
+                }
+                $i++
+            }
+        }
+        Invoke-ServiceRedeploy -ServiceId $serviceId -Bootstrap $bootstrap -BootstrapContent $bootstrapContent -InputFiles $inputFiles | Out-Null
         Write-Host "`e[32mService redeployed: $serviceId`e[0m"
         return
     }

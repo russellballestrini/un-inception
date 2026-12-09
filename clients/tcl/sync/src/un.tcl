@@ -1060,11 +1060,26 @@ namespace eval Un {
         return [api_request_json "/services/[path_id $service_id]" "PATCH" $body $public_key $secret_key]
     }
 
-    proc service_redeploy {service_id {bootstrap ""} {public_key ""} {secret_key ""}} {
-        set body "\{\}"
+    proc service_redeploy {service_id {bootstrap ""} {public_key ""} {secret_key ""} {bootstrap_content ""} {input_files ""}} {
+        set fields {}
         if {$bootstrap ne ""} {
-            set body [::json::write object bootstrap [::json::write string $bootstrap]]
+            lappend fields "\"bootstrap\":[::json::write string $bootstrap]"
         }
+        if {$bootstrap_content ne ""} {
+            lappend fields "\"bootstrap_content\":[::json::write string $bootstrap_content]"
+        }
+        if {[llength $input_files] > 0} {
+            set file_items {}
+            foreach item $input_files {
+                if {[string index [string trimleft $item] 0] eq "\{"} {
+                    lappend file_items $item
+                } else {
+                    lappend file_items [encode_input_file $item]
+                }
+            }
+            lappend fields "\"input_files\":[::json::write array {*}$file_items]"
+        }
+        set body "\{[join $fields ,]\}"
         return [api_request_json "/services/[path_id $service_id]/redeploy" "POST" $body $public_key $secret_key]
     }
 
@@ -1927,6 +1942,7 @@ Requires a partner API key with log access enabled."
                 --hot { set hot true }
                 --info { set action "info"; incr i; set target [lindex $args $i] }
                 --destroy { set action "destroy"; incr i; set target [lindex $args $i] }
+                --redeploy { set action "redeploy"; incr i; set target [lindex $args $i] }
                 --freeze { set action "freeze"; incr i; set target [lindex $args $i] }
                 --unfreeze { set action "unfreeze"; incr i; set target [lindex $args $i] }
                 --lock { set action "lock"; incr i; set target [lindex $args $i] }
@@ -2041,6 +2057,10 @@ Requires a partner API key with log access enabled."
                 service_destroy $target
                 puts "${GREEN}Service destroyed: $target${RESET}"
             }
+            redeploy {
+                service_redeploy $target $bootstrap "" "" $bootstrap_content $input_files
+                puts "${GREEN}Service redeploying: $target${RESET}"
+            }
             freeze {
                 service_freeze $target
                 puts "${GREEN}Service frozen: $target${RESET}"
@@ -2126,7 +2146,7 @@ Requires a partner API key with log access enabled."
                     puts "${GREEN}Service created${RESET}"
                     puts $result
                 } else {
-                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--execute ID CMD|--resize ID -v N|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--vcpu N\] \[-n MODE\] \[-f FILE\] \[-e KEY=VAL\] \[--env-file FILE\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
+                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--redeploy ID \[--bootstrap CMD\] \[--bootstrap-file FILE\] \[-f FILE\]|--execute ID CMD|--resize ID -v N|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--vcpu N\] \[-n MODE\] \[-f FILE\] \[-e KEY=VAL\] \[--env-file FILE\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
                     exit 1
                 }
             }

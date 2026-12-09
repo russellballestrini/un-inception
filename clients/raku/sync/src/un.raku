@@ -2085,7 +2085,7 @@ sub cmd-execute(@args, Int :$account-index = -1) {
                 $i++;
                 $inline-language = @args[$i] // '';
             }
-            when '-e' {
+            when '-e' | '--env' {
                 $i++;
                 my ($key, $value) = @args[$i].split('=', 2);
                 %env-vars{$key} = $value;
@@ -2403,6 +2403,7 @@ sub cmd-service(@args, Int :$account-index = -1) {
     my $sleep-id = '';
     my $wake-id = '';
     my $destroy-id = '';
+    my $redeploy-id = '';
     my $resize-id = '';
     my $snapshot-id = '';
     my $snapshot-name = '';
@@ -2466,6 +2467,10 @@ sub cmd-service(@args, Int :$account-index = -1) {
             when '--destroy' {
                 $i++;
                 $destroy-id = @args[$i];
+            }
+            when '--redeploy' {
+                $i++;
+                $redeploy-id = @args[$i];
             }
             when '--resize' {
                 $i++;
@@ -2662,6 +2667,39 @@ sub cmd-service(@args, Int :$account-index = -1) {
             note "{$RED}Error: Failed to destroy service (HTTP $status){$RESET}";
             exit 1;
         }
+        return;
+    }
+
+    if $redeploy-id {
+        my %payload;
+        if $bootstrap {
+            %payload<bootstrap> = $bootstrap;
+        }
+        if $bootstrap-file {
+            if $bootstrap-file.IO.e && $bootstrap-file.IO.f {
+                %payload<bootstrap_content> = $bootstrap-file.IO.slurp;
+            } else {
+                note "{$RED}Error: Bootstrap file not found: $bootstrap-file{$RESET}";
+                exit 1;
+            }
+        }
+        if @input-files {
+            my @files;
+            for @input-files -> $filepath {
+                unless $filepath.IO.e {
+                    note "{$RED}Error: Input file not found: $filepath{$RESET}";
+                    exit 1;
+                }
+                my $content = $filepath.IO.slurp(:bin);
+                @files.push({
+                    filename => $filepath.IO.basename,
+                    content => base64-encode($content)
+                });
+            }
+            %payload<input_files> = @files;
+        }
+        api-request("/services/{cli-path-id($redeploy-id)}/redeploy", 'POST', %payload, :$public-key, :$secret-key);
+        say "{$GREEN}Service redeploying: $redeploy-id{$RESET}";
         return;
     }
 

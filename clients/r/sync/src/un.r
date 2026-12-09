@@ -944,13 +944,18 @@ session_get <- function(session_id, public_key = NULL, secret_key = NULL) {
 #' @param public_key API public key (optional)
 #' @param secret_key API secret key (optional)
 #' @param os Target OS: "linux" or "freebsd" (optional, API default linux)
+#' @param vcpu Number of vCPUs 1-8 (optional)
+#' @param input_files List of input file objects (optional)
 #' @return Created session details
 #' @export
 session_create <- function(shell = "bash", network = "zerotrust",
-                           public_key = NULL, secret_key = NULL, os = NULL) {
+                           public_key = NULL, secret_key = NULL, os = NULL,
+                           vcpu = NULL, input_files = NULL) {
     payload <- with_os(list(shell = shell), os)
     creds <- get_credentials(public_key, secret_key)
     if (network != "zerotrust") payload$network_mode <- network
+    if (!is.null(vcpu)) payload$vcpu <- vcpu
+    if (!is.null(input_files) && length(input_files) > 0) payload$input_files <- input_files
     return(api_request("/sessions", creds$public_key, creds$secret_key,
                        method = "POST", data = payload))
 }
@@ -2504,7 +2509,8 @@ cmd_session <- function(args) {
     }
 
     # Create new session
-    payload <- with_os(list(shell = "bash"), args$os)
+    shell_val <- if (!is.null(args$shell)) args$shell else "bash"
+    payload <- with_os(list(shell = shell_val), args$os)
 
     if (!is.null(args$network)) {
         payload$network_mode <- args$network
@@ -3279,6 +3285,41 @@ cmd_service <- function(args) {
         return()
     }
 
+    if (!is.null(args$redeploy)) {
+        payload <- list()
+        if (!is.null(args$bootstrap)) {
+            payload$bootstrap <- args$bootstrap
+        }
+        if (!is.null(args$bootstrap_file)) {
+            if (file.exists(args$bootstrap_file)) {
+                payload$bootstrap_content <- paste(readLines(args$bootstrap_file, warn = FALSE), collapse = "\n")
+            } else {
+                cat(sprintf("%sError: Bootstrap file not found: %s%s\n", RED, args$bootstrap_file, RESET), file = stderr())
+                quit(status = 1)
+            }
+        }
+        if (!is.null(args$files)) {
+            input_files <- list()
+            for (filepath in args$files) {
+                if (!file.exists(filepath)) {
+                    cat(sprintf("%sError: Input file not found: %s%s\n", RED, filepath, RESET), file = stderr())
+                    quit(status = 1)
+                }
+                content <- base64enc::base64encode(filepath)
+                input_files[[length(input_files) + 1]] <- list(
+                    filename = basename(filepath),
+                    content = content
+                )
+            }
+            if (length(input_files) > 0) {
+                payload$input_files <- input_files
+            }
+        }
+        result <- api_request(paste0("/services/", validate_resource_id(args$redeploy), "/redeploy"), public_key, secret_key, method = "POST", data = payload)
+        cat(sprintf("%sService redeploying: %s%s\n", GREEN, args$redeploy, RESET))
+        return()
+    }
+
     if (!is.null(args$resize)) {
         if (is.null(args$vcpu) || args$vcpu < 1 || args$vcpu > 8) {
             cat(sprintf("%sError: --resize requires --vcpu N (1-8)%s\n", RED, RESET), file = stderr())
@@ -3530,6 +3571,7 @@ parse_args <- function() {
         sleep = NULL,
         wake = NULL,
         destroy = NULL,
+        redeploy = NULL,
         resize = NULL,
         delete = NULL,
         clone = NULL,
@@ -3740,6 +3782,10 @@ parse_args <- function() {
             i <- i + 1
             result$destroy <- args[i]
             i <- i + 1
+        } else if (arg == "--redeploy") {
+            i <- i + 1
+            result$redeploy <- args[i]
+            i <- i + 1
         } else if (arg == "--resize") {
             i <- i + 1
             result$resize <- args[i]
@@ -3851,7 +3897,7 @@ parse_args <- function() {
                 result$clone <- args[i]
             }
             i <- i + 1
-        } else if (arg == "--shell") {
+        } else if (arg == "--shell" || (arg == "-s" && !is.null(result$command) && result$command == "session")) {
             i <- i + 1
             result$shell <- args[i]
             i <- i + 1

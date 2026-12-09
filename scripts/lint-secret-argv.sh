@@ -3172,5 +3172,210 @@ if [ -n "$w49_r_hits" ]; then
     fail=1
 fi
 
+# Wave 50-1: all 51 primary SDKs expose word-bounded --redeploy and --env.
+w50_parity_missing=""
+for f in $w35_sdk_files; do
+    for tok in --redeploy --env; do
+        grep -qE -- "(^|[^A-Za-z0-9_-])${tok}([^A-Za-z0-9_-]|$)" "$f" 2>/dev/null \
+            || w50_parity_missing="$w50_parity_missing$f (no $tok)
+"
+    done
+done
+if [ -n "$w50_parity_missing" ]; then
+    echo "FAIL: primary SDK missing --redeploy or --env"
+    printf '%s' "$w50_parity_missing" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 50-2: no partial -e-without---env regressions in C, AWK, Crystal,
+# PowerShell, Raku, Erlang, and Julia.
+w50_env_hits=""
+if [ -f "$c_src" ]; then
+    w50_c_e=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                if (L[i] ~ /strcmp\([^,]+,[[:space:]]*"-e"[[:space:]]*\)[[:space:]]*==[[:space:]]*0/) {
+                    ctx = (i > 1 ? L[i-1] : "") "\n" L[i] "\n" (i < NR ? L[i+1] : "")
+                    if (ctx !~ /"--env"/) print FILENAME ":" i ": -e check without --env"
+                }
+            }
+        }
+    ' "$c_src" 2>/dev/null)
+    [ -n "$w50_c_e" ] && w50_env_hits="${w50_env_hits}${w50_c_e}
+"
+fi
+if [ -f clients/awk/sync/src/un.awk ]; then
+    w50_awk_e=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*#/) continue
+                if (L[i] ~ /ARGV\[[^]]+\][[:space:]]*==[[:space:]]*"-e"/) {
+                    ctx = (i > 1 ? L[i-1] : "") "\n" L[i] "\n" (i < NR ? L[i+1] : "")
+                    if (ctx !~ /"--env"/) print FILENAME ":" i ": -e check without --env"
+                }
+            }
+        }
+    ' clients/awk/sync/src/un.awk 2>/dev/null)
+    [ -n "$w50_awk_e" ] && w50_env_hits="${w50_env_hits}${w50_awk_e}
+"
+fi
+if [ -f clients/crystal/sync/src/un.cr ]; then
+    w50_cr_e=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*#/) continue
+                if (L[i] ~ /==[[:space:]]*"-e"/) {
+                    ctx = (i > 1 ? L[i-1] : "") "\n" L[i] "\n" (i < NR ? L[i+1] : "")
+                    if (ctx !~ /"--env"/) print FILENAME ":" i ": -e check without --env"
+                }
+            }
+        }
+    ' clients/crystal/sync/src/un.cr 2>/dev/null)
+    [ -n "$w50_cr_e" ] && w50_env_hits="${w50_env_hits}${w50_cr_e}
+"
+fi
+if [ -f clients/powershell/sync/src/un.ps1 ]; then
+    w50_ps_e=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*#/) continue
+                if (L[i] ~ /-[ci]?eq[[:space:]]+"-e"/) {
+                    ctx = (i > 1 ? L[i-1] : "") "\n" L[i] "\n" (i < NR ? L[i+1] : "")
+                    if (ctx !~ /"--env"/) print FILENAME ":" i ": -e check without --env"
+                }
+            }
+        }
+    ' clients/powershell/sync/src/un.ps1 2>/dev/null)
+    [ -n "$w50_ps_e" ] && w50_env_hits="${w50_env_hits}${w50_ps_e}
+"
+fi
+if [ -f clients/raku/sync/src/un.raku ]; then
+    w39_brace_body clients/raku/sync/src/un.raku '^sub cmd-execute\(' \
+        | grep -vE '^[[:space:]]*#' \
+        | grep -qE "['\"]--env['\"]" \
+        || w50_env_hits="${w50_env_hits}clients/raku/sync/src/un.raku: cmd-execute does not accept --env
+"
+fi
+if [ -f "$erl_src" ]; then
+    awk '
+        /^[[:space:]]*%/ { next }
+        !on && /^get_env_vars\([^,)]*,/ { on = 1 }
+        on {
+            line = $0; sub(/%.*$/, "", line)
+            print line
+            if (line ~ /\.[[:space:]]*$/) exit
+        }
+    ' "$erl_src" 2>/dev/null \
+        | grep -qF '"--env"' \
+        || w50_env_hits="${w50_env_hits}${erl_src}: get_env_vars does not accept \"--env\"
+"
+fi
+if [ -f clients/julia/sync/src/un.jl ]; then
+    awk '
+        /@add_arg_table![[:space:]]+s\["service"\]\["env"\]/ { on = 1 }
+        on {
+            print
+            if (/^[[:space:]]*end([[:space:]]|$)/) exit
+        }
+    ' clients/julia/sync/src/un.jl 2>/dev/null \
+        | grep -vE '^[[:space:]]*#' \
+        | grep -qF '"--env"' \
+        || w50_env_hits="${w50_env_hits}clients/julia/sync/src/un.jl: s[\"service\"][\"env\"] does not accept \"--env\"
+"
+fi
+if [ -n "$w50_env_hits" ]; then
+    echo "FAIL: partial -e-without---env regression"
+    printf '%s' "$w50_env_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 50-3: R and Julia cmd_session read --shell from args rather than
+# hardcoding "bash".
+w50_shell_hits=""
+if [ -f clients/r/sync/src/un.r ]; then
+    w50_r_sess=$(w39_brace_body clients/r/sync/src/un.r '^cmd_session[[:space:]]*<-[[:space:]]*function' | grep -vE '^[[:space:]]*#')
+    if [ -z "$w50_r_sess" ]; then
+        w50_shell_hits="${w50_shell_hits}clients/r/sync/src/un.r: cmd_session not found
+"
+    else
+        if printf '%s\n' "$w50_r_sess" | grep -qE 'list\([[:space:]]*shell[[:space:]]*=[[:space:]]*"bash"[[:space:]]*\)'; then
+            w50_shell_hits="${w50_shell_hits}clients/r/sync/src/un.r: cmd_session hardcodes list(shell = \"bash\")
+"
+        fi
+        if ! printf '%s\n' "$w50_r_sess" | grep -qE 'args\$shell([^A-Za-z0-9_]|$)|args\[\["shell"\]\]'; then
+            w50_shell_hits="${w50_shell_hits}clients/r/sync/src/un.r: cmd_session never reads args\$shell
+"
+        fi
+    fi
+fi
+if [ -f clients/julia/sync/src/un.jl ]; then
+    w50_jl_sess=$(awk '
+        /^function[[:space:]]+cmd_session\(/ { on = 1; print; next }
+        on {
+            print
+            if (/^end([[:space:]]|$)/) exit
+        }
+    ' clients/julia/sync/src/un.jl 2>/dev/null | grep -vE '^[[:space:]]*#')
+    if [ -z "$w50_jl_sess" ]; then
+        w50_shell_hits="${w50_shell_hits}clients/julia/sync/src/un.jl: cmd_session not found
+"
+    else
+        if printf '%s\n' "$w50_jl_sess" | grep -qE '"shell"[[:space:]]*=>[[:space:]]*"bash"'; then
+            w50_shell_hits="${w50_shell_hits}clients/julia/sync/src/un.jl: cmd_session hardcodes \"shell\" => \"bash\"
+"
+        fi
+        if ! printf '%s\n' "$w50_jl_sess" | grep -qE 'args\["shell"\]|get\([[:space:]]*args[[:space:]]*,[[:space:]]*"shell"'; then
+            w50_shell_hits="${w50_shell_hits}clients/julia/sync/src/un.jl: cmd_session never reads args[\"shell\"]
+"
+        fi
+    fi
+fi
+if [ -n "$w50_shell_hits" ]; then
+    echo "FAIL: R or Julia cmd_session --shell wire regression"
+    printf '%s' "$w50_shell_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 50-4: AWK service_redeploy declares body_tmp local and emits
+# bootstrap_content & input_files; PowerShell Invoke-ServiceRedeploy emits
+# "input_files".
+w50_redeploy_hits=""
+if [ -f clients/awk/sync/src/un.awk ]; then
+    w50_awk_rd=$(w39_brace_body clients/awk/sync/src/un.awk '^function[[:space:]]+service_redeploy\(' | grep -vE '^[[:space:]]*#')
+    if [ -z "$w50_awk_rd" ]; then
+        w50_redeploy_hits="${w50_redeploy_hits}clients/awk/sync/src/un.awk: service_redeploy not found
+"
+    else
+        printf '%s\n' "$w50_awk_rd" | head -n 1 | grep -qE '[(,[:space:]]body_tmp[,[:space:])]' \
+            || w50_redeploy_hits="${w50_redeploy_hits}clients/awk/sync/src/un.awk: service_redeploy does not declare body_tmp local
+"
+        for tok in bootstrap_content input_files; do
+            printf '%s\n' "$w50_awk_rd" | grep -qF "$tok" \
+                || w50_redeploy_hits="${w50_redeploy_hits}clients/awk/sync/src/un.awk: service_redeploy never emits \"$tok\"
+"
+        done
+    fi
+fi
+if [ -f clients/powershell/sync/src/un.ps1 ]; then
+    w50_ps_rd=$(w39_brace_body clients/powershell/sync/src/un.ps1 '^function[[:space:]]+Invoke-ServiceRedeploy([[:space:]]|\{|$)' | grep -vE '^[[:space:]]*#')
+    if [ -z "$w50_ps_rd" ]; then
+        w50_redeploy_hits="${w50_redeploy_hits}clients/powershell/sync/src/un.ps1: Invoke-ServiceRedeploy not found
+"
+    elif ! printf '%s\n' "$w50_ps_rd" | grep -qF '"input_files"'; then
+        w50_redeploy_hits="${w50_redeploy_hits}clients/powershell/sync/src/un.ps1: Invoke-ServiceRedeploy never emits \"input_files\"
+"
+    fi
+fi
+if [ -n "$w50_redeploy_hits" ]; then
+    echo "FAIL: AWK or PowerShell redeploy wire regression"
+    printf '%s' "$w50_redeploy_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

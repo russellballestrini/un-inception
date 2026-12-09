@@ -884,7 +884,7 @@ function cmd_session(args)
     end
 
     # Create new session
-    payload = with_os!(Dict{String,Any}("shell" => "bash"), TARGET_OS[])
+    payload = with_os!(Dict{String,Any}("shell" => something(args["shell"], "bash")), TARGET_OS[])
 
     if args["network"] !== nothing
         payload["network_mode"] = args["network"]
@@ -975,6 +975,42 @@ function cmd_service(args)
     if args["destroy"] !== nothing
         api_request_with_sudo("/services/$(validate_resource_id(args["destroy"]))", public_key, secret_key, method="DELETE")
         println("$(GREEN)Service destroyed: $(args["destroy"])$(RESET)")
+        return
+    end
+
+    if args["redeploy"] !== nothing
+        payload = Dict{String,Any}()
+        if args["bootstrap"] !== nothing
+            payload["bootstrap"] = args["bootstrap"]
+        end
+        if args["bootstrap-file"] !== nothing
+            bootstrap_file = args["bootstrap-file"]
+            if isfile(bootstrap_file)
+                payload["bootstrap_content"] = read(bootstrap_file, String)
+            else
+                println(stderr, "$(RED)Error: Bootstrap file not found: $bootstrap_file$(RESET)")
+                exit(1)
+            end
+        end
+        if args["files"] !== nothing
+            input_files = []
+            for filepath in args["files"]
+                if !isfile(filepath)
+                    println(stderr, "$(RED)Error: Input file not found: $filepath$(RESET)")
+                    exit(1)
+                end
+                content = base64encode(read(filepath))
+                push!(input_files, Dict(
+                    "filename" => basename(filepath),
+                    "content" => content
+                ))
+            end
+            if !isempty(input_files)
+                payload["input_files"] = input_files
+            end
+        end
+        api_request("/services/$(validate_resource_id(args["redeploy"]))/redeploy", public_key, secret_key, method="POST", data=payload)
+        println("$(GREEN)Service redeploying: $(args["redeploy"])$(RESET)")
         return
     end
 
@@ -1727,6 +1763,8 @@ function main()
         "--list", "-l"
             help = "List active sessions"
             action = :store_true
+        "--shell", "-s"
+            help = "Shell for session (default: bash)"
         "--kill"
             help = "Terminate session"
         "--boost"
@@ -1774,9 +1812,10 @@ function main()
         "--files", "-f"
             help = "Add input file"
             action = :append_arg
-        "--vault-env", "-e"
+        "--env", "--vault-env", "-e"
             help = "Environment variable for vault (KEY=VALUE)"
             action = :append_arg
+            dest_name = "vault-env"
         "--env-file"
             help = "Load vault variables from file"
         "--network", "-n"
@@ -1800,6 +1839,8 @@ function main()
             help = "Unfreeze service"
         "--destroy"
             help = "Destroy service"
+        "--redeploy"
+            help = "Redeploy service"
         "--snapshot"
             help = "Create snapshot of service"
         "--snapshot-name"
@@ -1842,7 +1883,7 @@ function main()
         "service_id"
             help = "Service ID"
             required = false
-        "-e"
+        "--env", "-e"
             help = "Environment variable (KEY=VALUE)"
             action = :append_arg
             dest_name = "vault-env"
@@ -2443,6 +2484,8 @@ Create a new interactive session.
 function session_create(;
                         shell::String="bash",
                         network::String="zerotrust",
+                        vcpu::Union{Integer,Nothing}=nothing,
+                        input_files::Union{AbstractVector,Nothing}=nothing,
                         os::Union{String,Nothing}=nothing,
                         public_key::Union{String,Nothing}=nothing,
                         secret_key::Union{String,Nothing}=nothing)
@@ -2455,6 +2498,12 @@ function session_create(;
 
     if network != "zerotrust"
         payload["network_mode"] = network
+    end
+    if vcpu !== nothing
+        payload["vcpu"] = vcpu
+    end
+    if input_files !== nothing && !isempty(input_files)
+        payload["input_files"] = input_files
     end
 
     return api_request("/sessions", pk, sk, method="POST", data=payload)
@@ -2612,6 +2661,8 @@ function service_create(name::String;
                         domains::Union{Vector{String}, Nothing}=nothing,
                         bootstrap::Union{String, Nothing}=nothing,
                         network::String="semitrusted",
+                        vcpu::Union{Integer,Nothing}=nothing,
+                        input_files::Union{AbstractVector,Nothing}=nothing,
                         os::Union{String,Nothing}=nothing,
                         public_key::Union{String,Nothing}=nothing,
                         secret_key::Union{String,Nothing}=nothing)
@@ -2633,6 +2684,12 @@ function service_create(name::String;
     end
     if network != "semitrusted"
         payload["network_mode"] = network
+    end
+    if vcpu !== nothing
+        payload["vcpu"] = vcpu
+    end
+    if input_files !== nothing && !isempty(input_files)
+        payload["input_files"] = input_files
     end
 
     return api_request("/services", pk, sk, method="POST", data=payload)

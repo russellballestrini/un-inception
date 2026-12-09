@@ -3969,7 +3969,7 @@ int main(int argc, char* argv[]) {
             else if (arg == "--bootstrap" && i+1 < argc) bootstrap = argv[++i];
             else if (arg == "--bootstrap-file" && i+1 < argc) bootstrap_file = argv[++i];
             else if (arg == "-f" && i+1 < argc) files.push_back(argv[++i]);
-            else if (arg == "-e" && i+1 < argc) envs.push_back(argv[++i]);
+            else if ((arg == "-e" || arg == "--env") && i+1 < argc) envs.push_back(argv[++i]);
             else if (arg == "--env-file" && i+1 < argc) env_file = argv[++i];
             else if (arg == "env" && env_action.empty()) {
                 // service env <action> <target>
@@ -4061,7 +4061,7 @@ int main(int argc, char* argv[]) {
 
     for (int i = 1; i < argc; i++) {
         string arg = argv[i];
-        if (arg == "-e" && i+1 < argc) envs.push_back(argv[++i]);
+        if ((arg == "-e" || arg == "--env") && i+1 < argc) envs.push_back(argv[++i]);
         else if (arg == "-f" && i+1 < argc) files.push_back(argv[++i]);
         else if (arg == "-a") artifacts = true;
         else if (arg == "--artifacts") artifacts = true;

@@ -2284,7 +2284,7 @@ void cmdExecute(NSArray* args) {
         NSUInteger i;
         for (i = 0; i < [args count]; i++) {
             NSString* arg = [args objectAtIndex:i];
-            if ([arg isEqualToString:@"-e"] && i + 1 < [args count]) {
+            if (([arg isEqualToString:@"-e"] || [arg isEqualToString:@"--env"]) && i + 1 < [args count]) {
                 NSArray* parts = [[args objectAtIndex:++i] componentsSeparatedByString:@"="];
                 if ([parts count] >= 2) {
                     [envVars setObject:[[parts subarrayWithRange:NSMakeRange(1, [parts count] - 1)] componentsJoinedByString:@"="] forKey:[parts objectAtIndex:0]];
@@ -2695,7 +2695,7 @@ void cmdService(NSArray* args) {
             NSUInteger i;
             for (i = 3; i < [args count]; i++) {
                 NSString* arg = [args objectAtIndex:i];
-                if ([arg isEqualToString:@"-e"] && i + 1 < [args count]) {
+                if (([arg isEqualToString:@"-e"] || [arg isEqualToString:@"--env"]) && i + 1 < [args count]) {
                     [envVars addObject:[args objectAtIndex:++i]];
                 } else if ([arg isEqualToString:@"--env-file"] && i + 1 < [args count]) {
                     envFile = [args objectAtIndex:++i];
@@ -2775,7 +2775,7 @@ void cmdService(NSArray* args) {
                 bootstrapFile = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"-f"] && i + 1 < [args count]) {
                 [inputFiles addObject:[args objectAtIndex:++i]];
-            } else if ([arg isEqualToString:@"-e"] && i + 1 < [args count]) {
+            } else if (([arg isEqualToString:@"-e"] || [arg isEqualToString:@"--env"]) && i + 1 < [args count]) {
                 [envVars addObject:[args objectAtIndex:++i]];
             } else if ([arg isEqualToString:@"--env-file"] && i + 1 < [args count]) {
                 envFile = [args objectAtIndex:++i];

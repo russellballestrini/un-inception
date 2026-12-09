@@ -2966,7 +2966,7 @@ pub fn main() !u8 {
             } else if ((mem.eql(u8, args[i], "-v") or mem.eql(u8, args[i], "--vcpu")) and i + 1 < args.len) {
                 i += 1;
                 vcpu = std.fmt.parseInt(i32, args[i], 10) catch 0;
-            } else if (mem.eql(u8, args[i], "-e") and i + 1 < args.len) {
+            } else if ((mem.eql(u8, args[i], "-e") or mem.eql(u8, args[i], "--env")) and i + 1 < args.len) {
                 i += 1;
                 try svc_envs.append(args[i]);
             } else if (mem.eql(u8, args[i], "--env-file") and i + 1 < args.len) {
@@ -3959,7 +3959,7 @@ pub fn main() !u8 {
         while (exec_i < args.len) : (exec_i += 1) {
             const arg = args[exec_i];
             const takes_value = mem.eql(u8, arg, "--account") or mem.eql(u8, arg, "-p") or
-                mem.eql(u8, arg, "-k") or mem.eql(u8, arg, "-e") or
+                mem.eql(u8, arg, "-k") or mem.eql(u8, arg, "-e") or mem.eql(u8, arg, "--env") or
                 mem.eql(u8, arg, "-n") or mem.eql(u8, arg, "--network") or mem.eql(u8, arg, "-v") or mem.eql(u8, arg, "--vcpu") or
                 mem.eql(u8, arg, "-o") or mem.eql(u8, arg, "--output") or mem.eql(u8, arg, "-f");
             if (takes_value) {
@@ -3969,7 +3969,7 @@ pub fn main() !u8 {
                 }
                 exec_i += 1;
                 const val = args[exec_i];
-                if (mem.eql(u8, arg, "-e")) {
+                if (mem.eql(u8, arg, "-e") or mem.eql(u8, arg, "--env")) {
                     const eq = mem.indexOfScalar(u8, val, '=') orelse 0;
                     if (eq == 0) {
                         stderr.print("{s}Error: -e expects KEY=VALUE, got: {s}{s}\n", .{ RED, val, RESET }) catch {};

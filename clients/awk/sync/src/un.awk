@@ -1066,13 +1066,38 @@ function service_unlock(id    , timestamp, signature, sig_input, sig_cmd, endpoi
     print GREEN "Service unlocked: " id RESET
 }
 
-function service_redeploy(id, bootstrap    , timestamp, signature, sig_input, sig_cmd, endpoint, json) {
+function service_redeploy(id, bootstrap, bootstrap_file, input_files    , timestamp, signature, sig_input, sig_cmd, endpoint, json, boot_content, line, input_files_json, body_tmp, cmd, sep) {
     get_api_keys()
     endpoint = "/services/" path_id(id) "/redeploy"
-    json = "{}"
+    json = "{"
+    sep = ""
     if (bootstrap != "") {
-        json = "{\"bootstrap\":\"" escape_json(bootstrap) "\"}"
+        json = json sep "\"bootstrap\":\"" escape_json(bootstrap) "\""
+        sep = ","
     }
+    if (bootstrap_file != "") {
+        boot_content = ""
+        while ((getline line < bootstrap_file) > 0) {
+            if (boot_content != "") boot_content = boot_content "\n"
+            boot_content = boot_content line
+        }
+        close(bootstrap_file)
+        if (boot_content == "") {
+            print RED "Error: Bootstrap file not found or empty: " bootstrap_file RESET > "/dev/stderr"
+            exit 1
+        }
+        json = json sep "\"bootstrap_content\":\"" escape_json(boot_content) "\""
+        sep = ","
+    }
+    if (input_files != "") {
+        input_files_json = build_input_files_json(input_files)
+        if (input_files_json != "") {
+            sub(/^,"input_files":/, "", input_files_json)
+            json = json sep "\"input_files\":" input_files_json
+            sep = ","
+        }
+    }
+    json = json "}"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json
@@ -3742,16 +3767,25 @@ END {
         } else if (ARGC >= 4 && ARGV[2] == "--redeploy") {
             redeploy_id = ARGV[3]
             redeploy_bootstrap = ""
+            redeploy_bootstrap_file = ""
+            redeploy_input_files = ""
             i = 4
             while (i < ARGC) {
                 if (ARGV[i] == "--bootstrap" && i + 1 < ARGC) {
                     redeploy_bootstrap = ARGV[i + 1]
                     i += 2
+                } else if (ARGV[i] == "--bootstrap-file" && i + 1 < ARGC) {
+                    redeploy_bootstrap_file = ARGV[i + 1]
+                    i += 2
+                } else if ((ARGV[i] == "-f" || ARGV[i] == "--file") && i + 1 < ARGC) {
+                    if (redeploy_input_files != "") redeploy_input_files = redeploy_input_files ","
+                    redeploy_input_files = redeploy_input_files ARGV[i + 1]
+                    i += 2
                 } else {
                     i++
                 }
             }
-            service_redeploy(redeploy_id, redeploy_bootstrap)
+            service_redeploy(redeploy_id, redeploy_bootstrap, redeploy_bootstrap_file, redeploy_input_files)
         } else if (ARGC >= 4 && ARGV[2] == "--logs") {
             logs_id = ARGV[3]
             logs_lines = ""
@@ -3858,7 +3892,7 @@ END {
                 env_file = ""
                 i = 5
                 while (i < ARGC) {
-                    if (ARGV[i] == "-e" && i + 1 < ARGC) {
+                    if ((ARGV[i] == "-e" || ARGV[i] == "--env") && i + 1 < ARGC) {
                         if (env_vars != "") env_vars = env_vars ","
                         env_vars = env_vars ARGV[i + 1]
                         i += 2
@@ -3923,7 +3957,7 @@ END {
                     if (input_files != "") input_files = input_files ","
                     input_files = input_files ARGV[i + 1]
                     i += 2
-                } else if (ARGV[i] == "-e" && i + 1 < ARGC) {
+                } else if ((ARGV[i] == "-e" || ARGV[i] == "--env") && i + 1 < ARGC) {
                     if (env_vars != "") env_vars = env_vars ","
                     env_vars = env_vars ARGV[i + 1]
                     i += 2

@@ -2399,6 +2399,7 @@ class Args {
     String serviceSleep = null
     String serviceWake = null
     String serviceDestroy = null
+    String serviceRedeploy = null
     String serviceExecute = null
     String serviceCommand = null
     String serviceDumpBootstrap = null
@@ -3316,6 +3317,33 @@ def cmdService(args) {
         return
     }
 
+    if (args.serviceRedeploy) {
+        def payload = [:]
+        if (args.serviceBootstrap) payload.bootstrap = args.serviceBootstrap
+        if (args.serviceBootstrapFile) {
+            def file = new File(args.serviceBootstrapFile)
+            if (file.exists()) {
+                payload.bootstrap_content = file.text
+            } else {
+                System.err.println("${RED}Error: Bootstrap file not found: ${args.serviceBootstrapFile}${RESET}")
+                System.exit(1)
+            }
+        }
+        if (args.files) {
+            payload.input_files = args.files.collect { filepath ->
+                def f = new File(filepath)
+                if (!f.exists()) {
+                    System.err.println("${RED}Error: Input file not found: ${filepath}${RESET}")
+                    System.exit(1)
+                }
+                return [filename: f.name, content: f.bytes.encodeBase64().toString()]
+            }
+        }
+        apiRequest("/services/${pathId(args.serviceRedeploy, 'service ID')}/redeploy", 'POST', payload, publicKey, secretKey)
+        println("${GREEN}Service redeploying: ${args.serviceRedeploy}${RESET}")
+        return
+    }
+
     if (args.serviceResize) {
         if (args.vcpu <= 0) {
             System.err.println("${RED}Error: --resize requires --vcpu N (1-8)${RESET}")
@@ -3680,6 +3708,9 @@ def parseArgs(argv) {
             case '--destroy':
                 args.serviceDestroy = argv[++i]
                 break
+            case '--redeploy':
+                args.serviceRedeploy = argv[++i]
+                break
             case '--resize':
                 args.serviceResize = argv[++i]
                 break
@@ -3779,6 +3810,7 @@ Service options:
   --freeze ID         Freeze service
   --unfreeze ID       Unfreeze service
   --destroy ID        Destroy service
+  --redeploy ID       Redeploy service
   --resize ID         Resize service (requires --vcpu N)
   --set-unfreeze-on-demand ID true|false
                       Set unfreeze_on_demand for service

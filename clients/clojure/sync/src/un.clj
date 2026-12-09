@@ -1146,6 +1146,26 @@
                      (binding [*out* *err*]
                        (println (str red "Error destroying service" reset)))
                      (System/exit 1))))
+      :redeploy (if sid
+                  (let [bootstrap-part (when bootstrap (str "\"bootstrap\":\"" (escape-json bootstrap) "\""))
+                        bootstrap-content-part (when bootstrap-file
+                                                 (if (.exists (io/file bootstrap-file))
+                                                   (str "\"bootstrap_content\":\"" (escape-json (slurp bootstrap-file)) "\"")
+                                                   (do
+                                                     (binding [*out* *err*]
+                                                       (println (str red "Error: Bootstrap file not found: " bootstrap-file reset)))
+                                                     (System/exit 1))))
+                        input-files-raw (build-input-files-json input-files)
+                        input-files-part (when (seq input-files-raw)
+                                           (subs input-files-raw 1))
+                        parts (remove nil? [bootstrap-part bootstrap-content-part input-files-part])
+                        json (str "{" (str/join "," parts) "}")]
+                    (curl-post api-key (str "/services/" (validate-resource-id! sid) "/redeploy") json)
+                    (println (str green "Service redeploying: " sid reset)))
+                  (do
+                    (binding [*out* *err*]
+                      (println (str red "Error: --redeploy requires service ID" reset)))
+                    (System/exit 1)))
       :resize (when sid
                 (if (or (nil? vcpu) (< vcpu 1) (> vcpu 8))
                   (do
@@ -2492,6 +2512,10 @@
       (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
              :destroy (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
+      (and (= mode :service) (= (first args) "--redeploy"))
+      (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+             :redeploy (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+
       (and (= mode :service) (= (first args) "--resize"))
       (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
              :resize (second args) service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
@@ -2549,7 +2573,7 @@
         (recur rest-args file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
                :env env-action env-target service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
-      (and (= mode :service) (= (first args) "-e"))
+      (and (= mode :service) (#{"-e" "--env"} (first args)))
       (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
              service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files (conj service-envs (second args)) service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
@@ -2562,7 +2586,7 @@
              service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file (= (second args) "true") key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
       ;; Execute options
-      (= (first args) "-e")
+      (#{"-e" "--env"} (first args))
       (let [[k v] (str/split (second args) #"=" 2)]
         (recur (rest (rest args)) file (conj env-vars [k v]) artifacts out-dir network vcpu
                session-action session-id session-shell session-input-files service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))

@@ -295,7 +295,7 @@ data ServiceOpts = ServiceOpts
 
 data ServiceAction = ServiceList | ServiceInfo String | ServiceLogs String
                    | ServiceSleep String | ServiceWake String | ServiceDestroy String
-                   | ServiceResize String | ServiceExecute String String | ServiceDumpBootstrap String (Maybe String)
+                   | ServiceResize String | ServiceRedeploy String | ServiceExecute String String | ServiceDumpBootstrap String (Maybe String)
                    | ServiceCreate | ServiceSnapshot String | ServiceRestore String
                    | ServiceEnv String (Maybe String)  -- action, target
                    | ServiceSetUnfreezeOnDemand String Bool  -- service_id, enabled
@@ -447,6 +447,7 @@ parseService args = return $ parseServiceArgs args defaultServiceOpts
     parseServiceArgs ("--unfreeze":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceWake id }
     parseServiceArgs ("--destroy":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceDestroy id }
     parseServiceArgs ("--resize":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceResize id }
+    parseServiceArgs ("--redeploy":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceRedeploy id }
     parseServiceArgs ("--snapshot":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceSnapshot id }
     parseServiceArgs ("--restore":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceRestore id }
     parseServiceArgs ("--unfreeze-on-demand":id:"true":rest) opts = parseServiceArgs rest opts { svcAction = ServiceSetUnfreezeOnDemand id True }
@@ -473,6 +474,9 @@ parseService args = return $ parseServiceArgs args defaultServiceOpts
     parseServiceArgs ("-e":kv:rest) opts =
       let (k, v) = span (/= '=') kv
       in parseServiceArgs rest opts { svcEnvs = svcEnvs opts ++ [(k, drop 1 v)] }
+    parseServiceArgs ("--env":kv:rest) opts =
+      let (k, v) = span (/= '=') kv
+      in parseServiceArgs rest opts { svcEnvs = svcEnvs opts ++ [(k, drop 1 v)] }
     parseServiceArgs ("--env-file":f:rest) opts = parseServiceArgs rest opts { svcEnvFile = Just f }
     parseServiceArgs (_:rest) opts = parseServiceArgs rest opts
 
@@ -486,13 +490,13 @@ parseExecute args =
       exitWith (ExitFailure code)
   where
     defaultExecOpts = ExecuteOpts "" [] [] False Nothing Nothing Nothing
-    valueFlags = ["-e", "-f", "-o", "--output", "-n", "--network", "-v", "--vcpu"]
+    valueFlags = ["-e", "--env", "-f", "-o", "--output", "-n", "--network", "-v", "--vcpu"]
     parseExecArgs :: [String] -> ExecuteOpts -> Either (Int, String) (Maybe ExecuteOpts)
     parseExecArgs [] opts = Right (if null (exFile opts) then Nothing else Just opts)
     parseExecArgs [flag] _
       | flag `elem` valueFlags = Left (2, "Error: " ++ flag ++ " requires a value")
     parseExecArgs (flag:val:rest) opts
-      | flag == "-e" = parseExecArgs rest opts { exEnv = parseEnv val : exEnv opts }
+      | flag == "-e" || flag == "--env" = parseExecArgs rest opts { exEnv = parseEnv val : exEnv opts }
       | flag == "-f" = parseExecArgs rest opts { exFiles = val : exFiles opts }
       | flag == "-o" || flag == "--output" = parseExecArgs rest opts { exOutDir = Just val }
       | flag == "-n" || flag == "--network" = parseExecArgs rest opts { exNetwork = Just val }
@@ -1760,6 +1764,27 @@ serviceCommand opts = do
       (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/snapshots/") ++ validateResourceId snapshotId ++ "/restore") "{}"
       putStrLn $ green ++ "Service restored from snapshot" ++ reset
       putStrLn stdout
+    ServiceRedeploy sid -> do
+      let bootstrapPart = fmap (\b -> "\"bootstrap\":\"" ++ escapeJSON b ++ "\"") (svcBootstrap opts)
+      bootstrapContentPart <- case svcBootstrapFile opts of
+        Just f -> do
+          content <- readFile f
+          return $ Just ("\"bootstrap_content\":\"" ++ escapeJSON content ++ "\"")
+        Nothing -> return Nothing
+      filesPart <- if null (svcFiles opts)
+        then return Nothing
+        else do
+          fileEntries <- mapM (\f -> do
+            content <- BS.readFile f
+            let b64 = BSC.unpack $ B64.encode content
+            let fname = takeFileName f
+            return $ "{\"filename\":\"" ++ escapeJSON fname ++ "\",\"content\":\"" ++ b64 ++ "\"}"
+            ) (svcFiles opts)
+          return $ Just ("\"input_files\":[" ++ intercalate "," fileEntries ++ "]")
+      let parts = catMaybes [bootstrapPart, bootstrapContentPart, filesPart]
+      let json = "{" ++ intercalate "," parts ++ "}"
+      (_, _, _) <- curlPost apiKey ((apiBase ++ "/services/") ++ validateResourceId sid ++ "/redeploy") json
+      putStrLn $ green ++ "Service redeploying: " ++ sid ++ reset
     ServiceSetUnfreezeOnDemand sid enabled -> do
       let json = "{\"unfreeze_on_demand\":" ++ (if enabled then "true" else "false") ++ "}"
       (_, stdout, _) <- curlPatch apiKey ((apiBase ++ "/services/") ++ validateResourceId sid) json
