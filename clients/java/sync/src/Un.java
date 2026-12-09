@@ -4333,6 +4333,7 @@ public class Un {
         int accountIndex = -1;
         List<String> envVars = new ArrayList<>();
         List<String> files = new ArrayList<>();
+        List<String> filePaths = new ArrayList<>();
         List<String> positionalArgs = new ArrayList<>();
         boolean showHelp = false;
         boolean wantArtifacts = false;
@@ -4349,13 +4350,19 @@ public class Un {
                 i++;
             } else if (!positionalArgs.isEmpty() && SUBCOMMANDS.contains(positionalArgs.get(0))) {
                 // After a subcommand, its options belong to its handler (CLI_SPEC.md);
-                // service also takes -f/--file, which feeds input_files.
+                // service also takes -f/--file and -F/--file-path, which feed input_files.
                 if (positionalArgs.get(0).equals("service") && (arg.equals("-f") || arg.equals("--file"))) {
                     if (i + 1 >= args.length) {
                         System.err.println("Error: -f/--file requires an argument");
                         System.exit(2);
                     }
                     files.add(args[++i]);
+                } else if (positionalArgs.get(0).equals("service") && (arg.equals("-F") || arg.equals("--file-path"))) {
+                    if (i + 1 >= args.length) {
+                        System.err.println("Error: -F/--file-path requires an argument");
+                        System.exit(2);
+                    }
+                    filePaths.add(args[++i]);
                 } else {
                     positionalArgs.add(arg);
                 }
@@ -4462,6 +4469,13 @@ public class Un {
                 }
                 files.add(args[++i]);
                 i++;
+            } else if (arg.equals("-F") || arg.equals("--file-path")) {
+                if (i + 1 >= args.length) {
+                    System.err.println("Error: -F/--file-path requires an argument");
+                    System.exit(2);
+                }
+                filePaths.add(args[++i]);
+                i++;
             } else if (arg.equals("-a") || arg.equals("--artifacts")) {
                 wantArtifacts = true;
                 i++;
@@ -4516,10 +4530,10 @@ public class Un {
         // Route to subcommand handlers
         switch (command) {
             case "session":
-                handleSession(positionalArgs, publicKey, secretKey, networkMode, vcpu, language, files, targetOs);
+                handleSession(positionalArgs, publicKey, secretKey, networkMode, vcpu, language, files, filePaths, targetOs);
                 break;
             case "service":
-                handleService(positionalArgs, publicKey, secretKey, networkMode, vcpu, envVars, files, targetOs);
+                handleService(positionalArgs, publicKey, secretKey, networkMode, vcpu, envVars, files, filePaths, targetOs);
                 break;
             case "snapshot":
                 handleSnapshot(positionalArgs, publicKey, secretKey);
@@ -4541,7 +4555,7 @@ public class Un {
                 break;
             default:
                 // Default: execute code
-                handleExecute(positionalArgs, publicKey, secretKey, language, networkMode, vcpu, envVars, files, targetOs,
+                handleExecute(positionalArgs, publicKey, secretKey, language, networkMode, vcpu, envVars, files, filePaths, targetOs,
                     wantArtifacts, artifactDir);
                 break;
         }
@@ -4566,6 +4580,7 @@ public class Un {
         System.out.println("  -s, --shell LANG      Language for inline code");
         System.out.println("  -e, --env KEY=VAL     Set environment variable");
         System.out.println("  -f, --file FILE       Add input file to /tmp/");
+        System.out.println("  -F, --file-path FILE  Add input file with path preserved");
         System.out.println("  -p, --public-key KEY  API public key");
         System.out.println("  -k, --secret-key KEY  API secret key");
         System.out.println("  --account N           Use row N from accounts.csv (overrides env vars)");
@@ -4668,6 +4683,7 @@ public class Un {
         int vcpu,
         List<String> envVars,
         List<String> files,
+        List<String> filePaths,
         String targetOs,
         boolean wantArtifacts,
         String artifactDir
@@ -4713,10 +4729,10 @@ public class Un {
             }
             extra.put("env", envMap);
         }
-        if (files != null && !files.isEmpty()) {
+        if ((files != null && !files.isEmpty()) || (filePaths != null && !filePaths.isEmpty())) {
             List<Map<String, String>> inputFiles;
             try {
-                inputFiles = buildInputFiles(files);
+                inputFiles = buildInputFiles(files, filePaths);
             } catch (IOException e) {
                 System.err.println("Error: cannot read input file: " + e.getMessage());
                 System.exit(1);
@@ -4903,6 +4919,7 @@ public class Un {
         int vcpu,
         String shell,
         List<String> files,
+        List<String> filePaths,
         String targetOs
     ) throws Exception {
         // Parse session-specific options
@@ -4923,6 +4940,10 @@ public class Un {
         List<String> sessionFiles = new ArrayList<>();
         if (files != null) {
             sessionFiles.addAll(files);
+        }
+        List<String> sessionFilePaths = new ArrayList<>();
+        if (filePaths != null) {
+            sessionFilePaths.addAll(filePaths);
         }
 
         int i = 1; // Skip "session" command
@@ -5027,6 +5048,13 @@ public class Un {
                 }
                 sessionFiles.add(args.get(++i));
                 i++;
+            } else if (arg.equals("-F") || arg.equals("--file-path")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: -F/--file-path requires an argument");
+                    System.exit(2);
+                }
+                sessionFilePaths.add(args.get(++i));
+                i++;
             } else {
                 i++;
             }
@@ -5097,10 +5125,10 @@ public class Un {
             if (audit) {
                 opts.put("audit", true);
             }
-            if (!sessionFiles.isEmpty()) {
+            if (!sessionFiles.isEmpty() || !sessionFilePaths.isEmpty()) {
                 List<Map<String, String>> inputFiles;
                 try {
-                    inputFiles = buildInputFiles(sessionFiles);
+                    inputFiles = buildInputFiles(sessionFiles, sessionFilePaths);
                 } catch (IOException e) {
                     System.err.println("Error: cannot read input file: " + e.getMessage());
                     System.exit(1);
@@ -5128,6 +5156,7 @@ public class Un {
         int vcpu,
         List<String> envVars,
         List<String> files,
+        List<String> filePaths,
         String targetOs
     ) throws Exception {
         // Check for "env" subcommand
@@ -5575,8 +5604,8 @@ public class Un {
             resizeService(resizeId, resizeVcpu, publicKey, secretKey);
             System.out.println("Service resized: " + resizeId + " (" + resizeVcpu + " vCPU)");
         } else if (redeployId != null) {
-            // Build input_files from -f args
-            List<Map<String, String>> inputFiles = buildInputFiles(files);
+            // Build input_files from -f/-F args
+            List<Map<String, String>> inputFiles = buildInputFiles(files, filePaths);
             String bootstrapContent = null;
             if (bootstrapFile != null) {
                 try {
@@ -5592,8 +5621,8 @@ public class Un {
             String snapId = serviceSnapshot(snapshotId, publicKey, secretKey, snapshotName, hot);
             System.out.println("Snapshot created: " + snapId);
         } else if (name != null) {
-            // Build input_files from -f args
-            List<Map<String, String>> inputFiles = buildInputFiles(files);
+            // Build input_files from -f/-F args
+            List<Map<String, String>> inputFiles = buildInputFiles(files, filePaths);
             String bootstrapContent = null;
             if (bootstrapFile != null) {
                 try {
@@ -5694,21 +5723,37 @@ public class Un {
     }
 
     /**
-     * Build input_files list from -f file paths: read each file, base64-encode, return list of maps.
+     * Build input_files list from -f (basename) and -F (preserved path) file arguments:
+     * read each file, base64-encode, return list of maps.
      */
-    private static List<Map<String, String>> buildInputFiles(List<String> filePaths) throws IOException {
-        if (filePaths == null || filePaths.isEmpty()) {
+    private static List<Map<String, String>> buildInputFiles(List<String> files, List<String> filePaths) throws IOException {
+        boolean hasFiles = files != null && !files.isEmpty();
+        boolean hasFilePaths = filePaths != null && !filePaths.isEmpty();
+        if (!hasFiles && !hasFilePaths) {
             return null;
         }
         List<Map<String, String>> inputFiles = new ArrayList<>();
-        for (String fpath : filePaths) {
-            Path p = Paths.get(fpath);
-            byte[] content = Files.readAllBytes(p);
-            String encoded = Base64.getEncoder().encodeToString(content);
-            Map<String, String> entry = new LinkedHashMap<>();
-            entry.put("filename", p.getFileName().toString());
-            entry.put("content", encoded);
-            inputFiles.add(entry);
+        if (hasFiles) {
+            for (String fpath : files) {
+                Path p = Paths.get(fpath);
+                byte[] content = Files.readAllBytes(p);
+                String encoded = Base64.getEncoder().encodeToString(content);
+                Map<String, String> entry = new LinkedHashMap<>();
+                entry.put("filename", p.getFileName().toString());
+                entry.put("content", encoded);
+                inputFiles.add(entry);
+            }
+        }
+        if (hasFilePaths) {
+            for (String fpath : filePaths) {
+                Path p = Paths.get(fpath);
+                byte[] content = Files.readAllBytes(p);
+                String encoded = Base64.getEncoder().encodeToString(content);
+                Map<String, String> entry = new LinkedHashMap<>();
+                entry.put("filename", fpath);
+                entry.put("content", encoded);
+                inputFiles.add(entry);
+            }
         }
         return inputFiles;
     }

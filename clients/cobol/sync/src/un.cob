@@ -88,6 +88,7 @@
        01  WS-BOOTSTRAP-FILE   PIC X(256).
        01  WS-EXEC-CMD         PIC X(2048).
        01  WS-INPUT-FILES      PIC X(1024).
+       01  WS-INPUT-FILE-PATHS PIC X(1024).
        01  WS-PORTAL-BASE      PIC X(256) VALUE
            "https://unsandbox.com".
        01  WS-LANGUAGES-CACHE-TTL PIC 9(8) VALUE 3600.
@@ -336,6 +337,27 @@
            & "h Authorization ""Bearer $UN_PK""; "
            & "h X-Timestamp ""$UNSB_TS""; h X-Signature ""$UNSB_SIG""; "
            & "h X-Sudo-OTP ""$UNSB_OTP""; h X-Sudo-Challenge ""$UNSB_CH""".
+      *> Input file collector (POSIX sh). Usage:
+      *>   sh -c "$UNSB_FILES" _ OUT_FILE
+      *> Encodes $UN_FILES (basename) and $UN_FILE_PATHS (rel path).
+       01  WS-FILES-SH         PIC X(1024)
+           VALUE "FL=$1; rest=""$UN_FILES,""; "
+           & "while [ -n ""$rest"" ]; do f=""${rest%%,*}""; "
+           & "rest=""${rest#*,}""; [ -n ""$f"" ] || continue; "
+           & "[ -f ""$f"" ] && [ -r ""$f"" ] || { echo "
+           & """Error: File not found: $f"" >&2; exit 1; }; "
+           & "base64 < ""$f"" | tr -d '\n' | jq -Rsc "
+           & "--arg n ""$(basename -- ""$f"")"" "
+           & "'{filename: $n, content: .}' >> ""$FL"" || exit 1; "
+           & "done; rest=""$UN_FILE_PATHS,""; "
+           & "while [ -n ""$rest"" ]; do f=""${rest%%,*}""; "
+           & "rest=""${rest#*,}""; [ -n ""$f"" ] || continue; "
+           & "[ -f ""$f"" ] && [ -r ""$f"" ] || { echo "
+           & """Error: File not found: $f"" >&2; exit 1; }; "
+           & "base64 < ""$f"" | tr -d '\n' | jq -Rsc "
+           & "--arg n ""$f"" "
+           & "'{filename: $n, content: .}' >> ""$FL"" || exit 1; "
+           & "done".
 
        PROCEDURE DIVISION.
        MAIN-PROCEDURE.
@@ -371,11 +393,19 @@
                    AND WS-ARG1(1:9) NOT = "--output="
                    AND WS-ARG1 NOT = "-n"
                    AND WS-ARG1 NOT = "--network"
+                   AND WS-ARG1 NOT = "-f"
+                   AND WS-ARG1 NOT = "--file"
+                   AND WS-ARG1 NOT = "-F"
+                   AND WS-ARG1 NOT = "--file-path"
                EVALUATE TRUE
                    WHEN WS-ARG1 = "--async"
                        MOVE "1" TO WS-ASYNC
                    WHEN WS-ARG1 = "-n" OR WS-ARG1 = "--network"
                        PERFORM PARSE-NETWORK-FLAG
+                   WHEN WS-ARG1 = "-f" OR WS-ARG1 = "--file"
+                       PERFORM PARSE-FILE-FLAG
+                   WHEN WS-ARG1 = "-F" OR WS-ARG1 = "--file-path"
+                       PERFORM PARSE-FILE-PATH-FLAG
                    WHEN WS-ARG1 = "--account"
                        MOVE SPACES TO WS-ACCOUNT-STR
                        ACCEPT WS-ACCOUNT-STR FROM ARGUMENT-VALUE
@@ -637,6 +667,8 @@
            DISPLAY WS-HDR-SH UPON ENVIRONMENT-VALUE.
            DISPLAY "UNSB_SAVEART" UPON ENVIRONMENT-NAME.
            DISPLAY WS-SAVEART-SH UPON ENVIRONMENT-VALUE.
+           DISPLAY "UNSB_FILES" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-FILES-SH UPON ENVIRONMENT-VALUE.
       *> Public key for every Authorization header ("$UN_PK" in scripts)
            DISPLAY "UN_PK" UPON ENVIRONMENT-NAME.
            DISPLAY WS-PUBLIC-KEY UPON ENVIRONMENT-VALUE.
@@ -718,8 +750,50 @@
                MOVE "1" TO WS-ARTIFACTS
            END-IF.
 
+       PARSE-FILE-FLAG.
+      *> -f / --file FILE: upload input file using basename
+           MOVE SPACES TO WS-ARG4.
+           ACCEPT WS-ARG4 FROM ARGUMENT-VALUE
+               ON EXCEPTION MOVE SPACES TO WS-ARG4
+           END-ACCEPT.
+           IF WS-ARG4 = SPACES
+               DISPLAY "Error: -f/--file requires a file path"
+                   UPON SYSERR
+               MOVE 1 TO RETURN-CODE
+               STOP RUN
+           END-IF.
+           IF WS-INPUT-FILES NOT = SPACES
+               STRING FUNCTION TRIM(WS-INPUT-FILES) ","
+                   FUNCTION TRIM(WS-ARG4)
+                   DELIMITED BY SIZE INTO WS-INPUT-FILES
+               END-STRING
+           ELSE
+               MOVE WS-ARG4 TO WS-INPUT-FILES
+           END-IF.
+
+       PARSE-FILE-PATH-FLAG.
+      *> -F / --file-path FILE: upload preserving relative path
+           MOVE SPACES TO WS-ARG4.
+           ACCEPT WS-ARG4 FROM ARGUMENT-VALUE
+               ON EXCEPTION MOVE SPACES TO WS-ARG4
+           END-ACCEPT.
+           IF WS-ARG4 = SPACES
+               DISPLAY "Error: -F/--file-path requires a file path"
+                   UPON SYSERR
+               MOVE 1 TO RETURN-CODE
+               STOP RUN
+           END-IF.
+           IF WS-INPUT-FILE-PATHS NOT = SPACES
+               STRING FUNCTION TRIM(WS-INPUT-FILE-PATHS) ","
+                   FUNCTION TRIM(WS-ARG4)
+                   DELIMITED BY SIZE INTO WS-INPUT-FILE-PATHS
+               END-STRING
+           ELSE
+               MOVE WS-ARG4 TO WS-INPUT-FILE-PATHS
+           END-IF.
+
        HANDLE-EXECUTE.
-      *> Flags after our source file: -a/--artifacts, -o/--output DIR
+      *> Flags after our source file: -a/-o/-n/-f/-F/--async
            MOVE SPACES TO WS-ARG1.
            ACCEPT WS-ARG1 FROM ARGUMENT-VALUE
                ON EXCEPTION MOVE SPACES TO WS-ARG1
@@ -732,6 +806,12 @@
                END-IF
                IF WS-ARG1 = "-n" OR WS-ARG1 = "--network"
                    PERFORM PARSE-NETWORK-FLAG
+               END-IF
+               IF WS-ARG1 = "-f" OR WS-ARG1 = "--file"
+                   PERFORM PARSE-FILE-FLAG
+               END-IF
+               IF WS-ARG1 = "-F" OR WS-ARG1 = "--file-path"
+                   PERFORM PARSE-FILE-PATH-FLAG
                END-IF
                IF WS-ARG1 = "--async"
                    MOVE "1" TO WS-ASYNC
@@ -833,6 +913,7 @@
 
       *> Initialize session parameters
            MOVE SPACES TO WS-INPUT-FILES.
+           MOVE SPACES TO WS-INPUT-FILE-PATHS.
            MOVE SPACES TO WS-EXEC-CMD.
            MOVE SPACES TO WS-SHELL.
            MOVE SPACES TO WS-MULTIPLEXER.
@@ -957,6 +1038,7 @@
            MOVE SPACES TO WS-BOOTSTRAP-FILE.
            MOVE SPACES TO WS-EXEC-CMD.
            MOVE SPACES TO WS-INPUT-FILES.
+           MOVE SPACES TO WS-INPUT-FILE-PATHS.
            MOVE SPACES TO WS-SVC-ENVS.
            MOVE SPACES TO WS-SVC-ENV-FILE.
            MOVE SPACES TO WS-ENV-ACTION.
@@ -1042,7 +1124,16 @@
                PERFORM PARSE-SERVICE-RESIZE-ARGS
                PERFORM SERVICE-RESIZE
            ELSE IF WS-ARG2 = "--set-unfreeze-on-demand"
+               MOVE SPACES TO WS-ID
                ACCEPT WS-ID FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE SPACES TO WS-ID
+               END-ACCEPT
+               IF WS-ID = SPACES
+                   DISPLAY "Error: --set-unfreeze-on-demand requires "
+                       "ID true|false" UPON SYSERR
+                   MOVE 1 TO RETURN-CODE
+                   STOP RUN
+               END-IF
                PERFORM PARSE-SERVICE-UOD-ARGS
                PERFORM SERVICE-SET-UNFREEZE-ON-DEMAND
            ELSE IF WS-ARG2 = "--snapshot"
@@ -1173,19 +1264,22 @@
       *> Credentials already resolved by caller (GET-CREDENTIALS)
 
       *> Build curl command using shell with HMAC signature
-           STRING "TS=$(date +%s); "
+           STRING "FL=$(mktemp) && HF=$(mktemp) && RF=$(mktemp) && "
+               "DF=$(umask 077; mktemp) || exit 1; "
+               "trap 'rm -f ""$FL"" ""$HF"" ""$RF"" ""$DF""' EXIT; "
+               "sh -c ""$UNSB_FILES"" _ ""$FL"" || exit 1; "
+               "TS=$(date +%s); "
                "BODY=$(jq -Rs --arg l ""$UN_LANG"" --arg os ""$UN_OS"" "
+               "--slurpfile fl ""$FL"" "
                "'{language: $l, code: .} + (if $os != """" then "
                "{os: $os} else {} end) + (if env.UN_ARTIFACTS == ""1"" "
                "then {return_artifact: true} else {} end) + "
                "(if (env.UN_NETWORK // """") != """" then "
-               "{network_mode: env.UN_NETWORK} else {} end)' "
-               "< ""$UN_FILE"") || exit 1; "
+               "{network_mode: env.UN_NETWORK} else {} end) + "
+               "(if ($fl | length) > 0 then {input_files: $fl} "
+               "else {} end)' < ""$UN_FILE"") || exit 1; "
                "SIG=$(printf %s ""$TS:POST:/execute:$BODY"" | "
                "sh -c ""$UNSB_HMAC""); "
-               "HF=$(mktemp) && RF=$(mktemp) && "
-               "DF=$(umask 077; mktemp) || exit 1; "
-               "trap 'rm -f ""$HF"" ""$RF"" ""$DF""' EXIT; "
                "printf %s ""$BODY"" > ""$DF"" || exit 1; "
                "RESP=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_HDR"" | "
                "curl -s --connect-timeout 30 --max-time 120 -K - "
@@ -1268,13 +1362,17 @@
 
        MAKE-EXECUTE-ASYNC-REQUEST.
       *> Submit async execution via POST /execute/async
-           STRING "TS=$(date +%s); "
+           STRING "FL=$(mktemp) || exit 1; trap 'rm -f ""$FL""' EXIT; "
+               "sh -c ""$UNSB_FILES"" _ ""$FL"" || exit 1; "
+               "TS=$(date +%s); "
                "BODY=$(jq -Rs --arg l ""$UN_LANG"" --arg os ""$UN_OS"" "
+               "--slurpfile fl ""$FL"" "
                "'{language: $l, code: ., ttl: 300} + "
                "(if $os != """" then {os: $os} else {} end) + "
                "(if (env.UN_NETWORK // """") != """" then "
-               "{network_mode: env.UN_NETWORK} else {} end)' "
-               "< ""$UN_FILE"") || exit 1; "
+               "{network_mode: env.UN_NETWORK} else {} end) + "
+               "(if ($fl | length) > 0 then {input_files: $fl} "
+               "else {} end)' < ""$UN_FILE"") || exit 1; "
                "SIG=$(printf %s ""$TS:POST:/execute/async:$BODY"" | "
                "sh -c ""$UNSB_HMAC""); "
                "printf %s ""$BODY"" | "
@@ -1473,19 +1571,10 @@
                            MOVE 1 TO RETURN-CODE
                            STOP RUN
                        END-IF
-                   WHEN WS-ARG3 = "-f"
-                       MOVE SPACES TO WS-ARG3
-                       ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
-                           ON EXCEPTION MOVE SPACES TO WS-ARG3
-                       END-ACCEPT
-                       IF WS-INPUT-FILES NOT = SPACES
-                           STRING FUNCTION TRIM(WS-INPUT-FILES) ","
-                               FUNCTION TRIM(WS-ARG3)
-                               DELIMITED BY SIZE INTO WS-INPUT-FILES
-                           END-STRING
-                       ELSE
-                           MOVE WS-ARG3 TO WS-INPUT-FILES
-                       END-IF
+                   WHEN WS-ARG3 = "-f" OR WS-ARG3 = "--file"
+                       PERFORM PARSE-FILE-FLAG
+                   WHEN WS-ARG3 = "-F" OR WS-ARG3 = "--file-path"
+                       PERFORM PARSE-FILE-PATH-FLAG
                    WHEN WS-ARG3 = "-n" OR WS-ARG3 = "--network"
                        PERFORM PARSE-NETWORK-FLAG
                    WHEN OTHER
@@ -1512,13 +1601,7 @@
       *> -f paths come from $UN_FILES (comma list); jq builds every JSON
       *> string, so file names and contents are escaped, never spliced.
            STRING "FL=$(mktemp) || exit 1; trap 'rm -f ""$FL""' EXIT; "
-               "rest=""$UN_FILES,""; "
-               "while [ -n ""$rest"" ]; do f=""${rest%%,*}""; "
-               "rest=""${rest#*,}""; [ -n ""$f"" ] || continue; "
-               "[ -f ""$f"" ] || { echo ""Error: File not found: $f"" >&2; "
-               "exit 1; }; base64 < ""$f"" | tr -d '\n' | jq -Rsc "
-               "--arg n ""$(basename ""$f"")"" "
-               "'{filename: $n, content: .}' >> ""$FL"" || exit 1; done; "
+               "sh -c ""$UNSB_FILES"" _ ""$FL"" || exit 1; "
                "JSON=$(jq -sc --arg os ""$UN_OS"" --arg v ""$UN_VCPU"" "
                "'{shell: (if (env.UN_SHELL // """") != """" "
                "then env.UN_SHELL else ""bash"" end)} + "
@@ -1617,15 +1700,9 @@
       *> POST /services/ID/redeploy with optional bootstrap,
       *> bootstrap_content ($UN_BOOT_FILE) and input_files ($UN_FILES)
            STRING "FL=$(mktemp) || exit 1; "
-               "trap 'rm -f ""$FL""' EXIT; rest=""$UN_FILES,""; "
-               "while [ -n ""$rest"" ]; do f=""${rest%%,*}""; "
-               "rest=""${rest#*,}""; [ -n ""$f"" ] || continue; "
-               "[ -f ""$f"" ] && [ -r ""$f"" ] || { echo "
-               """Error: File not found: $f"" >&2; exit 1; }; "
-               "base64 < ""$f"" | tr -d '\n' | jq -Rsc "
-               "--arg n ""$(basename -- ""$f"")"" "
-               "'{filename: $n, content: .}' >> ""$FL"" || exit 1; "
-               "done; BC=; [ -z ""$UN_BOOT_FILE"" ] || "
+               "trap 'rm -f ""$FL""' EXIT; "
+               "sh -c ""$UNSB_FILES"" _ ""$FL"" || exit 1; "
+               "BC=; [ -z ""$UN_BOOT_FILE"" ] || "
                "BC=$(cat -- ""$UN_BOOT_FILE"") || { echo "
                """Error: cannot read bootstrap file: "
                "$UN_BOOT_FILE"" >&2; exit 1; }; "
@@ -1945,18 +2022,12 @@
                            MOVE 1 TO RETURN-CODE
                            STOP RUN
                    END-EVALUATE
-               ELSE IF WS-ARG3 = "-f"
-                   ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
-                   IF WS-INPUT-FILES NOT = SPACES
-                       STRING FUNCTION TRIM(WS-INPUT-FILES) ","
-                           FUNCTION TRIM(WS-ARG3)
-                           DELIMITED BY SIZE INTO WS-INPUT-FILES
-                       END-STRING
-                   ELSE
-                       MOVE WS-ARG3 TO WS-INPUT-FILES
-                   END-IF
+               ELSE IF WS-ARG3 = "-f" OR WS-ARG3 = "--file"
+                   PERFORM PARSE-FILE-FLAG
+               ELSE IF WS-ARG3 = "-F" OR WS-ARG3 = "--file-path"
+                   PERFORM PARSE-FILE-PATH-FLAG
                END-IF END-IF END-IF END-IF END-IF END-IF END-IF END-IF
-               END-IF END-IF END-IF
+               END-IF END-IF END-IF END-IF
       *> One END-IF per ELSE IF above, so this ACCEPT runs every pass.
       *> Past our last argument ACCEPT leaves WS-ARG3 unchanged: clear it
       *> so our loop ends instead of re-reading our last flag forever
@@ -2071,15 +2142,9 @@
       *> our JSON body from $UN_NAME, $UN_PORTS, ... so every value is
       *> escaped; optional fields are left out when empty.
            STRING "FL=$(mktemp) || exit 1; "
-               "trap 'rm -f ""$FL""' EXIT; rest=""$UN_FILES,""; "
-               "while [ -n ""$rest"" ]; do f=""${rest%%,*}""; "
-               "rest=""${rest#*,}""; [ -n ""$f"" ] || continue; "
-               "[ -f ""$f"" ] && [ -r ""$f"" ] || { echo "
-               """Error: File not found: $f"" >&2; exit 1; }; "
-               "base64 < ""$f"" | tr -d '\n' | jq -Rsc "
-               "--arg n ""$(basename -- ""$f"")"" "
-               "'{filename: $n, content: .}' >> ""$FL"" || exit 1; "
-               "done; BC=; [ -z ""$UN_BOOT_FILE"" ] || "
+               "trap 'rm -f ""$FL""' EXIT; "
+               "sh -c ""$UNSB_FILES"" _ ""$FL"" || exit 1; "
+               "BC=; [ -z ""$UN_BOOT_FILE"" ] || "
                "BC=$(cat -- ""$UN_BOOT_FILE"") || { echo "
                """Error: cannot read bootstrap file: "
                "$UN_BOOT_FILE"" >&2; exit 1; }; "
@@ -2510,21 +2575,50 @@
            PERFORM RUN-SYSTEM-CMD.
 
        PARSE-SERVICE-UOD-ARGS.
-      *> Parse --enabled argument for unfreeze_on_demand
+      *> Parse --enabled true|false or positional true|false for UOD
            MOVE SPACES TO WS-UOD-ENABLED.
-           ACCEPT WS-ARG3 FROM ARGUMENT-VALUE.
+           MOVE SPACES TO WS-ARG3.
+           ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
+               ON EXCEPTION MOVE SPACES TO WS-ARG3
+           END-ACCEPT.
            PERFORM UNTIL WS-ARG3 = SPACES
                IF WS-ARG3 = "--enabled"
-                   ACCEPT WS-UOD-ENABLED FROM ARGUMENT-VALUE
-               END-IF
+                   MOVE SPACES TO WS-ARG4
+                   ACCEPT WS-ARG4 FROM ARGUMENT-VALUE
+                       ON EXCEPTION MOVE SPACES TO WS-ARG4
+                   END-ACCEPT
+                   IF WS-ARG4(9:) NOT = SPACES
+                       MOVE "invalid" TO WS-UOD-ENABLED
+                   ELSE
+                       MOVE WS-ARG4(1:8) TO WS-UOD-ENABLED
+                   END-IF
+               ELSE IF WS-ARG3(1:1) NOT = "-"
+                   AND WS-UOD-ENABLED = SPACES
+                   IF WS-ARG3(9:) NOT = SPACES
+                       MOVE "invalid" TO WS-UOD-ENABLED
+                   ELSE
+                       MOVE WS-ARG3(1:8) TO WS-UOD-ENABLED
+                   END-IF
+               END-IF END-IF
+               MOVE SPACES TO WS-ARG3
                ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE SPACES TO WS-ARG3
+               END-ACCEPT
            END-PERFORM.
 
        SERVICE-SET-UNFREEZE-ON-DEMAND.
-      *> Validate enabled value
-           IF WS-UOD-ENABLED NOT = "true" AND WS-UOD-ENABLED NOT = "false"
+      *> Validate enabled value (accept true/false/1/0, reject others)
+           MOVE FUNCTION LOWER-CASE(FUNCTION TRIM(WS-UOD-ENABLED))
+               TO WS-UOD-ENABLED.
+           IF WS-UOD-ENABLED = "1"
+               MOVE "true" TO WS-UOD-ENABLED
+           ELSE IF WS-UOD-ENABLED = "0"
+               MOVE "false" TO WS-UOD-ENABLED
+           END-IF END-IF.
+           IF WS-UOD-ENABLED NOT = "true"
+               AND WS-UOD-ENABLED NOT = "false"
                DISPLAY "Error: --set-unfreeze-on-demand requires "
-                   "--enabled true|false" UPON SYSERR
+                   "true|false (or --enabled true|false)" UPON SYSERR
                MOVE 1 TO RETURN-CODE
                STOP RUN
            END-IF.
@@ -3736,6 +3830,8 @@
            DISPLAY WS-LANGUAGE UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_FILES" UPON ENVIRONMENT-NAME.
            DISPLAY WS-INPUT-FILES UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_FILE_PATHS" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-INPUT-FILE-PATHS UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_ENVS" UPON ENVIRONMENT-NAME.
            DISPLAY WS-SVC-ENVS UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_ENV_FILE" UPON ENVIRONMENT-NAME.

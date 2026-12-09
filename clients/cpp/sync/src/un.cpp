@@ -1640,7 +1640,7 @@ string service_unlock(const string& service_id, const string& public_key, const 
     return lib_destructive_curl("POST", path, "", public_key, secret_key);
 }
 
-string service_redeploy(const string& service_id, const string& bootstrap, const vector<string>& input_files, const string& public_key, const string& secret_key) {
+string service_redeploy(const string& service_id, const string& bootstrap, const vector<string>& input_files, const string& public_key, const string& secret_key, const vector<string>& input_files_path = {}) {
     if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
     string path = "/services/" + service_id + "/redeploy";
     ostringstream json;
@@ -1650,18 +1650,31 @@ string service_redeploy(const string& service_id, const string& bootstrap, const
         json << "\"bootstrap\":\"" << escape_json(bootstrap) << "\"";
         has_field = true;
     }
-    if (!input_files.empty()) {
+    if (!input_files.empty() || !input_files_path.empty()) {
         if (has_field) json << ",";
         json << "\"input_files\":[";
+        bool first_file = true;
         for (size_t i = 0; i < input_files.size(); i++) {
-            if (i > 0) json << ",";
             ifstream file(input_files[i], ios::binary);
             if (!file) continue;
             ostringstream content;
             content << file.rdbuf();
             string b64 = base64_encode(content.str());
-            string filename = input_files[i].substr(input_files[i].find_last_of("/\\") + 1);
+            size_t slash = input_files[i].find_last_of("/\\");
+            string filename = (slash == string::npos) ? input_files[i] : input_files[i].substr(slash + 1);
+            if (!first_file) json << ",";
+            first_file = false;
             json << "{\"filename\":\"" << escape_json(filename) << "\",\"content\":\"" << b64 << "\"}";
+        }
+        for (size_t i = 0; i < input_files_path.size(); i++) {
+            ifstream file(input_files_path[i], ios::binary);
+            if (!file) continue;
+            ostringstream content;
+            content << file.rdbuf();
+            string b64 = base64_encode(content.str());
+            if (!first_file) json << ",";
+            first_file = false;
+            json << "{\"filename\":\"" << escape_json(input_files_path[i]) << "\",\"content\":\"" << b64 << "\"}";
         }
         json << "]";
     }
@@ -2489,7 +2502,52 @@ static int clamp_exit_code(long long code) {
     return 1;
 }
 
-void cmd_execute(const string& source_file, const vector<string>& envs, const vector<string>& files, bool artifacts, const string& out_dir, const string& network, int vcpu, const string& public_key, const string& secret_key) {
+static void append_input_files_json(ostringstream& json, const vector<string>& files, const vector<string>& files_path, bool leading_comma) {
+    if (files.empty() && files_path.empty()) return;
+    if (leading_comma) json << ",";
+    json << "\"input_files\":[";
+    bool first = true;
+    for (size_t i = 0; i < files.size(); i++) {
+        ifstream file(files[i], ios::binary);
+        if (!file) {
+            cerr << RED << "Error: Input file not found: " << files[i] << RESET << endl;
+            exit(1);
+        }
+        ostringstream content;
+        content << file.rdbuf();
+        size_t slash = files[i].find_last_of("/\\");
+        string filename = (slash == string::npos) ? files[i] : files[i].substr(slash + 1);
+        if (!first) json << ",";
+        first = false;
+        json << "{\"filename\":\"" << escape_json(filename) << "\",\"content\":\"" << base64_encode(content.str()) << "\"}";
+    }
+    for (size_t i = 0; i < files_path.size(); i++) {
+        ifstream file(files_path[i], ios::binary);
+        if (!file) {
+            cerr << RED << "Error: Input file not found: " << files_path[i] << RESET << endl;
+            exit(1);
+        }
+        ostringstream content;
+        content << file.rdbuf();
+        if (!first) json << ",";
+        first = false;
+        json << "{\"filename\":\"" << escape_json(files_path[i]) << "\",\"content\":\"" << base64_encode(content.str()) << "\"}";
+    }
+    json << "]";
+}
+
+static int parse_bool_flag(const string& flag, const string& val) {
+    string lower = val;
+    for (size_t i = 0; i < lower.size(); i++) {
+        if (lower[i] >= 'A' && lower[i] <= 'Z') lower[i] = static_cast<char>(lower[i] - 'A' + 'a');
+    }
+    if (lower == "true" || lower == "1") return 1;
+    if (lower == "false" || lower == "0") return 0;
+    cerr << RED << "Error: " << flag << " requires true or false, got: " << val << RESET << endl;
+    exit(1);
+}
+
+void cmd_execute(const string& source_file, const vector<string>& envs, const vector<string>& files, bool artifacts, const string& out_dir, const string& network, int vcpu, const string& public_key, const string& secret_key, const vector<string>& files_path = {}) {
     string lang = detect_language(source_file);
     if (lang.empty()) {
         cerr << RED << "Error: Cannot detect language" << RESET << endl;
@@ -2515,25 +2573,8 @@ void cmd_execute(const string& source_file, const vector<string>& envs, const ve
         json << "}";
     }
 
-    // -f FILE: send each file (binary, base64) as input_files -> /tmp/ in our container
-    if (!files.empty()) {
-        json << ",\"input_files\":[";
-        for (size_t i = 0; i < files.size(); i++) {
-            ifstream file(files[i], ios::binary);
-            if (!file) {
-                cerr << RED << "Error: Input file not found: " << files[i] << RESET << endl;
-                exit(1);
-            }
-            ostringstream content;
-            content << file.rdbuf();
-            size_t slash = files[i].find_last_of("/\\");
-            string filename = slash == string::npos ? files[i] : files[i].substr(slash + 1);
-            if (i > 0) json << ",";
-            json << "{\"filename\":\"" << escape_json(filename) << "\",\"content\":\""
-                 << base64_encode(content.str()) << "\"}";
-        }
-        json << "]";
-    }
+    // -f/--file and -F/--file-path: send each file (binary, base64) as input_files
+    append_input_files_json(json, files, files_path, true);
 
     if (artifacts) json << ",\"return_artifact\":true";
     if (!network.empty()) json << ",\"network_mode\":\"" << escape_json(network) << "\"";
@@ -2587,7 +2628,7 @@ void cmd_execute(const string& source_file, const vector<string>& envs, const ve
     exit(exit_code == 0 ? 0 : (exit_code >= 1 && exit_code <= 255 ? exit_code : 1));
 }
 
-void cmd_session(bool list, const string& kill, const string& shell, const string& network, int vcpu, bool tmux, bool screen, const vector<string>& files, const string& public_key, const string& secret_key) {
+void cmd_session(bool list, const string& kill, const string& shell, const string& network, int vcpu, bool tmux, bool screen, const vector<string>& files, const string& public_key, const string& secret_key, const vector<string>& files_path = {}) {
     if (list) {
         string auth_headers = build_auth_headers("GET", "/sessions", "", public_key, secret_key);
         string cmd = "curl -s -X GET " + shell_quote(API_BASE + "/sessions") + " " + auth_headers;
@@ -2611,23 +2652,7 @@ void cmd_session(bool list, const string& kill, const string& shell, const strin
     if (screen) json << ",\"multiplexer\":\"screen\"";
 
     // Input files
-    if (!files.empty()) {
-        json << ",\"input_files\":[";
-        for (size_t i = 0; i < files.size(); i++) {
-            if (i > 0) json << ",";
-            ifstream file(files[i], ios::binary);
-            if (!file) {
-                cerr << RED << "Error: Input file not found: " << files[i] << RESET << endl;
-                exit(1);
-            }
-            ostringstream content;
-            content << file.rdbuf();
-            string b64 = base64_encode(content.str());
-            string filename = files[i].substr(files[i].find_last_of("/\\") + 1);
-            json << "{\"filename\":\"" << escape_json(filename) << "\",\"content\":\"" << b64 << "\"}";
-        }
-        json << "]";
-    }
+    append_input_files_json(json, files, files_path, true);
 
     json << "}";
 
@@ -2675,7 +2700,7 @@ static string resolve_service_exec_job(const string& initial, const string& publ
     return result;
 }
 
-void cmd_service(const string& name, const string& ports, const string& type, const string& bootstrap, const string& bootstrap_file, const vector<string>& files, bool list, const string& info, const string& logs, const string& tail, const string& sleep, const string& wake, const string& destroy, const string& resize, const string& execute, const string& command, const string& dump_bootstrap, const string& dump_file, const string& redeploy, const string& network, int vcpu, const vector<string>& envs, const string& env_file, const string& env_action, const string& env_target, const string& set_unfreeze_on_demand_id, int set_unfreeze_on_demand_enabled, int unfreeze_on_demand, const string& public_key, const string& secret_key, const string& domains = "", const string& lock = "", const string& unlock = "") {
+void cmd_service(const string& name, const string& ports, const string& type, const string& bootstrap, const string& bootstrap_file, const vector<string>& files, bool list, const string& info, const string& logs, const string& tail, const string& sleep, const string& wake, const string& destroy, const string& resize, const string& execute, const string& command, const string& dump_bootstrap, const string& dump_file, const string& redeploy, const string& network, int vcpu, const vector<string>& envs, const string& env_file, const string& env_action, const string& env_target, const string& set_unfreeze_on_demand_id, int set_unfreeze_on_demand_enabled, int unfreeze_on_demand, const string& public_key, const string& secret_key, const string& domains = "", const string& lock = "", const string& unlock = "", const vector<string>& files_path = {}) {
     // Handle service env subcommand
     if (!env_action.empty()) {
         cmd_service_env(env_action, env_target, envs, env_file, public_key, secret_key);
@@ -2780,7 +2805,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
 
     if (!set_unfreeze_on_demand_id.empty()) {
         if (set_unfreeze_on_demand_enabled < 0) {
-            cerr << RED << "Error: --set-unfreeze-on-demand requires --enabled true|false" << RESET << endl;
+            cerr << RED << "Error: --set-unfreeze-on-demand requires ID true|false or --enabled true|false" << RESET << endl;
             exit(1);
         }
         set_unfreeze_on_demand(set_unfreeze_on_demand_id, set_unfreeze_on_demand_enabled == 1, public_key, secret_key);
@@ -2855,24 +2880,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
             }
             has_field = true;
         }
-        if (!files.empty()) {
-            if (has_field) json << ",";
-            json << "\"input_files\":[";
-            for (size_t i = 0; i < files.size(); i++) {
-                if (i > 0) json << ",";
-                ifstream file(files[i], ios::binary);
-                if (!file) {
-                    cerr << RED << "Error: Input file not found: " << files[i] << RESET << endl;
-                    exit(1);
-                }
-                ostringstream content;
-                content << file.rdbuf();
-                string b64 = base64_encode(content.str());
-                string filename = files[i].substr(files[i].find_last_of("/\\") + 1);
-                json << "{\"filename\":\"" << escape_json(filename) << "\",\"content\":\"" << b64 << "\"}";
-            }
-            json << "]";
-        }
+        append_input_files_json(json, files, files_path, has_field);
         json << "}";
         string path = "/services/" + redeploy + "/redeploy";
         string auth_headers = build_auth_headers("POST", path, json.str(), public_key, secret_key);
@@ -2954,23 +2962,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
             }
         }
         // Input files
-        if (!files.empty()) {
-            json << ",\"input_files\":[";
-            for (size_t i = 0; i < files.size(); i++) {
-                if (i > 0) json << ",";
-                ifstream file(files[i], ios::binary);
-                if (!file) {
-                    cerr << RED << "Error: Input file not found: " << files[i] << RESET << endl;
-                    exit(1);
-                }
-                ostringstream content;
-                content << file.rdbuf();
-                string b64 = base64_encode(content.str());
-                string filename = files[i].substr(files[i].find_last_of("/\\") + 1);
-                json << "{\"filename\":\"" << escape_json(filename) << "\",\"content\":\"" << b64 << "\"}";
-            }
-            json << "]";
-        }
+        append_input_files_json(json, files, files_path, true);
         if (!network.empty()) json << ",\"network_mode\":\"" << escape_json(network) << "\"";
         if (!domains.empty()) json << ",\"custom_domains\":" << domains_json_array(domains);
         if (!TARGET_OS.empty()) json << ",\"os\":\"" << escape_json(TARGET_OS) << "\"";
@@ -4067,6 +4059,7 @@ int main(int argc, char* argv[]) {
         bool vcpu_set = false;
         bool tmux = false, screen = false;
         vector<string> files;
+        vector<string> files_path;
         string snapshot_id, snapshot_name;
         bool snapshot_hot = false;
 
@@ -4106,7 +4099,20 @@ int main(int argc, char* argv[]) {
                 unboost_id = argv[++i];
             }
             else if (arg == "--shell" && i+1 < argc) shell = argv[++i];
-            else if (arg == "-f" && i+1 < argc) files.push_back(argv[++i]);
+            else if (arg == "-f" || arg == "--file") {
+                if (i+1 >= argc) {
+                    cerr << RED << "Error: " << arg << " requires a file path" << RESET << endl;
+                    return 1;
+                }
+                files.push_back(argv[++i]);
+            }
+            else if (arg == "-F" || arg == "--file-path") {
+                if (i+1 >= argc) {
+                    cerr << RED << "Error: " << arg << " requires a file path" << RESET << endl;
+                    return 1;
+                }
+                files_path.push_back(argv[++i]);
+            }
             else if ((arg == "-n" || arg == "--network") && i+1 < argc) network = argv[++i];
             else if (arg == "-v" || arg == "--vcpu") {
                 if (i+1 >= argc) {
@@ -4163,7 +4169,7 @@ int main(int argc, char* argv[]) {
             return json_object_string(result, "error", err) ? 1 : 0;
         }
 
-        cmd_session(list, kill, shell, network, vcpu, tmux, screen, files, public_key, secret_key);
+        cmd_session(list, kill, shell, network, vcpu, tmux, screen, files, public_key, secret_key, files_path);
         return 0;
     }
 
@@ -4173,6 +4179,7 @@ int main(int argc, char* argv[]) {
         string info, logs, tail, sleep, wake, destroy, resize, execute, command, dump_bootstrap, dump_file, network, redeploy;
         int vcpu = 0;
         vector<string> files;
+        vector<string> files_path;
         vector<string> envs;
         string env_file, env_action, env_target;
         string set_unfreeze_on_demand_id;
@@ -4193,7 +4200,20 @@ int main(int argc, char* argv[]) {
             else if (arg == "--type" && i+1 < argc) type = argv[++i];
             else if (arg == "--bootstrap" && i+1 < argc) bootstrap = argv[++i];
             else if (arg == "--bootstrap-file" && i+1 < argc) bootstrap_file = argv[++i];
-            else if (arg == "-f" && i+1 < argc) files.push_back(argv[++i]);
+            else if (arg == "-f" || arg == "--file") {
+                if (i+1 >= argc) {
+                    cerr << RED << "Error: " << arg << " requires a file path" << RESET << endl;
+                    return 1;
+                }
+                files.push_back(argv[++i]);
+            }
+            else if (arg == "-F" || arg == "--file-path") {
+                if (i+1 >= argc) {
+                    cerr << RED << "Error: " << arg << " requires a file path" << RESET << endl;
+                    return 1;
+                }
+                files_path.push_back(argv[++i]);
+            }
             else if ((arg == "-e" || arg == "--env") && i+1 < argc) envs.push_back(argv[++i]);
             else if (arg == "--env-file" && i+1 < argc) env_file = argv[++i];
             else if (arg == "env" && env_action.empty()) {
@@ -4240,14 +4260,29 @@ int main(int argc, char* argv[]) {
                 }
                 vcpu = parse_vcpu_arg(arg, argv[++i]);
             }
-            else if (arg == "--set-unfreeze-on-demand" && i+1 < argc) set_unfreeze_on_demand_id = argv[++i];
-            else if (arg == "--enabled" && i+1 < argc) {
-                string val = argv[++i];
-                set_unfreeze_on_demand_enabled = (val == "true") ? 1 : 0;
+            else if (arg == "--set-unfreeze-on-demand") {
+                if (i+1 >= argc) {
+                    cerr << RED << "Error: --set-unfreeze-on-demand requires ID true|false or --enabled true|false" << RESET << endl;
+                    return 1;
+                }
+                set_unfreeze_on_demand_id = argv[++i];
+                if (i+1 < argc && argv[i+1][0] != '-') {
+                    set_unfreeze_on_demand_enabled = parse_bool_flag("--set-unfreeze-on-demand", argv[++i]);
+                }
             }
-            else if (arg == "--unfreeze-on-demand" && i+1 < argc) {
-                string val = argv[++i];
-                unfreeze_on_demand = (val == "true") ? 1 : 0;
+            else if (arg == "--enabled") {
+                if (i+1 >= argc) {
+                    cerr << RED << "Error: --enabled requires true or false" << RESET << endl;
+                    return 1;
+                }
+                set_unfreeze_on_demand_enabled = parse_bool_flag("--enabled", argv[++i]);
+            }
+            else if (arg == "--unfreeze-on-demand") {
+                if (i+1 >= argc) {
+                    cerr << RED << "Error: --unfreeze-on-demand requires true or false" << RESET << endl;
+                    return 1;
+                }
+                unfreeze_on_demand = parse_bool_flag("--unfreeze-on-demand", argv[++i]);
             }
             else if (arg == "-k" && i+1 < argc) { string kv = argv[++i]; if (secret_key.empty()) public_key = kv; }
             else if (arg == "--account" && i+1 < argc) i++;  // already handled in first pass
@@ -4261,7 +4296,7 @@ int main(int argc, char* argv[]) {
             return json_object_string(result, "error", err) ? 1 : 0;
         }
 
-        cmd_service(name, ports, type, bootstrap, bootstrap_file, files, list, info, logs, tail, sleep, wake, destroy, resize, execute, command, dump_bootstrap, dump_file, redeploy, network, vcpu, envs, env_file, env_action, env_target, set_unfreeze_on_demand_id, set_unfreeze_on_demand_enabled, unfreeze_on_demand, public_key, secret_key, domains, lock_id, unlock_id);
+        cmd_service(name, ports, type, bootstrap, bootstrap_file, files, list, info, logs, tail, sleep, wake, destroy, resize, execute, command, dump_bootstrap, dump_file, redeploy, network, vcpu, envs, env_file, env_action, env_target, set_unfreeze_on_demand_id, set_unfreeze_on_demand_enabled, unfreeze_on_demand, public_key, secret_key, domains, lock_id, unlock_id, files_path);
         return 0;
     }
 
@@ -4299,7 +4334,7 @@ int main(int argc, char* argv[]) {
     }
 
     // Execute mode
-    vector<string> envs, files;
+    vector<string> envs, files, files_path;
     bool artifacts = false;
     string network, source_file, out_dir;
     int vcpu = 0;
@@ -4307,7 +4342,20 @@ int main(int argc, char* argv[]) {
     for (int i = 1; i < argc; i++) {
         string arg = argv[i];
         if ((arg == "-e" || arg == "--env") && i+1 < argc) envs.push_back(argv[++i]);
-        else if (arg == "-f" && i+1 < argc) files.push_back(argv[++i]);
+        else if (arg == "-f" || arg == "--file") {
+            if (i+1 >= argc) {
+                cerr << RED << "Error: " << arg << " requires a file path" << RESET << endl;
+                return 1;
+            }
+            files.push_back(argv[++i]);
+        }
+        else if (arg == "-F" || arg == "--file-path") {
+            if (i+1 >= argc) {
+                cerr << RED << "Error: " << arg << " requires a file path" << RESET << endl;
+                return 1;
+            }
+            files_path.push_back(argv[++i]);
+        }
         else if (arg == "-a") artifacts = true;
         else if (arg == "--artifacts") artifacts = true;
         else if (arg == "-o" || arg == "--output" || arg.rfind("--output=", 0) == 0) {
@@ -4344,7 +4392,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    cmd_execute(source_file, envs, files, artifacts, out_dir, network, vcpu, public_key, secret_key);
+    cmd_execute(source_file, envs, files, artifacts, out_dir, network, vcpu, public_key, secret_key, files_path);
     return 0;
 }
 #endif  // UN_NO_MAIN

@@ -129,19 +129,9 @@ void CmdExecute(Args args)
         if (envVars.Count > 0) payload["env"] = envVars;
     }
 
-    if (args.Files.Count > 0)
+    if (args.Files.Count > 0 || args.FilePaths.Count > 0)
     {
-        var inputFiles = new List<Dictionary<string, string>>();
-        foreach (var filepath in args.Files)
-        {
-            var content = File.ReadAllBytes(filepath);
-            inputFiles.Add(new Dictionary<string, string>
-            {
-                ["filename"] = Path.GetFileName(filepath),
-                ["content"] = Convert.ToBase64String(content)
-            });
-        }
-        payload["input_files"] = inputFiles;
+        payload["input_files"] = BuildInputFiles(args.Files, args.FilePaths);
     }
 
     // -a requests artifacts; -o DIR implies -a (used for both requesting & saving)
@@ -281,19 +271,9 @@ void CmdSession(Args args)
     if (args.Vcpu > 0) createPayload["vcpu"] = args.Vcpu;
     if (args.SessionTmux) createPayload["multiplexer"] = "tmux";
     else if (args.SessionScreen) createPayload["multiplexer"] = "screen";
-    if (args.Files.Count > 0)
+    if (args.Files.Count > 0 || args.FilePaths.Count > 0)
     {
-        var inputFiles = new List<Dictionary<string, string>>();
-        foreach (var filepath in args.Files)
-        {
-            var content = File.ReadAllBytes(filepath);
-            inputFiles.Add(new Dictionary<string, string>
-            {
-                ["filename"] = Path.GetFileName(filepath),
-                ["content"] = Convert.ToBase64String(content)
-            });
-        }
-        createPayload["input_files"] = inputFiles;
+        createPayload["input_files"] = BuildInputFiles(args.Files, args.FilePaths);
     }
 
     Console.WriteLine($"{YELLOW}Creating session...{RESET}");
@@ -868,19 +848,9 @@ void CmdService(Args args)
                 Environment.Exit(1);
             }
         }
-        if (args.Files.Count > 0)
+        if (args.Files.Count > 0 || args.FilePaths.Count > 0)
         {
-            var inputFiles = new List<Dictionary<string, string>>();
-            foreach (var filepath in args.Files)
-            {
-                var content = File.ReadAllBytes(filepath);
-                inputFiles.Add(new Dictionary<string, string>
-                {
-                    ["filename"] = Path.GetFileName(filepath),
-                    ["content"] = Convert.ToBase64String(content)
-                });
-            }
-            payload["input_files"] = inputFiles;
+            payload["input_files"] = BuildInputFiles(args.Files, args.FilePaths);
         }
         ApiRequest($"/services/{Unsandbox.ValidatePathSegment(args.ServiceRedeploy)}/redeploy", HttpMethod.Post, payload, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Service redeploying: {args.ServiceRedeploy}{RESET}");
@@ -982,19 +952,9 @@ void CmdService(Args args)
         if (args.Os != null) payload["os"] = args.Os;
         if (args.Vcpu > 0) payload["vcpu"] = args.Vcpu;
         if (args.ServiceCreateUnfreezeOnDemand) payload["unfreeze_on_demand"] = true;
-        if (args.Files.Count > 0)
+        if (args.Files.Count > 0 || args.FilePaths.Count > 0)
         {
-            var inputFiles = new List<Dictionary<string, string>>();
-            foreach (var filepath in args.Files)
-            {
-                var content = File.ReadAllBytes(filepath);
-                inputFiles.Add(new Dictionary<string, string>
-                {
-                    ["filename"] = Path.GetFileName(filepath),
-                    ["content"] = Convert.ToBase64String(content)
-                });
-            }
-            payload["input_files"] = inputFiles;
+            payload["input_files"] = BuildInputFiles(args.Files, args.FilePaths);
         }
 
         var result = ApiRequest("/services", HttpMethod.Post, payload, publicKey, secretKey);
@@ -1561,6 +1521,30 @@ string BuildEnvContent(List<string> envs, string? envFile)
 
 string GetStr(JsonElement el, string prop) => el.TryGetProperty(prop, out var p) ? p.GetString() ?? "N/A" : "N/A";
 
+List<Dictionary<string, string>> BuildInputFiles(List<string> files, List<string> filePaths)
+{
+    var inputFiles = new List<Dictionary<string, string>>();
+    foreach (var filepath in files)
+    {
+        var content = File.ReadAllBytes(filepath);
+        inputFiles.Add(new Dictionary<string, string>
+        {
+            ["filename"] = Path.GetFileName(filepath),
+            ["content"] = Convert.ToBase64String(content)
+        });
+    }
+    foreach (var filepath in filePaths)
+    {
+        var content = File.ReadAllBytes(filepath);
+        inputFiles.Add(new Dictionary<string, string>
+        {
+            ["filename"] = filepath,
+            ["content"] = Convert.ToBase64String(content)
+        });
+    }
+    return inputFiles;
+}
+
 static string RequireArg(string[] args, ref int i, string flag)
 {
     if (i + 1 >= args.Length)
@@ -1609,6 +1593,7 @@ Args ParseArgs(string[] args)
         else if (arg == "-e" || arg == "--env") result.Env.Add(RequireArg(args, ref i, arg));
         else if (arg == "--env-file") result.EnvFile = RequireArg(args, ref i, arg);
         else if (arg == "-f" || arg == "--file" || arg == "--files") result.Files.Add(RequireArg(args, ref i, arg));
+        else if (arg == "-F" || arg == "--file-path") result.FilePaths.Add(RequireArg(args, ref i, arg));
         else if (arg == "-a" || arg == "--artifacts") result.Artifacts = true;
         else if (arg == "-o" || arg == "--output" || arg == "--output-dir")
         {
@@ -2031,7 +2016,8 @@ Usage: dotnet run -- [options] <source_file>
 
 Execute options:
   -e KEY=VALUE      Set environment variable
-  -f FILE           Add input file
+  -f, --file FILE   Add input file
+  -F, --file-path FILE  Add input file with path preserved
   -a                Return artifacts
   -o DIR            Output directory for artifacts
   -n MODE           Network mode (zerotrust/semitrusted)
@@ -2082,7 +2068,8 @@ Service options:
   --dump-bootstrap ID   Dump bootstrap script
   --dump-file FILE      File to save bootstrap (with --dump-bootstrap)
   -e KEY=VALUE      Set vault env var (with --name or env set)
-  -f FILE           Add input file (with --name or --redeploy)
+  -f, --file FILE       Add input file (with --name or --redeploy)
+  -F, --file-path FILE  Add input file with path preserved (with --name or --redeploy)
   --env-file FILE   Load vault vars from file
 
 Service env commands:
@@ -3349,7 +3336,7 @@ class Args
     public string? Os;  // --os, normalized: null (omitted), "linux" or "freebsd"
     public int Vcpu;
     public bool VcpuSpecified;
-    public List<string> Env = new(), Files = new();
+    public List<string> Env = new(), Files = new(), FilePaths = new();
     public bool Artifacts, SessionList, ServiceList;
     public bool SessionTmux, SessionScreen;
     public string? SessionShell, SessionKill;

@@ -220,17 +220,24 @@
       (str/replace "\\\\" "\\")))
 
 (defn read-and-base64 [filepath]
-  (let [content (slurp filepath)
-        bytes (.getBytes content "UTF-8")]
-    (.encodeToString (java.util.Base64/getEncoder) bytes)))
+  (let [f (io/file filepath)]
+    (when-not (.exists f)
+      (binding [*out* *err*]
+        (println (str red "Error: Input file not found: " filepath reset)))
+      (System/exit 1))
+    (let [bytes (java.nio.file.Files/readAllBytes (.toPath f))]
+      (.encodeToString (java.util.Base64/getEncoder) bytes))))
 
 (defn build-input-files-json [files]
   (if (empty? files)
     ""
-    (let [file-jsons (map (fn [f]
-                            (let [basename (-> (io/file f) .getName)
+    (let [file-jsons (map (fn [entry]
+                            (let [[f preserve-path] (if (map? entry)
+                                                      [(:path entry) (:preserve-path entry)]
+                                                      [entry false])
+                                  fname (if preserve-path f (-> (io/file f) .getName))
                                   b64 (read-and-base64 f)]
-                              (str "{\"filename\":\"" (escape-json basename) "\",\"content\":\"" b64 "\"}")))
+                              (str "{\"filename\":\"" (escape-json fname) "\",\"content\":\"" b64 "\"}")))
                           files)]
       (str ",\"input_files\":[" (str/join "," file-jsons) "]"))))
 
@@ -1072,30 +1079,36 @@
       (wait-for-job api-key (get parsed "job_id"))
       parsed)))
 
-(defn execute-command [file env-vars artifacts out-dir network vcpu]
-  (let [api-key (get-api-key)
-        ext (get-extension file)
-        code (slurp file)
-        language (or (compound-extension-language file)
-                     (get ext-map ext)
-                     (detect-language-from-shebang code))
-        ;; -a requests artifacts; -o DIR implies -a
-        want-artifacts (boolean (or artifacts out-dir))]
-    (when-not language
-      (binding [*out* *err*]
-        (println (str "Error: Unknown extension: " ext)))
-      (System/exit 1))
-    (let [env-json (if (empty? env-vars) ""
-                     (str ",\"env\":{"
-                          (str/join "," (map (fn [[k v]]
-                                               (str "\"" (escape-json k) "\":\"" (escape-json v) "\""))
-                                             env-vars))
-                          "}"))
-          artifacts-json (if want-artifacts ",\"return_artifact\":true" "")
-          network-json (if network (str ",\"network_mode\":\"" (escape-json network) "\"") "")
-          vcpu-json (if vcpu (str ",\"vcpu\":" (validate-vcpu! vcpu)) "")
-          json (str "{\"language\":\"" (escape-json language) "\",\"code\":\"" (escape-json code) "\""
-                    env-json artifacts-json network-json vcpu-json (os-json) "}")]
+(def ^:private execute-input-files (atom []))
+
+(defn execute-command
+  ([file env-vars artifacts out-dir network vcpu]
+   (execute-command file env-vars artifacts out-dir network vcpu @execute-input-files))
+  ([file env-vars artifacts out-dir network vcpu input-files]
+   (let [api-key (get-api-key)
+         ext (get-extension file)
+         code (slurp file)
+         language (or (compound-extension-language file)
+                      (get ext-map ext)
+                      (detect-language-from-shebang code))
+         ;; -a requests artifacts; -o DIR implies -a
+         want-artifacts (boolean (or artifacts out-dir))]
+     (when-not language
+       (binding [*out* *err*]
+         (println (str "Error: Unknown extension: " ext)))
+       (System/exit 1))
+     (let [env-json (if (empty? env-vars) ""
+                      (str ",\"env\":{"
+                           (str/join "," (map (fn [[k v]]
+                                                (str "\"" (escape-json k) "\":\"" (escape-json v) "\""))
+                                              env-vars))
+                           "}"))
+           input-files-json (build-input-files-json input-files)
+           artifacts-json (if want-artifacts ",\"return_artifact\":true" "")
+           network-json (if network (str ",\"network_mode\":\"" (escape-json network) "\"") "")
+           vcpu-json (if vcpu (str ",\"vcpu\":" (validate-vcpu! vcpu)) "")
+           json (str "{\"language\":\"" (escape-json language) "\",\"code\":\"" (escape-json code) "\""
+                     env-json input-files-json artifacts-json network-json vcpu-json (os-json) "}")]
       (let [response (curl-post api-key "/execute" json)
             parsed (json-parse response)
             result (if (and (map? parsed)
@@ -1133,7 +1146,7 @@
           (when (pos? artifact-failures)
             (binding [*out* *err*]
               (println (str red "Error: " artifact-failures " artifact(s) not saved" reset))))
-          (System/exit (if (and (zero? exit-code) (pos? artifact-failures)) 1 exit-code)))))))
+          (System/exit (if (and (zero? exit-code) (pos? artifact-failures)) 1 exit-code))))))))
 
 (declare write-owner-only)
 
@@ -2351,6 +2364,7 @@
     [(second args) (nth args 2)]))
 
 (defn parse-args [args]
+  (reset! execute-input-files [])
   (loop [args args
          file nil
          env-vars []
@@ -2652,9 +2666,14 @@
         (recur (rest args) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
                service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
-      (and (= mode :session) (= (first args) "-f"))
+      (and (= mode :session) (#{"-f" "--file"} (first args)))
       (let [v (require-arg args)]
-        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell (conj session-input-files v)
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell (conj session-input-files {:path v :preserve-path false})
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
+      (and (= mode :session) (#{"-F" "--file-path"} (first args)))
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell (conj session-input-files {:path v :preserve-path true})
                service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       ;; Service options
@@ -2779,10 +2798,15 @@
         (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
                service-action service-id service-name service-ports service-bootstrap service-bootstrap-file v service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
-      (and (= mode :service) (= (first args) "-f"))
+      (and (= mode :service) (#{"-f" "--file"} (first args)))
       (let [v (require-arg args)]
         (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type (conj service-input-files v) service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type (conj service-input-files {:path v :preserve-path false}) service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
+      (and (= mode :service) (#{"-F" "--file-path"} (first args)))
+      (let [v (require-arg args)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type (conj service-input-files {:path v :preserve-path true}) service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "env") (>= (count args) 2))
       (let [env-action (second args)
@@ -2812,6 +2836,18 @@
             [k val] (str/split v #"=" 2)]
         (recur (rest (rest args)) file (conj env-vars [k val]) artifacts out-dir network vcpu
                session-action session-id session-shell session-input-files service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
+      (#{"-f" "--file"} (first args))
+      (let [v (require-arg args)]
+        (swap! execute-input-files conj {:path v :preserve-path false})
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
+      (#{"-F" "--file-path"} (first args))
+      (let [v (require-arg args)]
+        (swap! execute-input-files conj {:path v :preserve-path true})
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (#{"-a" "--artifacts"} (first args))
       (recur (rest args) file env-vars true out-dir network vcpu session-action session-id session-shell session-input-files
@@ -2855,7 +2891,7 @@
         (binding [*out* *err*]
           (println (str red "Unknown option: " (first args) reset))
           (println "Usage: un.clj session [options]")
-          (println "Options: --list, --kill ID, --freeze ID, --unfreeze ID, --boost ID [--vcpu/-v N], --unboost ID, --shell SHELL, -s SHELL, --tmux, --screen, -f FILE, -n NETWORK, -v/--vcpu VCPU"))
+          (println "Options: --list, --kill ID, --freeze ID, --unfreeze ID, --boost ID [--vcpu/-v N], --unboost ID, --shell SHELL, -s SHELL, --tmux, --screen, -f/--file FILE, -F/--file-path FILE, -n NETWORK, -v/--vcpu VCPU"))
         (System/exit 1))
 
       :else

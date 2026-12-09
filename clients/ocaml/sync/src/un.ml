@@ -123,7 +123,8 @@ let reset = "\x1b[0m"
 (** Execution options for API calls *)
 type exec_options = {
   env: (string * string) list;       (** Environment variables *)
-  input_files: string list;          (** Input file paths *)
+  input_files: string list;          (** Input file paths (basename) *)
+  input_file_paths: string list;     (** Input file paths (preserve relative path) *)
   network_mode: string;              (** "zerotrust" or "semitrusted" *)
   ttl: int;                          (** Execution timeout in seconds *)
   vcpu: int;                         (** vCPU count (1-8) *)
@@ -134,6 +135,7 @@ type exec_options = {
 let default_exec_options = {
   env = [];
   input_files = [];
+  input_file_paths = [];
   network_mode = "zerotrust";
   ttl = default_ttl;
   vcpu = 1;
@@ -253,16 +255,20 @@ let escape_json s =
   ) s;
   Buffer.contents buf
 
-(** Build input_files JSON from list of filenames *)
-let build_input_files_json files =
+(** Build input_files JSON from list of (filepath, preserve_path) pairs *)
+let build_input_files_json_specs files =
   if files = [] then ""
   else
-    let entries = List.map (fun f ->
-      let basename = Filename.basename f in
+    let entries = List.map (fun (f, preserve_path) ->
+      let name = if preserve_path then f else Filename.basename f in
       let content = base64_encode_file f in
-      Printf.sprintf "{\"filename\":\"%s\",\"content\":\"%s\"}" (escape_json basename) content
+      Printf.sprintf "{\"filename\":\"%s\",\"content\":\"%s\"}" (escape_json name) content
     ) files in
     ",\"input_files\":[" ^ (String.concat "," entries) ^ "]"
+
+(** Build input_files JSON from list of filenames *)
+let build_input_files_json ?(preserve_path=false) files =
+  build_input_files_json_specs (List.map (fun f -> (f, preserve_path)) files)
 
 (** Percent-encode a string for use in a URL path segment or query value
     (RFC 3986 unreserved characters pass through unchanged) *)
@@ -1240,7 +1246,8 @@ let execute ?public_key ?secret_key ?(opts=default_exec_options) ?os language co
     else ",\"env\":{" ^ (String.concat "," (List.map (fun (k, v) ->
       Printf.sprintf "\"%s\":\"%s\"" (escape_json k) (escape_json v)) opts.env)) ^ "}"
   in
-  let input_files_json = build_input_files_json opts.input_files in
+  let input_files_json = build_input_files_json_specs
+    (List.map (fun f -> (f, false)) opts.input_files @ List.map (fun f -> (f, true)) opts.input_file_paths) in
   let artifacts_json = if opts.return_artifacts then ",\"return_artifact\":true" else "" in
   let network_json = Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json opts.network_mode) in
   let vcpu_json = Printf.sprintf ",\"vcpu\":%d" opts.vcpu in
@@ -1290,7 +1297,8 @@ let execute_async ?public_key ?secret_key ?(opts=default_exec_options) ?os langu
     else ",\"env\":{" ^ (String.concat "," (List.map (fun (k, v) ->
       Printf.sprintf "\"%s\":\"%s\"" (escape_json k) (escape_json v)) opts.env)) ^ "}"
   in
-  let input_files_json = build_input_files_json opts.input_files in
+  let input_files_json = build_input_files_json_specs
+    (List.map (fun f -> (f, false)) opts.input_files @ List.map (fun f -> (f, true)) opts.input_file_paths) in
   let artifacts_json = if opts.return_artifacts then ",\"return_artifact\":true" else "" in
   let network_json = Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json opts.network_mode) in
   let vcpu_json = Printf.sprintf ",\"vcpu\":%d" opts.vcpu in
@@ -2461,7 +2469,7 @@ let save_artifacts response out_dir =
   end
 
 (* Execute command *)
-let execute_command file env_vars artifacts out_dir network vcpu =
+let execute_command file env_vars input_files artifacts out_dir network vcpu =
   let api_key = get_api_key () in
   let ext = get_extension file in
   let language = match file_to_lang file with
@@ -2475,13 +2483,14 @@ let execute_command file env_vars artifacts out_dir network vcpu =
     else ",\"env\":{" ^ (String.concat "," (List.map (fun (k, v) ->
       Printf.sprintf "\"%s\":\"%s\"" (escape_json k) (escape_json v)) env_vars)) ^ "}"
   in
+  let input_files_json = build_input_files_json_specs input_files in
   (* -o DIR implies -a: an output directory only makes sense with artifacts *)
   let artifacts = artifacts || out_dir <> None in
   let artifacts_json = if artifacts then ",\"return_artifact\":true" else "" in
   let network_json = match network with Some n -> Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json n) | None -> "" in
   let vcpu_json = match vcpu with Some v -> Printf.sprintf ",\"vcpu\":%d" v | None -> "" in
-  let json = Printf.sprintf "{\"language\":\"%s\",\"code\":\"%s\"%s%s%s%s%s}"
-    (escape_json language) (escape_json code) env_json artifacts_json network_json vcpu_json (os_json !cli_os) in
+  let json = Printf.sprintf "{\"language\":\"%s\",\"code\":\"%s\"%s%s%s%s%s%s}"
+    (escape_json language) (escape_json code) env_json input_files_json artifacts_json network_json vcpu_json (os_json !cli_os) in
 
   let (public_key, secret_key) = get_api_keys () in
   let auth_headers = build_auth_headers public_key secret_key "POST" "/execute" json in
@@ -2918,7 +2927,7 @@ let session_command ?(multiplexer=None) action shell network vcpu input_files =
       | Some m when String.length m > 0 -> Printf.sprintf ",\"multiplexer\":\"%s\"" (escape_json m)
       | _ -> ""
     in
-    let input_files_json = build_input_files_json input_files in
+    let input_files_json = build_input_files_json_specs input_files in
     let json = Printf.sprintf "{\"shell\":\"%s\"%s%s%s%s%s}" (escape_json sh) network_json vcpu_json multiplexer_json input_files_json (os_json !cli_os) in
     let response = curl_post api_key "/sessions" json in
     Printf.printf "%sSession created (WebSocket required)%s\n" yellow reset;
@@ -3042,7 +3051,7 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
            Printf.sprintf "\"bootstrap_content\":\"%s\"" (escape_json content) :: parts
          | None -> parts
        in
-       let input_files_json = build_input_files_json input_files in
+       let input_files_json = build_input_files_json_specs input_files in
        let parts =
          if String.length input_files_json > 1 then
            String.sub input_files_json 1 (String.length input_files_json - 1) :: parts
@@ -3148,7 +3157,7 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
        let network_json = match network with Some net -> Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json net) | None -> "" in
        let vcpu_json = match vcpu with Some v -> Printf.sprintf ",\"vcpu\":%d" v | None -> "" in
        let unfreeze_on_demand_json = if unfreeze_on_demand then ",\"unfreeze_on_demand\":true" else "" in
-       let input_files_json = build_input_files_json input_files in
+       let input_files_json = build_input_files_json_specs input_files in
        let domains_json = match !cli_service_domains with
          | Some d ->
            let ds = List.filter (fun x -> x <> "")
@@ -3179,16 +3188,29 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
        exit 1)
   | _ -> ()
 
-(* Parse -f flags from argument list *)
+(* Parse -f/--file and -F/--file-path flags from argument list *)
 let rec parse_input_files acc = function
   | [] -> List.rev acc
-  | "-f" :: file :: rest ->
+  | ("-f" | "--file") :: file :: rest ->
     if Sys.file_exists file then
-      parse_input_files (file :: acc) rest
+      parse_input_files ((file, false) :: acc) rest
     else begin
       Printf.fprintf stderr "Error: File not found: %s\n" file;
       exit 1
     end
+  | (("-f" | "--file") as flag) :: [] ->
+    Printf.fprintf stderr "Error: %s requires a value\n" flag;
+    exit 1
+  | ("-F" | "--file-path") :: file :: rest ->
+    if Sys.file_exists file then
+      parse_input_files ((file, true) :: acc) rest
+    else begin
+      Printf.fprintf stderr "Error: File not found: %s\n" file;
+      exit 1
+    end
+  | (("-F" | "--file-path") as flag) :: [] ->
+    Printf.fprintf stderr "Error: %s requires a value\n" flag;
+    exit 1
   | _ :: rest -> parse_input_files acc rest
 
 (* ============================================================================
@@ -3964,7 +3986,7 @@ let main () =
       | ("-v" | "--vcpu") :: [] ->
         Printf.fprintf stderr "Error: --vcpu requires a value (1-8)\n";
         exit 1
-      | "-f" :: _ :: rest -> parse_session action shell network vcpu multiplexer rest (* skip -f, already parsed *)
+      | ("-f" | "--file" | "-F" | "--file-path") :: _ :: rest -> parse_session action shell network vcpu multiplexer rest (* skip file flags, already parsed *)
       | arg :: rest ->
         if String.length arg > 0 && arg.[0] = '-' then begin
           Printf.fprintf stderr "Unknown option: %s\n" arg;
@@ -4046,34 +4068,54 @@ let main () =
       | "--unfreeze-on-demand" :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu true env_file rest
       | "--set-unfreeze-on-demand" :: id :: enabled :: rest -> parse_service "set_unfreeze_on_demand" (Some id) (Some enabled) bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | ("-e" | "--env") :: _ :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest (* skip -e/--env, already parsed *)
-      | "-f" :: _ :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest (* skip -f, already parsed *)
+      | ("-f" | "--file" | "-F" | "--file-path") :: _ :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest (* skip file flags, already parsed *)
       | _ :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
     in
     parse_service "create" None None None None None None None false None rest
   | args ->
-    let rec parse_execute file env_vars artifacts out_dir network vcpu = function
-      | [] -> execute_command file env_vars artifacts out_dir network vcpu
+    let rec parse_execute file env_vars input_files artifacts out_dir network vcpu = function
+      | [] -> execute_command file env_vars (List.rev input_files) artifacts out_dir network vcpu
       | ("-e" | "--env") :: kv :: rest ->
         (try
           let eq_pos = String.index kv '=' in
           let k = String.sub kv 0 eq_pos in
           let v = String.sub kv (eq_pos + 1) (String.length kv - eq_pos - 1) in
-          parse_execute file ((k, v) :: env_vars) artifacts out_dir network vcpu rest
-        with Not_found -> parse_execute file env_vars artifacts out_dir network vcpu rest)
-      | ("-a" | "--artifacts") :: rest -> parse_execute file env_vars true out_dir network vcpu rest
-      | ("-o" | "--output") :: dir :: rest -> parse_execute file env_vars true (Some dir) network vcpu rest
-      | ("-n" | "--network") :: net :: rest -> parse_execute file env_vars artifacts out_dir (Some net) vcpu rest
-      | ("-v" | "--vcpu") :: v :: rest -> parse_execute file env_vars artifacts out_dir network (Some (parse_vcpu_cli v)) rest
+          parse_execute file ((k, v) :: env_vars) input_files artifacts out_dir network vcpu rest
+        with Not_found -> parse_execute file env_vars input_files artifacts out_dir network vcpu rest)
+      | ("-f" | "--file") :: f :: rest ->
+        if Sys.file_exists f then
+          parse_execute file env_vars ((f, false) :: input_files) artifacts out_dir network vcpu rest
+        else begin
+          Printf.fprintf stderr "Error: File not found: %s\n" f;
+          exit 1
+        end
+      | (("-f" | "--file") as flag) :: [] ->
+        Printf.fprintf stderr "Error: %s requires a value\n" flag;
+        exit 1
+      | ("-F" | "--file-path") :: f :: rest ->
+        if Sys.file_exists f then
+          parse_execute file env_vars ((f, true) :: input_files) artifacts out_dir network vcpu rest
+        else begin
+          Printf.fprintf stderr "Error: File not found: %s\n" f;
+          exit 1
+        end
+      | (("-F" | "--file-path") as flag) :: [] ->
+        Printf.fprintf stderr "Error: %s requires a value\n" flag;
+        exit 1
+      | ("-a" | "--artifacts") :: rest -> parse_execute file env_vars input_files true out_dir network vcpu rest
+      | ("-o" | "--output") :: dir :: rest -> parse_execute file env_vars input_files true (Some dir) network vcpu rest
+      | ("-n" | "--network") :: net :: rest -> parse_execute file env_vars input_files artifacts out_dir (Some net) vcpu rest
+      | ("-v" | "--vcpu") :: v :: rest -> parse_execute file env_vars input_files artifacts out_dir network (Some (parse_vcpu_cli v)) rest
       | ("-v" | "--vcpu") :: [] ->
         Printf.fprintf stderr "Error: --vcpu requires a value (1-8)\n";
         exit 1
       | arg :: rest ->
         if file = "" && String.length arg > 0 && String.get arg 0 <> '-' then
-          parse_execute arg env_vars artifacts out_dir network vcpu rest
+          parse_execute arg env_vars input_files artifacts out_dir network vcpu rest
         else
-          parse_execute file env_vars artifacts out_dir network vcpu rest
+          parse_execute file env_vars input_files artifacts out_dir network vcpu rest
     in
-    parse_execute "" [] false None None None args
+    parse_execute "" [] [] false None None None args
 
 (* CLI entry: 402 / 429 print a clean message (+ top-up link / retry hint) *)
 let () =

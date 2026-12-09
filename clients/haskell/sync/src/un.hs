@@ -253,7 +253,7 @@ data LanguagesOpts = LanguagesOpts
 data ExecuteOpts = ExecuteOpts
   { exFile :: String
   , exEnv :: [(String, String)]
-  , exFiles :: [String]
+  , exFiles :: [(String, Bool)]
   , exArtifacts :: Bool
   , exOutDir :: Maybe String
   , exNetwork :: Maybe String
@@ -265,7 +265,7 @@ data SessionOpts = SessionOpts
   , sessShell :: Maybe String
   , sessNetwork :: Maybe String
   , sessVcpu :: Maybe Int
-  , sessFiles :: [String]
+  , sessFiles :: [(String, Bool)]
   , sessSnapshotName :: Maybe String
   , sessSnapshotFrom :: Maybe String
   , sessHot :: Bool
@@ -286,7 +286,7 @@ data ServiceOpts = ServiceOpts
   , svcBootstrapFile :: Maybe String
   , svcNetwork :: Maybe String
   , svcVcpu :: Maybe Int
-  , svcFiles :: [String]
+  , svcFiles :: [(String, Bool)]
   , svcSnapshotName :: Maybe String
   , svcSnapshotFrom :: Maybe String
   , svcHot :: Bool
@@ -465,7 +465,14 @@ parseSession args = case parseSessionArgs args defaultSessionOpts of
       [(n, "")] | n >= 1 && n <= 8 -> parseSessionArgs rest opts { sessVcpu = Just n }
       _ -> Left $ "Error: --vcpu requires an integer 1-8, got: " ++ v
     parseSessionArgs ("--vcpu":[]) _ = Left "Error: --vcpu requires an integer 1-8"
-    parseSessionArgs ("-f":f:rest) opts = parseSessionArgs rest opts { sessFiles = sessFiles opts ++ [f] }
+    parseSessionArgs ("-f":f:rest) opts = parseSessionArgs rest opts { sessFiles = sessFiles opts ++ [(f, False)] }
+    parseSessionArgs ("-f":[]) _ = Left "Error: -f requires a file path"
+    parseSessionArgs ("--file":f:rest) opts = parseSessionArgs rest opts { sessFiles = sessFiles opts ++ [(f, False)] }
+    parseSessionArgs ("--file":[]) _ = Left "Error: --file requires a file path"
+    parseSessionArgs ("-F":f:rest) opts = parseSessionArgs rest opts { sessFiles = sessFiles opts ++ [(f, True)] }
+    parseSessionArgs ("-F":[]) _ = Left "Error: -F requires a file path"
+    parseSessionArgs ("--file-path":f:rest) opts = parseSessionArgs rest opts { sessFiles = sessFiles opts ++ [(f, True)] }
+    parseSessionArgs ("--file-path":[]) _ = Left "Error: --file-path requires a file path"
     parseSessionArgs (_:rest) opts = parseSessionArgs rest opts
 
 parseService :: [String] -> IO ServiceOpts
@@ -525,7 +532,14 @@ parseService args = case parseServiceArgs args defaultServiceOpts of
       [(n, "")] | n >= 1 && n <= 8 -> parseServiceArgs rest opts { svcVcpu = Just n }
       _ -> Left $ "Error: --vcpu requires an integer 1-8, got: " ++ v
     parseServiceArgs ("--vcpu":[]) _ = Left "Error: --vcpu requires an integer 1-8"
-    parseServiceArgs ("-f":f:rest) opts = parseServiceArgs rest opts { svcFiles = svcFiles opts ++ [f] }
+    parseServiceArgs ("-f":f:rest) opts = parseServiceArgs rest opts { svcFiles = svcFiles opts ++ [(f, False)] }
+    parseServiceArgs ("-f":[]) _ = Left "Error: -f requires a file path"
+    parseServiceArgs ("--file":f:rest) opts = parseServiceArgs rest opts { svcFiles = svcFiles opts ++ [(f, False)] }
+    parseServiceArgs ("--file":[]) _ = Left "Error: --file requires a file path"
+    parseServiceArgs ("-F":f:rest) opts = parseServiceArgs rest opts { svcFiles = svcFiles opts ++ [(f, True)] }
+    parseServiceArgs ("-F":[]) _ = Left "Error: -F requires a file path"
+    parseServiceArgs ("--file-path":f:rest) opts = parseServiceArgs rest opts { svcFiles = svcFiles opts ++ [(f, True)] }
+    parseServiceArgs ("--file-path":[]) _ = Left "Error: --file-path requires a file path"
     parseServiceArgs ("-e":kv:rest) opts =
       let (k, v) = span (/= '=') kv
       in parseServiceArgs rest opts { svcEnvs = svcEnvs opts ++ [(k, drop 1 v)] }
@@ -545,14 +559,15 @@ parseExecute args =
       exitWith (ExitFailure code)
   where
     defaultExecOpts = ExecuteOpts "" [] [] False Nothing Nothing Nothing
-    valueFlags = ["-e", "--env", "-f", "-o", "--output", "-n", "--network", "-v", "--vcpu"]
+    valueFlags = ["-e", "--env", "-f", "--file", "-F", "--file-path", "-o", "--output", "-n", "--network", "-v", "--vcpu"]
     parseExecArgs :: [String] -> ExecuteOpts -> Either (Int, String) (Maybe ExecuteOpts)
     parseExecArgs [] opts = Right (if null (exFile opts) then Nothing else Just opts)
     parseExecArgs [flag] _
       | flag `elem` valueFlags = Left (2, "Error: " ++ flag ++ " requires a value")
     parseExecArgs (flag:val:rest) opts
       | flag == "-e" || flag == "--env" = parseExecArgs rest opts { exEnv = parseEnv val : exEnv opts }
-      | flag == "-f" = parseExecArgs rest opts { exFiles = val : exFiles opts }
+      | flag == "-f" || flag == "--file" = parseExecArgs rest opts { exFiles = exFiles opts ++ [(val, False)] }
+      | flag == "-F" || flag == "--file-path" = parseExecArgs rest opts { exFiles = exFiles opts ++ [(val, True)] }
       | flag == "-o" || flag == "--output" = parseExecArgs rest opts { exOutDir = Just val }
       | flag == "-n" || flag == "--network" = parseExecArgs rest opts { exNetwork = Just val }
       | flag == "-v" || flag == "--vcpu" = case reads val :: [(Int, String)] of
@@ -1521,12 +1536,7 @@ executeCommand opts = do
   filesJSON <- if null (exFiles opts)
     then return ""
     else do
-      fileEntries <- mapM (\f -> do
-        content <- BS.readFile f
-        let b64 = BSC.unpack $ B64.encode content
-        let fname = takeFileName f
-        return $ "{\"filename\":\"" ++ escapeJSON fname ++ "\",\"content\":\"" ++ b64 ++ "\"}"
-        ) (exFiles opts)
+      fileEntries <- mapM encodeInputFileEntry (exFiles opts)
       return $ ",\"input_files\":[" ++ intercalate "," fileEntries ++ "]"
 
   -- -a requests artifacts; -o DIR implies -a
@@ -1739,12 +1749,7 @@ sessionCommand opts = do
       filesJSON <- if null (sessFiles opts)
         then return ""
         else do
-          fileEntries <- mapM (\f -> do
-            content <- BS.readFile f
-            let b64 = BSC.unpack $ B64.encode content
-            let fname = takeFileName f
-            return $ "{\"filename\":\"" ++ escapeJSON fname ++ "\",\"content\":\"" ++ b64 ++ "\"}"
-            ) (sessFiles opts)
+          fileEntries <- mapM encodeInputFileEntry (sessFiles opts)
           return $ ",\"input_files\":[" ++ intercalate "," fileEntries ++ "]"
       osJSON <- cliOsJson
       let json = "{\"shell\":\"" ++ escapeJSON shell ++ "\"" ++ networkJSON ++ vcpuJSON ++ multiplexerJSON ++ filesJSON ++ osJSON ++ "}"
@@ -1903,12 +1908,7 @@ serviceCommand opts = do
       filesPart <- if null (svcFiles opts)
         then return Nothing
         else do
-          fileEntries <- mapM (\f -> do
-            content <- BS.readFile f
-            let b64 = BSC.unpack $ B64.encode content
-            let fname = takeFileName f
-            return $ "{\"filename\":\"" ++ escapeJSON fname ++ "\",\"content\":\"" ++ b64 ++ "\"}"
-            ) (svcFiles opts)
+          fileEntries <- mapM encodeInputFileEntry (svcFiles opts)
           return $ Just ("\"input_files\":[" ++ intercalate "," fileEntries ++ "]")
       let parts = catMaybes [bootstrapPart, bootstrapContentPart, filesPart]
       let json = "{" ++ intercalate "," parts ++ "}"
@@ -1999,12 +1999,7 @@ serviceCommand opts = do
           filesJSON <- if null (svcFiles opts)
             then return ""
             else do
-              fileEntries <- mapM (\f -> do
-                content <- BS.readFile f
-                let b64 = BSC.unpack $ B64.encode content
-                let fname = takeFileName f
-                return $ "{\"filename\":\"" ++ escapeJSON fname ++ "\",\"content\":\"" ++ b64 ++ "\"}"
-                ) (svcFiles opts)
+              fileEntries <- mapM encodeInputFileEntry (svcFiles opts)
               return $ ",\"input_files\":[" ++ intercalate "," fileEntries ++ "]"
           osJSON <- cliOsJson
           let json = "{\"name\":\"" ++ escapeJSON name ++ "\"" ++ portsJSON ++ typeJSON ++ bootstrapJSON ++ bootstrapContentJSON ++ networkJSON ++ vcpuJSON ++ domainsJSON ++ filesJSON ++ osJSON ++ "}"
@@ -2023,6 +2018,13 @@ serviceCommand opts = do
                     then putStrLn $ green ++ "Vault configured with environment variables" ++ reset
                     else hPutStrLn stderr $ yellow ++ "Warning: Failed to set vault" ++ reset
               Nothing -> return ()
+
+encodeInputFileEntry :: (String, Bool) -> IO String
+encodeInputFileEntry (f, preservePath) = do
+  content <- BS.readFile f
+  let b64 = BSC.unpack $ B64.encode content
+  let fname = if preservePath then f else takeFileName f
+  return $ "{\"filename\":\"" ++ escapeJSON fname ++ "\",\"content\":\"" ++ b64 ++ "\"}"
 
 -- | Poll GET /jobs/:id (1s delay growing to 5s) until our job reaches a
 -- terminal status. Gives up loudly (Left) after ~10 minutes; never reports

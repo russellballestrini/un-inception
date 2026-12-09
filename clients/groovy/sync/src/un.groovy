@@ -973,9 +973,9 @@ def execute(String language, String code, Map options = [:]) {
 
     if (options.inputFiles) {
         payload.input_files = options.inputFiles.collect { f ->
-            if (f.contentBase64 || f.content_base64) {
-                return [filename: f.filename, content: f.contentBase64 ?: f.content_base64]
-            } else if (f.content) {
+            if ((f.containsKey('contentBase64') && f.contentBase64 != null) || (f.containsKey('content_base64') && f.content_base64 != null)) {
+                return [filename: f.filename, content: (f.containsKey('contentBase64') && f.contentBase64 != null) ? f.contentBase64 : f.content_base64]
+            } else if (f.containsKey('content') && f.content != null) {
                 return [filename: f.filename, content: f.content.bytes.encodeBase64().toString()]
             }
             return f
@@ -1027,9 +1027,9 @@ def executeAsync(String language, String code, Map options = [:]) {
     if (options.env) payload.env = options.env
     if (options.inputFiles) {
         payload.input_files = options.inputFiles.collect { f ->
-            if (f.contentBase64 || f.content_base64) {
-                return [filename: f.filename, content: f.contentBase64 ?: f.content_base64]
-            } else if (f.content) {
+            if ((f.containsKey('contentBase64') && f.contentBase64 != null) || (f.containsKey('content_base64') && f.content_base64 != null)) {
+                return [filename: f.filename, content: (f.containsKey('contentBase64') && f.contentBase64 != null) ? f.contentBase64 : f.content_base64]
+            } else if (f.containsKey('content') && f.content != null) {
                 return [filename: f.filename, content: f.content.bytes.encodeBase64().toString()]
             }
             return f
@@ -2458,6 +2458,7 @@ class Args {
     Boolean vcpuSpecified = false
     List<String> env = []
     List<String> files = []
+    List<String> filePaths = []
     Boolean artifacts = false
     String outputDir = null
     Boolean sessionList = false
@@ -2653,15 +2654,8 @@ def cmdExecute(args) {
         if (envMap) options.env = envMap
     }
 
-    if (args.files) {
-        options.inputFiles = args.files.collect { filepath ->
-            def f = new File(filepath)
-            if (!f.exists()) {
-                System.err.println("${RED}Error: Input file not found: ${filepath}${RESET}")
-                System.exit(1)
-            }
-            return [filename: f.name, contentBase64: f.bytes.encodeBase64().toString()]
-        }
+    if (args.files || args.filePaths) {
+        options.inputFiles = buildInputFiles(args.files, args.filePaths, true)
     }
 
     // -o/--output/--output-dir imply -a
@@ -2795,15 +2789,8 @@ def cmdSession(args) {
     if (args.sessionTmux) payload.multiplexer = 'tmux'
     else if (args.sessionScreen) payload.multiplexer = 'screen'
 
-    if (args.files) {
-        payload.input_files = args.files.collect { filepath ->
-            def f = new File(filepath)
-            if (!f.exists()) {
-                System.err.println("${RED}Error: Input file not found: ${filepath}${RESET}")
-                System.exit(1)
-            }
-            return [filename: f.name, content: f.bytes.encodeBase64().toString()]
-        }
+    if (args.files || args.filePaths) {
+        payload.input_files = buildInputFiles(args.files, args.filePaths)
     }
 
     println("${YELLOW}Creating session...${RESET}")
@@ -3457,15 +3444,8 @@ def cmdService(args) {
                 System.exit(1)
             }
         }
-        if (args.files) {
-            payload.input_files = args.files.collect { filepath ->
-                def f = new File(filepath)
-                if (!f.exists()) {
-                    System.err.println("${RED}Error: Input file not found: ${filepath}${RESET}")
-                    System.exit(1)
-                }
-                return [filename: f.name, content: f.bytes.encodeBase64().toString()]
-            }
+        if (args.files || args.filePaths) {
+            payload.input_files = buildInputFiles(args.files, args.filePaths)
         }
         apiRequest("/services/${pathId(args.serviceRedeploy, 'service ID')}/redeploy", 'POST', payload, publicKey, secretKey)
         println("${GREEN}Service redeploying: ${args.serviceRedeploy}${RESET}")
@@ -3556,15 +3536,8 @@ def cmdService(args) {
         if (args.vcpu > 0) payload.vcpu = args.vcpu
         if (args.targetOs) payload.os = args.targetOs
 
-        if (args.files) {
-            payload.input_files = args.files.collect { filepath ->
-                def f = new File(filepath)
-                if (!f.exists()) {
-                    System.err.println("${RED}Error: Input file not found: ${filepath}${RESET}")
-                    System.exit(1)
-                }
-                return [filename: f.name, content: f.bytes.encodeBase64().toString()]
-            }
+        if (args.files || args.filePaths) {
+            payload.input_files = buildInputFiles(args.files, args.filePaths)
         }
 
         def output = apiRequest('/services', 'POST', payload, publicKey, secretKey)
@@ -3601,6 +3574,32 @@ def parseOsFlag(value) {
         System.err.println("${RED}Error: invalid --os '${value}' (expected linux or freebsd)${RESET}")
         System.exit(2)
     }
+}
+
+def buildInputFiles(List<String> files, List<String> filePaths, boolean useContentBase64 = false) {
+    def result = []
+    def contentKey = useContentBase64 ? 'contentBase64' : 'content'
+    files.each { filepath ->
+        def f = new File(filepath)
+        if (!f.exists()) {
+            System.err.println("${RED}Error: Input file not found: ${filepath}${RESET}")
+            System.exit(1)
+        }
+        def entry = [filename: f.name]
+        entry[contentKey] = f.bytes.encodeBase64().toString()
+        result << entry
+    }
+    filePaths.each { filepath ->
+        def f = new File(filepath)
+        if (!f.exists()) {
+            System.err.println("${RED}Error: Input file not found: ${filepath}${RESET}")
+            System.exit(1)
+        }
+        def entry = [filename: filepath]
+        entry[contentKey] = f.bytes.encodeBase64().toString()
+        result << entry
+    }
+    return result
 }
 
 def parseArgs(argv) {
@@ -3695,8 +3694,13 @@ def parseArgs(argv) {
                 args.svcEnvFile = requireArg(curFlag)
                 break
             case '-f':
+            case '--file':
             case '--files':
                 args.files << requireArg(curFlag)
+                break
+            case '-F':
+            case '--file-path':
+                args.filePaths << requireArg(curFlag)
                 break
             case '-a':
             case '--artifacts':
@@ -3963,7 +3967,8 @@ Usage: groovy un.groovy [options] <source_file>
 Execute options:
   -s LANG             Execute inline code with specified language
   -e KEY=VALUE        Set environment variable
-  -f FILE             Add input file
+  -f, --file FILE     Add input file
+  -F, --file-path FILE  Add input file with path preserved
   -a                  Return artifacts
   -o, --output DIR    Output directory for artifacts (implies -a)
   -n MODE             Network mode (zerotrust/semitrusted)

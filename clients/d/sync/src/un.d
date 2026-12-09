@@ -200,14 +200,19 @@ string readAndBase64(string filepath) {
     }
 }
 
-string buildInputFilesJson(string[] files) {
-    if (files.length == 0) return "";
+string buildInputFilesJson(string[] files, string[] filesPath = null) {
+    if (files.length == 0 && filesPath.length == 0) return "";
     string[] fileJsons;
     foreach (f; files) {
         string b64 = readAndBase64(f);
         if (b64.empty) continue;
         string basename = baseName(f);
         fileJsons ~= format(`{"filename":"%s","content":"%s"}`, escapeJson(basename), b64);
+    }
+    foreach (f; filesPath) {
+        string b64 = readAndBase64(f);
+        if (b64.empty) continue;
+        fileJsons ~= format(`{"filename":"%s","content":"%s"}`, escapeJson(f), b64);
     }
     if (fileJsons.length == 0) return "";
     import std.array : join;
@@ -1950,7 +1955,7 @@ int saveArtifacts(JSONValue root, string outDir) {
     return failures;
 }
 
-void cmdExecute(string sourceFile, string[] envs, bool artifacts, string outputDir, string network, int vcpu, string publicKey, string secretKey) {
+void cmdExecute(string sourceFile, string[] envs, bool artifacts, string outputDir, string network, int vcpu, string publicKey, string secretKey, string[] inputFiles = null, string[] inputFilesPath = null) {
     string lang = detectLanguage(sourceFile);
     if (lang.empty) {
         stderr.writefln("%sError: Cannot detect language%s", RED, RESET);
@@ -1976,6 +1981,7 @@ void cmdExecute(string sourceFile, string[] envs, bool artifacts, string outputD
     if (!network.empty) json ~= format(`,"network_mode":"%s"`, escapeJson(network));
     if (vcpu > 0) json ~= format(`,"vcpu":%d`, vcpu);
     json ~= osJsonField(g_targetOs);
+    json ~= buildInputFilesJson(inputFiles, inputFilesPath);
     json ~= "}";
 
     string authHeaders = buildAuthHeaders("POST", "/execute", json, publicKey, secretKey);
@@ -2015,7 +2021,7 @@ void cmdExecute(string sourceFile, string[] envs, bool artifacts, string outputD
     }
 }
 
-void cmdSession(bool list, string kill, string shell, string network, int vcpu, bool tmux, bool screen, string[] inputFiles, string publicKey, string secretKey, string snapshot = "", string snapshotName = "", bool hot = false) {
+void cmdSession(bool list, string kill, string shell, string network, int vcpu, bool tmux, bool screen, string[] inputFiles, string publicKey, string secretKey, string snapshot = "", string snapshotName = "", bool hot = false, string[] inputFilesPath = null) {
     if (list) {
         string authHeaders = buildAuthHeaders("GET", "/sessions", "", publicKey, secretKey);
         string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ "/sessions"), authHeaders);
@@ -2041,7 +2047,7 @@ void cmdSession(bool list, string kill, string shell, string network, int vcpu, 
     json ~= osJsonField(g_targetOs);
     if (tmux) json ~= `,"multiplexer":"tmux"`;
     if (screen) json ~= `,"multiplexer":"screen"`;
-    json ~= buildInputFilesJson(inputFiles);
+    json ~= buildInputFilesJson(inputFiles, inputFilesPath);
     json ~= "}";
 
     writefln("%sCreating session...%s", YELLOW, RESET);
@@ -2050,7 +2056,7 @@ void cmdSession(bool list, string kill, string shell, string network, int vcpu, 
     writeln(execCurl(cmd));
 }
 
-void cmdService(string name, string ports, string bootstrap, string bootstrapFile, string type, bool list, string info, string logs, string tail, string sleep, string wake, string destroy, string resize, int resizeVcpu, string execute, string command, string dumpBootstrap, string dumpFile, string unfreezeOnDemand, bool unfreezeOnDemandEnabled, bool createUnfreezeOnDemand, string network, int vcpu, string[] inputFiles, string[] svcEnvs, string svcEnvFile, string envAction, string envTarget, string publicKey, string secretKey, string domains = "", string snapshot = "", string snapshotName = "", bool hot = false, string redeploy = "", string lock = "", string unlock = "") {
+void cmdService(string name, string ports, string bootstrap, string bootstrapFile, string type, bool list, string info, string logs, string tail, string sleep, string wake, string destroy, string resize, int resizeVcpu, string execute, string command, string dumpBootstrap, string dumpFile, string unfreezeOnDemand, bool unfreezeOnDemandEnabled, bool createUnfreezeOnDemand, string network, int vcpu, string[] inputFiles, string[] svcEnvs, string svcEnvFile, string envAction, string envTarget, string publicKey, string secretKey, string domains = "", string snapshot = "", string snapshotName = "", bool hot = false, string redeploy = "", string lock = "", string unlock = "", string[] inputFilesPath = null) {
     // Handle env subcommand
     if (!envAction.empty) {
         cmdServiceEnv(envAction, envTarget, svcEnvs, svcEnvFile, publicKey, secretKey);
@@ -2164,7 +2170,7 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
                 exit(1);
             }
         }
-        string inputFilesJson = buildInputFilesJson(inputFiles);
+        string inputFilesJson = buildInputFilesJson(inputFiles, inputFilesPath);
         if (!inputFilesJson.empty) {
             fields ~= inputFilesJson[1 .. $];
         }
@@ -2294,7 +2300,7 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
         if (vcpu > 0) json ~= format(`,"vcpu":%d`, vcpu);
         json ~= osJsonField(g_targetOs);
         if (createUnfreezeOnDemand) json ~= `,"unfreeze_on_demand":true`;
-        json ~= buildInputFilesJson(inputFiles);
+        json ~= buildInputFilesJson(inputFiles, inputFilesPath);
         json ~= "}";
 
         writefln("%sCreating service...%s", YELLOW, RESET);
@@ -3155,6 +3161,7 @@ int main(string[] args) {
         bool vcpuSet = false;
         bool tmux = false, screen = false;
         string[] inputFiles;
+        string[] inputFilesPath;
 
         for (size_t i = 2; i < args.length; i++) {
             if (args[i] == "--list") list = true;
@@ -3210,7 +3217,20 @@ int main(string[] args) {
             }
             else if (args[i] == "--tmux") tmux = true;
             else if (args[i] == "--screen") screen = true;
-            else if (args[i] == "-f" && i+1 < args.length) inputFiles ~= args[++i];
+            else if (args[i] == "-f" || args[i] == "--file") {
+                if (i + 1 >= args.length) {
+                    stderr.writefln("%sError: %s requires a file path%s", RED, args[i], RESET);
+                    return 1;
+                }
+                inputFiles ~= args[++i];
+            }
+            else if (args[i] == "-F" || args[i] == "--file-path") {
+                if (i + 1 >= args.length) {
+                    stderr.writefln("%sError: %s requires a file path%s", RED, args[i], RESET);
+                    return 1;
+                }
+                inputFilesPath ~= args[++i];
+            }
             else if (args[i] == "-k" && i+1 < args.length) { string kv = args[++i]; if (secretKey.empty) publicKey = kv; }
             else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
         }
@@ -3233,7 +3253,7 @@ int main(string[] args) {
             return 0;
         }
 
-        cmdSession(list, kill, shell, network, vcpu, tmux, screen, inputFiles, publicKey, secretKey, snapshot, snapshotName, hot);
+        cmdSession(list, kill, shell, network, vcpu, tmux, screen, inputFiles, publicKey, secretKey, snapshot, snapshotName, hot, inputFilesPath);
         return 0;
     }
 
@@ -3246,6 +3266,7 @@ int main(string[] args) {
         int vcpu = 0;
         int resizeVcpu = 0;
         string[] inputFiles;
+        string[] inputFilesPath;
         string[] svcEnvs;
         string svcEnvFile;
         string envAction, envTarget;
@@ -3325,14 +3346,27 @@ int main(string[] args) {
                 vcpu = parseVcpuCli(args[i], args, i);
                 resizeVcpu = vcpu;
             }
-            else if (args[i] == "-f" && i+1 < args.length) inputFiles ~= args[++i];
+            else if (args[i] == "-f" || args[i] == "--file") {
+                if (i + 1 >= args.length) {
+                    stderr.writefln("%sError: %s requires a file path%s", RED, args[i], RESET);
+                    return 1;
+                }
+                inputFiles ~= args[++i];
+            }
+            else if (args[i] == "-F" || args[i] == "--file-path") {
+                if (i + 1 >= args.length) {
+                    stderr.writefln("%sError: %s requires a file path%s", RED, args[i], RESET);
+                    return 1;
+                }
+                inputFilesPath ~= args[++i];
+            }
             else if ((args[i] == "-e" || args[i] == "--env") && i+1 < args.length) svcEnvs ~= args[++i];
             else if (args[i] == "--env-file" && i+1 < args.length) svcEnvFile = args[++i];
             else if (args[i] == "-k" && i+1 < args.length) { string kv = args[++i]; if (secretKey.empty) publicKey = kv; }
             else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
         }
 
-        cmdService(name, ports, bootstrap, bootstrapFile, type, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, unfreezeOnDemand, unfreezeOnDemandEnabled, createUnfreezeOnDemand, network, vcpu, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains, snapshot, snapshotName, hot, redeploy, lock, unlock);
+        cmdService(name, ports, bootstrap, bootstrapFile, type, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, unfreezeOnDemand, unfreezeOnDemandEnabled, createUnfreezeOnDemand, network, vcpu, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains, snapshot, snapshotName, hot, redeploy, lock, unlock, inputFilesPath);
         return 0;
     }
 
@@ -3545,12 +3579,28 @@ int main(string[] args) {
 
     // Execute mode
     string[] envs;
+    string[] inputFiles;
+    string[] inputFilesPath;
     bool artifacts = false;
     string network, sourceFile, outputDir;
     int vcpu = 0;
 
     for (size_t i = 1; i < args.length; i++) {
         if ((args[i] == "-e" || args[i] == "--env") && i+1 < args.length) envs ~= args[++i];
+        else if (args[i] == "-f" || args[i] == "--file") {
+            if (i + 1 >= args.length) {
+                stderr.writefln("%sError: %s requires a file path%s", RED, args[i], RESET);
+                return 1;
+            }
+            inputFiles ~= args[++i];
+        }
+        else if (args[i] == "-F" || args[i] == "--file-path") {
+            if (i + 1 >= args.length) {
+                stderr.writefln("%sError: %s requires a file path%s", RED, args[i], RESET);
+                return 1;
+            }
+            inputFilesPath ~= args[++i];
+        }
         else if (args[i] == "-a" || args[i] == "--artifacts") artifacts = true;
         else if ((args[i] == "-o" || args[i] == "--output") && i+1 < args.length) { outputDir = args[++i]; artifacts = true; }
         else if ((args[i] == "-n" || args[i] == "--network") && i+1 < args.length) network = args[++i];
@@ -3569,6 +3619,6 @@ int main(string[] args) {
         return 1;
     }
 
-    cmdExecute(sourceFile, envs, artifacts, outputDir, network, vcpu, publicKey, secretKey);
+    cmdExecute(sourceFile, envs, artifacts, outputDir, network, vcpu, publicKey, secretKey, inputFiles, inputFilesPath);
     return 0;
 }

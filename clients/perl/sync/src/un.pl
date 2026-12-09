@@ -1368,7 +1368,10 @@ package main;
 sub build_input_files {
     my @files = @_;
     my @input_files;
-    foreach my $filepath (@files) {
+    foreach my $entry (@files) {
+        my ($filepath, $preserve_path) = ref($entry) eq 'HASH'
+            ? ($entry->{path}, $entry->{preserve_path})
+            : ($entry, 0);
         unless (-e $filepath) {
             print STDERR "${RED}Error: Input file not found: $filepath${RESET}\n";
             exit 1;
@@ -1377,7 +1380,7 @@ sub build_input_files {
         my $content = do { local $/; <$f> };
         close $f;
         push @input_files, {
-            filename => basename($filepath),
+            filename => ($preserve_path ? $filepath : basename($filepath)),
             content => encode_base64($content, '')
         };
     }
@@ -2420,7 +2423,8 @@ Global options:
 
 Execute options:
   -e KEY=VALUE      Environment variable (multiple allowed)
-  -f FILE           Input file (multiple allowed)
+  -f, --file FILE   Input file (basename, multiple allowed)
+  -F, --file-path FILE  Input file (preserve relative path, multiple allowed)
   -a                Return artifacts
   -o DIR            Output directory for artifacts
   -n MODE           Network mode (zerotrust|semitrusted)
@@ -2553,8 +2557,10 @@ sub main {
             $options{command} = $arg;
         } elsif ($arg eq '-e' || $arg eq '--env') {
             push @{$options{env}}, $require_arg->($arg);
-        } elsif ($arg eq '-f') {
-            push @{$options{files}}, $require_arg->($arg);
+        } elsif ($arg eq '-f' || $arg eq '--file') {
+            push @{$options{files}}, { path => $require_arg->($arg), preserve_path => 0 };
+        } elsif ($arg eq '-F' || $arg eq '--file-path') {
+            push @{$options{files}}, { path => $require_arg->($arg), preserve_path => 1 };
         } elsif ($arg eq '-a' || $arg eq '--artifacts') {
             $options{artifacts} = 1;
         } elsif ($arg eq '-o' || $arg eq '--output') {

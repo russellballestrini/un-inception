@@ -265,11 +265,31 @@ function printHttpError(status: number | undefined, body: string, retryAfterHead
   return true;
 }
 
+interface InputFileSpec {
+  filepath: string;
+  preservePath: boolean;
+}
+
+function encodeInputFiles(files: InputFileSpec[]): Array<{ filename: string; content: string }> {
+  return files.map(({ filepath, preservePath }) => {
+    try {
+      const content = fs.readFileSync(filepath);
+      return {
+        filename: preservePath ? filepath : path.basename(filepath),
+        content: content.toString('base64')
+      };
+    } catch (e) {
+      console.error(`${RED}Error: Input file not found: ${filepath}${RESET}`);
+      process.exit(1);
+    }
+  });
+}
+
 interface Args {
   command: string | null;
   sourceFile: string | null;
   env: string[];
-  files: string[];
+  files: InputFileSpec[];
   artifacts: boolean;
   outputDir: string | null;
   network: string | null;
@@ -337,6 +357,7 @@ interface Args {
   imageTransfer: string | null;
   unfreezeOnDemand: boolean | null;
   setUnfreezeOnDemand: string | null;
+  setUnfreezeOnDemandValue: boolean | null;
   showFreezePage: boolean | null;
   setShowFreezePage: string | null;
   redeploy: string | null;
@@ -1081,18 +1102,7 @@ async function cmdExecute(args: Args): Promise<void> {
   }
 
   if (args.files && args.files.length > 0) {
-    payload.input_files = args.files.map(filepath => {
-      try {
-        const content = fs.readFileSync(filepath);
-        return {
-          filename: path.basename(filepath),
-          content: content.toString('base64')
-        };
-      } catch (e) {
-        console.error(`${RED}Error: Input file not found: ${filepath}${RESET}`);
-        process.exit(1);
-      }
-    });
+    payload.input_files = encodeInputFiles(args.files);
   }
 
   // -a requests artifacts; -o DIR implies -a
@@ -1239,18 +1249,7 @@ async function cmdSession(args: Args): Promise<void> {
 
   // Add input files
   if (args.files && args.files.length > 0) {
-    payload.input_files = args.files.map(filepath => {
-      try {
-        const content = fs.readFileSync(filepath);
-        return {
-          filename: path.basename(filepath),
-          content: content.toString('base64')
-        };
-      } catch (e) {
-        console.error(`${RED}Error: Input file not found: ${filepath}${RESET}`);
-        process.exit(1);
-      }
-    });
+    payload.input_files = encodeInputFiles(args.files);
   }
 
   console.log(`${YELLOW}Creating session...${RESET}`);
@@ -1389,7 +1388,13 @@ async function cmdService(args: Args): Promise<void> {
   }
 
   if (args.setUnfreezeOnDemand) {
-    const enabled = args.unfreezeOnDemand === true;
+    const enabled = args.setUnfreezeOnDemandValue !== null
+      ? args.setUnfreezeOnDemandValue
+      : args.unfreezeOnDemand;
+    if (enabled === null) {
+      console.error(`${RED}Error: --set-unfreeze-on-demand requires true|false|1|0${RESET}`);
+      process.exit(1);
+    }
     const payload = { unfreeze_on_demand: enabled };
     await apiRequest(`/services/${validatePathSegment(args.setUnfreezeOnDemand)}`, "PATCH", payload, keys);
     console.log(`${GREEN}Unfreeze on demand ${enabled ? 'enabled' : 'disabled'} for service ${args.setUnfreezeOnDemand}${RESET}`);
@@ -1417,18 +1422,7 @@ async function cmdService(args: Args): Promise<void> {
       payload.bootstrap_content = fs.readFileSync(args.bootstrapFile, 'utf-8');
     }
     if (args.files && args.files.length > 0) {
-      payload.input_files = args.files.map(filepath => {
-        try {
-          const content = fs.readFileSync(filepath);
-          return {
-            filename: path.basename(filepath),
-            content: content.toString('base64')
-          };
-        } catch (e) {
-          console.error(`${RED}Error: Input file not found: ${filepath}${RESET}`);
-          process.exit(1);
-        }
-      });
+      payload.input_files = encodeInputFiles(args.files);
     }
     await apiRequest(`/services/${validatePathSegment(args.redeploy)}/redeploy`, "POST", payload, keys);
     console.log(`${GREEN}Service redeployed: ${args.redeploy}${RESET}`);
@@ -1499,18 +1493,7 @@ async function cmdService(args: Args): Promise<void> {
     }
     // Add input files
     if (args.files && args.files.length > 0) {
-      payload.input_files = args.files.map(filepath => {
-        try {
-          const content = fs.readFileSync(filepath);
-          return {
-            filename: path.basename(filepath),
-            content: content.toString('base64')
-          };
-        } catch (e) {
-          console.error(`${RED}Error: Input file not found: ${filepath}${RESET}`);
-          process.exit(1);
-        }
-      });
+      payload.input_files = encodeInputFiles(args.files);
     }
     if (args.network) payload.network_mode = args.network;
     if (args.vcpu) payload.vcpu = args.vcpu;
@@ -2693,6 +2676,7 @@ function parseArgs(argv: string[]): Args {
     imageTransfer: null,
     unfreezeOnDemand: null,
     setUnfreezeOnDemand: null,
+    setUnfreezeOnDemandValue: null,
     showFreezePage: null,
     setShowFreezePage: null,
     redeploy: null,
@@ -2735,8 +2719,11 @@ function parseArgs(argv: string[]): Args {
     } else if (arg === '-e' || arg === '--env') {
       args.env.push(requireArg(argv, i++, arg));
       i++;
-    } else if (arg === '-f') {
-      args.files.push(requireArg(argv, i++, arg));
+    } else if (arg === '-f' || arg === '--file') {
+      args.files.push({ filepath: requireArg(argv, i++, arg), preservePath: false });
+      i++;
+    } else if (arg === '-F' || arg === '--file-path') {
+      args.files.push({ filepath: requireArg(argv, i++, arg), preservePath: true });
       i++;
     } else if (arg === '-a' || arg === '--artifacts') {
       args.artifacts = true;
@@ -2960,6 +2947,18 @@ function parseArgs(argv: string[]): Args {
       i++;
     } else if (arg === '--set-unfreeze-on-demand') {
       args.setUnfreezeOnDemand = requireArg(argv, i++, arg);
+      if (i + 1 < argv.length && !argv[i + 1].startsWith('-')) {
+        const rawBool = argv[++i];
+        const lower = rawBool.toLowerCase();
+        if (lower === 'true' || lower === '1') {
+          args.setUnfreezeOnDemandValue = true;
+        } else if (lower === 'false' || lower === '0') {
+          args.setUnfreezeOnDemandValue = false;
+        } else {
+          console.error(`${RED}Error: --set-unfreeze-on-demand requires true|false|1|0 (got '${rawBool}')${RESET}`);
+          process.exit(1);
+        }
+      }
       i++;
     } else if (arg === '--show-freeze-page') {
       args.showFreezePage = true;
@@ -3069,7 +3068,8 @@ Commands:
 
 Execute options:
   -e KEY=VALUE      Environment variable (multiple allowed)
-  -f FILE          Input file (multiple allowed)
+  -f, --file FILE  Input file (basename, multiple allowed)
+  -F, --file-path FILE  Input file (preserve relative path, multiple allowed)
   -a               Return artifacts
   -o DIR           Output directory for artifacts
   -n MODE          Network mode (zerotrust|semitrusted)
@@ -3113,7 +3113,7 @@ Service options:
   --dump-bootstrap ID  Dump bootstrap script
   --dump-file FILE     File to save bootstrap (with --dump-bootstrap)
   --unfreeze-on-demand Enable unfreeze on demand (with --name or --set-unfreeze-on-demand)
-  --set-unfreeze-on-demand ID  Set unfreeze on demand for service
+  --set-unfreeze-on-demand ID true|false  Set unfreeze on demand for service
   --show-freeze-page Enable show freeze page (with --name or --set-show-freeze-page)
   --set-show-freeze-page ID  Set show freeze page for service
   --snapshot ID    Create snapshot of service (with --snapshot-name, --hot)

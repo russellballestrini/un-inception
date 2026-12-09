@@ -244,19 +244,9 @@ class Un
             }
         }
 
-        if (args.Files.Count > 0)
+        if (args.Files.Count > 0 || args.FilePaths.Count > 0)
         {
-            var inputFiles = new List<Dictionary<string, string>>();
-            foreach (var filepath in args.Files)
-            {
-                var content = File.ReadAllBytes(filepath);
-                inputFiles.Add(new Dictionary<string, string>
-                {
-                    ["filename"] = Path.GetFileName(filepath),
-                    ["content"] = Convert.ToBase64String(content)
-                });
-            }
-            payload["input_files"] = inputFiles;
+            payload["input_files"] = BuildInputFiles(args.Files, args.FilePaths);
         }
 
         if (args.Artifacts)
@@ -443,19 +433,9 @@ class Un
         {
             payload["multiplexer"] = "screen";
         }
-        if (args.Files.Count > 0)
+        if (args.Files.Count > 0 || args.FilePaths.Count > 0)
         {
-            var inputFiles = new List<Dictionary<string, string>>();
-            foreach (var filepath in args.Files)
-            {
-                var content = File.ReadAllBytes(filepath);
-                inputFiles.Add(new Dictionary<string, string>
-                {
-                    ["filename"] = Path.GetFileName(filepath),
-                    ["content"] = Convert.ToBase64String(content)
-                });
-            }
-            payload["input_files"] = inputFiles;
+            payload["input_files"] = BuildInputFiles(args.Files, args.FilePaths);
         }
 
         Console.WriteLine($"{YELLOW}Creating session...{RESET}");
@@ -1496,19 +1476,9 @@ class Un
                     Environment.Exit(1);
                 }
             }
-            if (args.Files.Count > 0)
+            if (args.Files.Count > 0 || args.FilePaths.Count > 0)
             {
-                var inputFiles = new List<Dictionary<string, string>>();
-                foreach (var filepath in args.Files)
-                {
-                    var content = File.ReadAllBytes(filepath);
-                    inputFiles.Add(new Dictionary<string, string>
-                    {
-                        ["filename"] = Path.GetFileName(filepath),
-                        ["content"] = Convert.ToBase64String(content)
-                    });
-                }
-                payload["input_files"] = inputFiles;
+                payload["input_files"] = BuildInputFiles(args.Files, args.FilePaths);
             }
             ApiRequest($"/services/{Un.Seg(args.ServiceRedeploy)}/redeploy", "POST", payload.Count > 0 ? payload : null, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Service redeployed: {args.ServiceRedeploy}{RESET}");
@@ -1650,19 +1620,9 @@ class Un
             {
                 payload["unfreeze_on_demand"] = true;
             }
-            if (args.Files.Count > 0)
+            if (args.Files.Count > 0 || args.FilePaths.Count > 0)
             {
-                var inputFiles = new List<Dictionary<string, string>>();
-                foreach (var filepath in args.Files)
-                {
-                    var content = File.ReadAllBytes(filepath);
-                    inputFiles.Add(new Dictionary<string, string>
-                    {
-                        ["filename"] = Path.GetFileName(filepath),
-                        ["content"] = Convert.ToBase64String(content)
-                    });
-                }
-                payload["input_files"] = inputFiles;
+                payload["input_files"] = BuildInputFiles(args.Files, args.FilePaths);
             }
 
             var result = ApiRequest("/services", "POST", payload, publicKey, secretKey);
@@ -2478,6 +2438,7 @@ class Un
         public bool VcpuSpecified = false;
         public List<string> Env = new List<string>();
         public List<string> Files = new List<string>();
+        public List<string> FilePaths = new List<string>();
         public bool Artifacts = false;
         public string OutputDir = null;
         public bool SessionList = false;
@@ -2555,6 +2516,30 @@ class Un
         public int Account = -1;
     }
 
+    static List<Dictionary<string, string>> BuildInputFiles(List<string> files, List<string> filePaths)
+    {
+        var inputFiles = new List<Dictionary<string, string>>();
+        foreach (var filepath in files)
+        {
+            var content = File.ReadAllBytes(filepath);
+            inputFiles.Add(new Dictionary<string, string>
+            {
+                ["filename"] = Path.GetFileName(filepath),
+                ["content"] = Convert.ToBase64String(content)
+            });
+        }
+        foreach (var filepath in filePaths)
+        {
+            var content = File.ReadAllBytes(filepath);
+            inputFiles.Add(new Dictionary<string, string>
+            {
+                ["filename"] = filepath,
+                ["content"] = Convert.ToBase64String(content)
+            });
+        }
+        return inputFiles;
+    }
+
     static string RequireArg(string[] args, ref int i, string flag)
     {
         if (i + 1 >= args.Length)
@@ -2612,6 +2597,7 @@ class Un
             else if (arg == "-e" || arg == "--env") result.Env.Add(RequireArg(args, ref i, arg));
             else if (arg == "--env-file") result.EnvFile = RequireArg(args, ref i, arg);
             else if (arg == "-f" || arg == "--file" || arg == "--files") result.Files.Add(RequireArg(args, ref i, arg));
+            else if (arg == "-F" || arg == "--file-path") result.FilePaths.Add(RequireArg(args, ref i, arg));
             else if (arg == "-a" || arg == "--artifacts") result.Artifacts = true;
             else if (arg == "-o" || arg == "--output" || arg == "--output-dir")
             {
@@ -3232,7 +3218,8 @@ Commands:
 
 Execute options:
   -e KEY=VALUE      Set environment variable
-  -f FILE           Add input file
+  -f, --file FILE   Add input file
+  -F, --file-path FILE  Add input file with path preserved
   -a                Return artifacts
   -o DIR            Output directory for artifacts
   -n MODE           Network mode (zerotrust/semitrusted)

@@ -253,6 +253,22 @@ module unsandbox_sdk
         'if printf ''%s'' "$B" | base64 -d > "$TMP" 2>/dev/null && chmod 700 "$TMP" && mv -f -- "$TMP" "$T"; then ' // &
         'echo "Saved: $T" >&2; else rm -f -- "$TMP"; echo "Error: could not write artifact: $T" >&2; ' // &
         'F=$((F + 1)); fi; done; [ "$F" -eq 0 ]'
+    ! Input file collector (POSIX sh). Exported as UNSB_FILES.
+    ! Usage: sh -c "$UNSB_FILES" _ OUT_FILE
+    ! Encodes $UN_FILES (basename) and $UN_FILE_PATHS (preserving relative path).
+    character(len=*), parameter :: FILES_SH = &
+        'FL=$1; rest="$UN_FILES,"; ' // &
+        'while [ -n "$rest" ]; do f="${rest%%,*}"; rest="${rest#*,}"; ' // &
+        '[ -n "$f" ] || continue; ' // &
+        '[ -f "$f" ] && [ -r "$f" ] || { echo "Error: File not found: $f" >&2; exit 1; }; ' // &
+        'base64 < "$f" | tr -d ''\n'' | jq -Rsc --arg n "$(basename -- "$f")" ' // &
+        '''{filename: $n, content: .}'' >> "$FL" || exit 1; done; ' // &
+        'rest="$UN_FILE_PATHS,"; ' // &
+        'while [ -n "$rest" ]; do f="${rest%%,*}"; rest="${rest#*,}"; ' // &
+        '[ -n "$f" ] || continue; ' // &
+        '[ -f "$f" ] && [ -r "$f" ] || { echo "Error: File not found: $f" >&2; exit 1; }; ' // &
+        'base64 < "$f" | tr -d ''\n'' | jq -Rsc --arg n "$f" ' // &
+        '''{filename: $n, content: .}'' >> "$FL" || exit 1; done'
     character(len=*), parameter, public :: PORTAL_BASE = 'https://unsandbox.com'
     integer, parameter, public :: DEFAULT_TTL = 60
     integer, parameter, public :: DEFAULT_TIMEOUT = 300
@@ -554,6 +570,7 @@ contains
         call set_env('UNSB_CURL', CURL_SH)
         call set_env('UNSB_HDR', HDR_SH)
         call set_env('UNSB_SAVEART', SAVEART_SH)
+        call set_env('UNSB_FILES', FILES_SH)
     end subroutine export_signing_env
 
     !--------------------------------------------------------------------------
@@ -1634,16 +1651,19 @@ contains
         character(len=*), intent(in) :: fname
         character(len=8192) :: full_cmd
         character(len=4096) :: a, src, out_dir
-        character(len=1024) :: public_key, secret_key
+        character(len=1024) :: public_key, secret_key, input_files, input_file_paths
         integer :: k, n
         logical :: artifacts, file_exists
 
         ! Execute flags may sit before or after our source file:
-        ! -a/--artifacts, -o/--output DIR or --output=DIR (-o implies -a).
+        ! -a/--artifacts, -o/--output DIR or --output=DIR (-o implies -a),
+        ! -f/--file FILE (basename), -F/--file-path FILE (preserve relative path).
         ! --account N was already consumed by our pre-scan; skip it here.
         artifacts = .false.
         out_dir = ''
         src = ''
+        input_files = ''
+        input_file_paths = ''
         n = arg_count()
         k = 1
         do while (k <= n)
@@ -1665,6 +1685,38 @@ contains
             else if (len_trim(a) > 9 .and. a(1:9) == '--output=') then
                 out_dir = a(10:)
                 artifacts = .true.
+            else if (trim(a) == '-f' .or. trim(a) == '--file') then
+                if (k + 1 > n) then
+                    write(0, '(A)') 'Error: -f/--file requires a file path'
+                    stop 1
+                end if
+                k = k + 1
+                call get_arg(k, a)
+                if (len_trim(a) == 0) then
+                    write(0, '(A)') 'Error: -f/--file requires a file path'
+                    stop 1
+                end if
+                if (len_trim(input_files) > 0) then
+                    input_files = trim(input_files) // ',' // trim(a)
+                else
+                    input_files = trim(a)
+                end if
+            else if (trim(a) == '-F' .or. trim(a) == '--file-path') then
+                if (k + 1 > n) then
+                    write(0, '(A)') 'Error: -F/--file-path requires a file path'
+                    stop 1
+                end if
+                k = k + 1
+                call get_arg(k, a)
+                if (len_trim(a) == 0) then
+                    write(0, '(A)') 'Error: -F/--file-path requires a file path'
+                    stop 1
+                end if
+                if (len_trim(input_file_paths) > 0) then
+                    input_file_paths = trim(input_file_paths) // ',' // trim(a)
+                else
+                    input_file_paths = trim(a)
+                end if
             else if (trim(a) == '--account') then
                 k = k + 1
             else if (len_trim(src) == 0) then
@@ -1706,6 +1758,8 @@ contains
             call set_env('UN_ARTIFACTS', '0')
         end if
         call set_env('UN_OUT_DIR', trim(out_dir))
+        call set_env('UN_FILES', trim(input_files))
+        call set_env('UN_FILE_PATHS', trim(input_file_paths))
 
         ! Build curl command with HMAC auth. An HTTP 202 {job_id} (pending /
         ! running, no stdout yet) is polled on GET /jobs/ID with a 1,2,4,5,5.. s
@@ -1713,13 +1767,17 @@ contains
         ! Artifacts are saved even when our remote program failed; we then exit
         ! with its exit_code if non-zero, else 1 if any artifact failed.
         full_cmd = &
+            'FL=$(mktemp) || exit 1; HF=$(mktemp) || { rm -f "$FL"; exit 1; }; ' // &
+            'BF=$(mktemp) || { rm -f "$FL" "$HF"; exit 1; }; ' // &
+            'DF=$(umask 077; mktemp) || { rm -f "$FL" "$HF" "$BF"; exit 1; }; ' // &
+            'trap ''rm -f "$FL" "$HF" "$BF" "$DF"'' EXIT; ' // &
+            'sh -c "$UNSB_FILES" _ "$FL" || exit 1; ' // &
             'TS=$(date +%s); ' // &
-            'BODY=$(jq -Rs --arg l "$UN_LANG" --arg os "$UN_OS" ''{language: $l, code: .} + ' // &
+            'BODY=$(jq -Rs --arg l "$UN_LANG" --arg os "$UN_OS" --slurpfile fl "$FL" ''{language: $l, code: .} + ' // &
             '(if $os != "" then {os: $os} else {} end) + ' // &
-            '(if env.UN_ARTIFACTS == "1" then {return_artifact: true} else {} end)'' < "$UN_FILE") || exit 1; ' // &
+            '(if env.UN_ARTIFACTS == "1" then {return_artifact: true} else {} end) + ' // &
+            '(if ($fl | length) > 0 then {input_files: $fl} else {} end)'' < "$UN_FILE") || exit 1; ' // &
             'SIG=$(printf %s "$TS:POST:/execute:$BODY" | sh -c "$UNSB_HMAC"); ' // &
-            'HF=$(mktemp) || exit 1; BF=$(mktemp) || { rm -f "$HF"; exit 1; }; ' // &
-            'DF=$(umask 077; mktemp) || { rm -f "$HF" "$BF"; exit 1; }; trap ''rm -f "$HF" "$BF" "$DF"'' EXIT; ' // &
             'printf %s "$BODY" > "$DF" || exit 1; ' // &
             'CODE=$(UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_HDR" | curl -s --connect-timeout 30 --max-time 120 -K - ' // &
             '-D "$HF" -o "$BF" -w "%{http_code}" -X POST "$UN_API/execute" ' // &
@@ -1776,7 +1834,7 @@ contains
         character(len=8192) :: full_cmd
         character(len=256) :: arg
         character(len=1024) :: session_id   ! wide enough to catch > 256-char IDs
-        character(len=1024) :: public_key, secret_key, input_files
+        character(len=1024) :: public_key, secret_key, input_files, input_file_paths
         character(len=256) :: snap_name
         character(len=4096) :: exec_cmd
         integer :: i, stat, boost_vcpu, ios
@@ -1797,6 +1855,7 @@ contains
         boost_vcpu = 0
         session_id = ''
         input_files = ''
+        input_file_paths = ''
         snap_name = ''
         exec_cmd = ''
 
@@ -1902,15 +1961,39 @@ contains
                 tmux_mode = .true.
             else if (trim(arg) == '--screen') then
                 screen_mode = .true.
-            else if (trim(arg) == '-f') then
+            else if (trim(arg) == '-f' .or. trim(arg) == '--file') then
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, arg)
                     i = i + 1
+                    if (len_trim(arg) == 0) then
+                        write(0, '(A)') 'Error: -f/--file requires a file path'
+                        stop 1
+                    end if
                     if (len_trim(input_files) > 0) then
                         input_files = trim(input_files) // ',' // trim(arg)
                     else
                         input_files = trim(arg)
                     end if
+                else
+                    write(0, '(A)') 'Error: -f/--file requires a file path'
+                    stop 1
+                end if
+            else if (trim(arg) == '-F' .or. trim(arg) == '--file-path') then
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, arg)
+                    i = i + 1
+                    if (len_trim(arg) == 0) then
+                        write(0, '(A)') 'Error: -F/--file-path requires a file path'
+                        stop 1
+                    end if
+                    if (len_trim(input_file_paths) > 0) then
+                        input_file_paths = trim(input_file_paths) // ',' // trim(arg)
+                    else
+                        input_file_paths = trim(arg)
+                    end if
+                else
+                    write(0, '(A)') 'Error: -F/--file-path requires a file path'
+                    stop 1
                 end if
             else if (trim(arg) == '--account') then
                 ! already processed in main pre-scan; skip this token and its value
@@ -1939,6 +2022,7 @@ contains
         call set_env('UN_ID', trim(session_id))
         call set_env('UN_EXEC_CMD', trim(exec_cmd))
         call set_env('UN_FILES', trim(input_files))
+        call set_env('UN_FILE_PATHS', trim(input_file_paths))
         call set_env('UN_OS', trim(target_os))
         call set_env('UN_SNAP_NAME', trim(snap_name))
         if (hot_mode) then
@@ -2094,12 +2178,8 @@ contains
         else
             ! jq builds every JSON string (file names, contents, os)
             write(full_cmd, '(30A)') &
-                'FL=$(mktemp) || exit 1; trap ''rm -f "$FL"'' EXIT; rest="$UN_FILES,"; ', &
-                'while [ -n "$rest" ]; do f="${rest%%,*}"; rest="${rest#*,}"; ', &
-                '[ -n "$f" ] || continue; ', &
-                '[ -f "$f" ] || { echo "Error: File not found: $f" >&2; exit 1; }; ', &
-                'base64 < "$f" | tr -d ''\n'' | jq -Rsc --arg n "$(basename "$f")" ', &
-                '''{filename: $n, content: .}'' >> "$FL" || exit 1; done; ', &
+                'FL=$(mktemp) || exit 1; trap ''rm -f "$FL"'' EXIT; ', &
+                'sh -c "$UNSB_FILES" _ "$FL" || exit 1; ', &
                 'BODY=$(jq -sc --arg os "$UN_OS" --arg mux "$UN_MULTIPLEXER" ''{shell: "bash"} + ', &
                 '(if $os != "" then {os: $os} else {} end) + ', &
                 '(if $mux != "" then {"multiplexer": $mux} else {} end) + ', &
@@ -2120,7 +2200,7 @@ contains
         character(len=4096) :: exec_cmd
         character(len=16) :: vcpu_str
         character(len=1024) :: service_id   ! wide enough to catch > 256-char IDs
-        character(len=1024) :: input_files, public_key, secret_key
+        character(len=1024) :: input_files, input_file_paths, public_key, secret_key
         character(len=2048) :: svc_envs, svc_env_file, env_action, env_target
         character(len=2048) :: svc_domains
         character(len=256) :: svc_ports, svc_network
@@ -2146,6 +2226,7 @@ contains
         vcpu_str = ''
         service_name = ''
         input_files = ''
+        input_file_paths = ''
         svc_envs = ''
         svc_env_file = ''
         env_action = ''
@@ -2250,15 +2331,39 @@ contains
                     call get_arg(i+1, svc_env_file)
                     i = i + 1
                 end if
-            else if (trim(arg) == '-f') then
+            else if (trim(arg) == '-f' .or. trim(arg) == '--file') then
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, arg)
+                    i = i + 1
+                    if (len_trim(arg) == 0) then
+                        write(0, '(A)') 'Error: -f/--file requires a file path'
+                        stop 1
+                    end if
                     if (len_trim(input_files) > 0) then
                         input_files = trim(input_files) // ',' // trim(arg)
                     else
                         input_files = trim(arg)
                     end if
+                else
+                    write(0, '(A)') 'Error: -f/--file requires a file path'
+                    stop 1
+                end if
+            else if (trim(arg) == '-F' .or. trim(arg) == '--file-path') then
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, arg)
                     i = i + 1
+                    if (len_trim(arg) == 0) then
+                        write(0, '(A)') 'Error: -F/--file-path requires a file path'
+                        stop 1
+                    end if
+                    if (len_trim(input_file_paths) > 0) then
+                        input_file_paths = trim(input_file_paths) // ',' // trim(arg)
+                    else
+                        input_file_paths = trim(arg)
+                    end if
+                else
+                    write(0, '(A)') 'Error: -F/--file-path requires a file path'
+                    stop 1
                 end if
             else if (trim(arg) == '--info') then
                 operation = 'info'
@@ -2401,6 +2506,7 @@ contains
         call set_env('UN_PORTS', trim(svc_ports))
         call set_env('UN_NETWORK', trim(svc_network))
         call set_env('UN_FILES', trim(input_files))
+        call set_env('UN_FILE_PATHS', trim(input_file_paths))
         call set_env('UN_BOOT_FILE', trim(boot_file))
         call set_env('UN_BOOT', trim(bootstrap))
         call set_env('UN_SNAP_NAME', trim(snap_name))
@@ -2524,12 +2630,8 @@ contains
             call run_cli(full_cmd)
         else if (trim(operation) == 'redeploy' .and. len_trim(service_id) > 0) then
             write(full_cmd, '(60A)') &
-                'FL=$(mktemp) || exit 1; trap ''rm -f "$FL"'' EXIT; rest="$UN_FILES,"; ', &
-                'while [ -n "$rest" ]; do f="${rest%%,*}"; rest="${rest#*,}"; ', &
-                '[ -n "$f" ] || continue; ', &
-                '[ -f "$f" ] && [ -r "$f" ] || { echo "Error: File not found: $f" >&2; exit 1; }; ', &
-                'base64 < "$f" | tr -d ''\n'' | jq -Rsc --arg n "$(basename -- "$f")" ', &
-                '''{filename: $n, content: .}'' >> "$FL" || exit 1; done; ', &
+                'FL=$(mktemp) || exit 1; trap ''rm -f "$FL"'' EXIT; ', &
+                'sh -c "$UNSB_FILES" _ "$FL" || exit 1; ', &
                 'BC=; [ -z "$UN_BOOT_FILE" ] || BC=$(cat -- "$UN_BOOT_FILE") || ', &
                 '{ echo "Error: cannot read bootstrap file: $UN_BOOT_FILE" >&2; exit 1; }; ', &
                 'BODY=$(jq -sc --arg b "$UN_BOOT" --arg bc "$BC" ', &
@@ -2740,12 +2842,8 @@ contains
         else if (trim(operation) == 'create' .and. len_trim(service_name) > 0) then
             ! --bootstrap-file -> bootstrap_content; -f -> input_files; --ports -> ports; -n -> network_mode
             write(full_cmd, '(100A)') &
-                'FL=$(mktemp) || exit 1; trap ''rm -f "$FL"'' EXIT; rest="$UN_FILES,"; ', &
-                'while [ -n "$rest" ]; do f="${rest%%,*}"; rest="${rest#*,}"; ', &
-                '[ -n "$f" ] || continue; ', &
-                '[ -f "$f" ] && [ -r "$f" ] || { echo "Error: File not found: $f" >&2; exit 1; }; ', &
-                'base64 < "$f" | tr -d ''\n'' | jq -Rsc --arg n "$(basename -- "$f")" ', &
-                '''{filename: $n, content: .}'' >> "$FL" || exit 1; done; ', &
+                'FL=$(mktemp) || exit 1; trap ''rm -f "$FL"'' EXIT; ', &
+                'sh -c "$UNSB_FILES" _ "$FL" || exit 1; ', &
                 'BC=; [ -z "$UN_BOOT_FILE" ] || BC=$(cat -- "$UN_BOOT_FILE") || ', &
                 '{ echo "Error: cannot read bootstrap file: $UN_BOOT_FILE" >&2; exit 1; }; ', &
                 'BODY=$(jq -sc --arg n "$UN_NAME" --arg os "$UN_OS" --arg d "$UN_DOMAINS" ', &

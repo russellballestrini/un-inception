@@ -234,6 +234,7 @@ data class Args(
     var vcpuSpecified: Boolean = false,
     val env: MutableList<String> = mutableListOf(),
     val files: MutableList<String> = mutableListOf(),
+    val filePaths: MutableList<String> = mutableListOf(),
     var artifacts: Boolean = false,
     var outputDir: String? = null,
     var sessionList: Boolean = false,
@@ -441,16 +442,8 @@ fun cmdExecute(args: Args) {
         }
     }
 
-    if (args.files.isNotEmpty()) {
-        val inputFiles = mutableListOf<Map<String, String>>()
-        for (filepath in args.files) {
-            val content = File(filepath).readBytes()
-            inputFiles.add(mapOf(
-                "filename" to File(filepath).name,
-                "content" to Base64.getEncoder().encodeToString(content)
-            ))
-        }
-        payload["input_files"] = inputFiles
+    if (args.files.isNotEmpty() || args.filePaths.isNotEmpty()) {
+        payload["input_files"] = buildInputFiles(args.files, args.filePaths)
     }
 
     if (args.artifacts) {
@@ -599,19 +592,8 @@ fun cmdSession(args: Args) {
     }
 
     // Add input files
-    if (args.files.isNotEmpty()) {
-        val inputFiles = args.files.map { filepath ->
-            val file = java.io.File(filepath)
-            if (!file.exists()) {
-                System.err.println("${RED}Error: Input file not found: $filepath${RESET}")
-                exitProcess(1)
-            }
-            mapOf(
-                "filename" to file.name,
-                "content" to java.util.Base64.getEncoder().encodeToString(file.readBytes())
-            )
-        }
-        payload["input_files"] = inputFiles
+    if (args.files.isNotEmpty() || args.filePaths.isNotEmpty()) {
+        payload["input_files"] = buildInputFiles(args.files, args.filePaths)
     }
 
     args.targetOs?.let { payload["os"] = it }
@@ -717,19 +699,8 @@ fun cmdService(args: Args) {
                 exitProcess(1)
             }
         }
-        if (args.files.isNotEmpty()) {
-            val inputFiles = args.files.map { filepath ->
-                val file = java.io.File(filepath)
-                if (!file.exists()) {
-                    System.err.println("${RED}Error: Input file not found: $filepath${RESET}")
-                    exitProcess(1)
-                }
-                mapOf(
-                    "filename" to file.name,
-                    "content" to java.util.Base64.getEncoder().encodeToString(file.readBytes())
-                )
-            }
-            payload["input_files"] = inputFiles
+        if (args.files.isNotEmpty() || args.filePaths.isNotEmpty()) {
+            payload["input_files"] = buildInputFiles(args.files, args.filePaths)
         }
         apiRequest("/services/${pathSeg(args.serviceRedeploy)}/redeploy", "POST", payload, publicKey, secretKey)
         println("${GREEN}Service redeploying: ${args.serviceRedeploy}${RESET}")
@@ -872,19 +843,8 @@ fun cmdService(args: Args) {
             }
         }
         // Add input files
-        if (args.files.isNotEmpty()) {
-            val inputFiles = args.files.map { filepath ->
-                val file = java.io.File(filepath)
-                if (!file.exists()) {
-                    System.err.println("${RED}Error: Input file not found: $filepath${RESET}")
-                    exitProcess(1)
-                }
-                mapOf(
-                    "filename" to file.name,
-                    "content" to java.util.Base64.getEncoder().encodeToString(file.readBytes())
-                )
-            }
-            payload["input_files"] = inputFiles
+        if (args.files.isNotEmpty() || args.filePaths.isNotEmpty()) {
+            payload["input_files"] = buildInputFiles(args.files, args.filePaths)
         }
         if (args.network != null) {
             payload["network_mode"] = args.network!!
@@ -2221,6 +2181,33 @@ fun parseJsonValue(json: String, start: Int): Pair<Any, Int> {
     }
 }
 
+private fun buildInputFiles(files: List<String>, filePaths: List<String>): List<Map<String, String>> {
+    val inputFiles = mutableListOf<Map<String, String>>()
+    for (filepath in files) {
+        val file = File(filepath)
+        if (!file.exists()) {
+            System.err.println("${RED}Error: Input file not found: $filepath${RESET}")
+            exitProcess(1)
+        }
+        inputFiles.add(mapOf(
+            "filename" to file.name,
+            "content" to Base64.getEncoder().encodeToString(file.readBytes())
+        ))
+    }
+    for (filepath in filePaths) {
+        val file = File(filepath)
+        if (!file.exists()) {
+            System.err.println("${RED}Error: Input file not found: $filepath${RESET}")
+            exitProcess(1)
+        }
+        inputFiles.add(mapOf(
+            "filename" to filepath,
+            "content" to Base64.getEncoder().encodeToString(file.readBytes())
+        ))
+    }
+    return inputFiles
+}
+
 fun parseArgs(args: Array<String>): Args {
     val result = Args()
     var i = 0
@@ -2257,7 +2244,8 @@ fun parseArgs(args: Array<String>): Args {
                 result.vcpuSpecified = true
             }
             "-e", "--env" -> result.env.add(requireArg(flag))
-            "-f", "--files" -> result.files.add(requireArg(flag))
+            "-f", "--file", "--files" -> result.files.add(requireArg(flag))
+            "-F", "--file-path" -> result.filePaths.add(requireArg(flag))
             "-a", "--artifacts" -> result.artifacts = true
             "-o", "--output", "--output-dir" -> {
                 if (i + 1 >= args.size) {
@@ -3361,7 +3349,8 @@ Usage: kotlin UnKt [options] <source_file>
 
 Execute options:
   -e KEY=VALUE      Set environment variable
-  -f FILE           Add input file
+  -f, --file FILE   Add input file
+  -F, --file-path FILE  Add input file with path preserved
   -a                Return artifacts
   -o DIR            Output directory for artifacts
   -n MODE           Network mode (zerotrust/semitrusted)

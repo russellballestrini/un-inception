@@ -7820,5 +7820,162 @@ if [ -n "$w63_bug_hits" ]; then
     fail=1
 fi
 
+# Wave 64-1: all 51 primary SDKs must support -F / --file-path (preserve relative path)
+# and --file (long alias for -f) in non-comment code.
+w64_file_hits=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    w64_res=$(awk '
+        function is_comment(s) {
+            return (s ~ /^[[:space:]]*(#|\/\/|\/\*|\*|--([[:space:]]|$|-)|;|%|!|\*>|\(\*|\\[[:space:]])/)
+        }
+        {
+            if (is_comment($0)) next
+            if ($0 ~ /(^|[^A-Za-z0-9_-])-F([^A-Za-z0-9_-]|$)/) has_F = 1
+            if ($0 ~ /--file-path([^A-Za-z0-9_-]|$)/) has_fp = 1
+            if ($0 ~ /--file([^A-Za-z0-9_-]|$)/) has_file = 1
+        }
+        END {
+            miss = ""
+            if (!has_F) miss = "-F"
+            if (!has_fp) miss = (miss != "" ? miss ", " : "") "--file-path"
+            if (!has_file) miss = (miss != "" ? miss ", " : "") "--file"
+            if (miss != "") print FILENAME ": missing " miss
+        }
+    ' "$f" 2>/dev/null)
+    [ -n "$w64_res" ] && w64_file_hits="${w64_file_hits}${w64_res}
+"
+done
+if [ -n "$w64_file_hits" ]; then
+    echo "FAIL: primary SDK missing -F / --file-path / --file parity (Wave 64-1)"
+    printf '%s' "$w64_file_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 64-2: Swift un.swift must wire filesPath into request building (not only declare/append).
+w64_swift_hits=""
+if [ -f clients/swift/sync/src/un.swift ]; then
+    w64_sw=$(awk '
+        BEGIN { refs = 0 }
+        {
+            line = $0
+            if (line ~ /^[[:space:]]*(\/\/|\/\*|\*)/) next
+            if (line ~ /(^|[^A-Za-z0-9_])filesPath([^A-Za-z0-9_]|$)/) {
+                if (line ~ /var[[:space:]]+filesPath([^A-Za-z0-9_]|$)/) next
+                if (line ~ /filesPath\.append\(/) next
+                refs++
+            }
+        }
+        END {
+            if (refs == 0) print FILENAME ": filesPath is declared/appended but never referenced elsewhere"
+        }
+    ' clients/swift/sync/src/un.swift 2>/dev/null)
+    [ -n "$w64_sw" ] && w64_swift_hits="${w64_swift_hits}${w64_sw}
+"
+fi
+if [ -n "$w64_swift_hits" ]; then
+    echo "FAIL: Swift filesPath wiring guard failed (Wave 64-2)"
+    printf '%s' "$w64_swift_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 64-3: TypeScript / Elixir / Raku --set-unfreeze-on-demand boolean validation guards.
+w64_uod_hits=""
+if [ -f clients/typescript/sync/src/un.ts ]; then
+    w64_ts=$(awk '
+        BEGIN { in_blk = 0; found = 0; depth = 0; opened = 0; bad = 0 }
+        {
+            line = $0
+            if (line ~ /^[[:space:]]*(\/\/|\/\*|\*)/) next
+            if (!in_blk && line ~ /if[[:space:]]*\([[:space:]]*args\.setUnfreezeOnDemand[[:space:]]*\)/) {
+                in_blk = 1; found = 1; depth = 0; opened = 0
+            }
+            if (in_blk) {
+                if (line ~ /(const|let|var)[[:space:]]+enabled[[:space:]]*=[[:space:]]*args\.unfreezeOnDemand[[:space:]]*===[[:space:]]*true[[:space:]]*;/) bad = 1
+                tmp = line
+                o = gsub(/\{/, "{", tmp)
+                c = gsub(/\}/, "}", tmp)
+                depth += o - c
+                if (o > 0) opened = 1
+                if (opened && depth <= 0) in_blk = 0
+            }
+        }
+        END {
+            if (!found) print FILENAME ": missing if (args.setUnfreezeOnDemand) block"
+            else if (bad) print FILENAME ": if (args.setUnfreezeOnDemand) unconditionally assigns const enabled = args.unfreezeOnDemand === true;"
+        }
+    ' clients/typescript/sync/src/un.ts 2>/dev/null)
+    [ -n "$w64_ts" ] && w64_uod_hits="${w64_uod_hits}${w64_ts}
+"
+fi
+if [ -f clients/elixir/sync/src/un.ex ]; then
+    w64_ex=$(awk '
+        BEGIN { in_fn = 0; found = 0; has_false = 0; has_halt = 0; bad_in = 0 }
+        {
+            line = $0
+            if (line ~ /^[[:space:]]*#/) next
+            if (line ~ /^[[:space:]]*defp[[:space:]]+service_command\(\["--set-unfreeze-on-demand"/) {
+                in_fn = 1; found = 1
+            } else if (in_fn && line ~ /^[[:space:]]*defp?[[:space:]]+/) {
+                in_fn = 0
+            }
+            if (in_fn) {
+                if (line ~ /"false"/) has_false = 1
+                if (line ~ /halt\(1\)/) has_halt = 1
+                if (line ~ /enabled_bool[[:space:]]*=[[:space:]]*String\.downcase\(enabled\)[[:space:]]+in[[:space:]]+\["true"/) bad_in = 1
+            }
+        }
+        END {
+            if (!found) print FILENAME ": missing defp service_command([\"--set-unfreeze-on-demand\" ...)"
+            else {
+                if (bad_in) print FILENAME ": --set-unfreeze-on-demand uses bare in [\"true\", ...] without rejecting invalid booleans"
+                if (!has_false) print FILENAME ": --set-unfreeze-on-demand missing explicit \"false\" literal check"
+                if (!has_halt) print FILENAME ": --set-unfreeze-on-demand missing halt(1) error path"
+            }
+        }
+    ' clients/elixir/sync/src/un.ex 2>/dev/null)
+    [ -n "$w64_ex" ] && w64_uod_hits="${w64_uod_hits}${w64_ex}
+"
+fi
+if [ -f clients/raku/sync/src/un.raku ]; then
+    w64_rk=$(awk '
+        BEGIN { in_blk = 0; found = 0; depth = 0; opened = 0; bad = 0; has_false = 0; seen_val = 0; has_val_exit = 0 }
+        {
+            line = $0
+            if (line ~ /^[[:space:]]*#/) next
+            if (!in_blk && line ~ /when[[:space:]]+['"'"'"]--set-unfreeze-on-demand['"'"'"]/) {
+                in_blk = 1; found = 1; depth = 0; opened = 0; seen_val = 0
+            }
+            if (in_blk) {
+                if (line ~ /\$set-unfreeze-on-demand-val[[:space:]]*=[[:space:]]*\(\$val[[:space:]]+eq[[:space:]]+['"'"'"]true['"'"'"][[:space:]]*\|\|[[:space:]]*\$val[[:space:]]+eq[[:space:]]+['"'"'"]1['"'"'"]\)[[:space:]]*;/) bad = 1
+                if (line ~ /my[[:space:]]+\$val/) seen_val = 1
+                if (line ~ /['"'"'"]false['"'"'"]/) has_false = 1
+                if (seen_val && line ~ /exit[[:space:]]+1/) has_val_exit = 1
+                tmp = line
+                o = gsub(/\{/, "{", tmp)
+                c = gsub(/\}/, "}", tmp)
+                depth += o - c
+                if (o > 0) opened = 1
+                if (opened && depth <= 0) in_blk = 0
+            }
+        }
+        END {
+            if (!found) print FILENAME ": missing when '\''--set-unfreeze-on-demand'\'' block"
+            else {
+                if (bad) print FILENAME ": --set-unfreeze-on-demand uses bare ($val eq '\''true'\'' || $val eq '\''1'\'') without validating false/0"
+                if (!has_false) print FILENAME ": --set-unfreeze-on-demand missing explicit false literal check"
+                if (!has_val_exit) print FILENAME ": --set-unfreeze-on-demand missing exit 1 validation on invalid boolean"
+            }
+        }
+    ' clients/raku/sync/src/un.raku 2>/dev/null)
+    [ -n "$w64_rk" ] && w64_uod_hits="${w64_uod_hits}${w64_rk}
+"
+fi
+if [ -n "$w64_uod_hits" ]; then
+    echo "FAIL: TypeScript/Elixir/Raku --set-unfreeze-on-demand boolean guard failed (Wave 64-3)"
+    printf '%s' "$w64_uod_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

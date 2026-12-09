@@ -4043,6 +4043,7 @@ public class UnsandboxAsync {
         int accountIndex = -1;
         List<String> envVars = new ArrayList<>();
         List<String> files = new ArrayList<>();
+        List<String> filePaths = new ArrayList<>();
         List<String> positionalArgs = new ArrayList<>();
         boolean showHelp = false;
         boolean wantArtifacts = false;
@@ -4059,13 +4060,19 @@ public class UnsandboxAsync {
                 i++;
             } else if (!positionalArgs.isEmpty() && SUBCOMMANDS.contains(positionalArgs.get(0))) {
                 // After a subcommand, its options belong to its handler (CLI_SPEC.md);
-                // service also takes -f/--file, which feeds input_files.
+                // service also takes -f/--file and -F/--file-path, which feed input_files.
                 if (positionalArgs.get(0).equals("service") && (arg.equals("-f") || arg.equals("--file"))) {
                     if (i + 1 >= args.length) {
                         System.err.println("Error: -f/--file requires an argument");
                         System.exit(2);
                     }
                     files.add(args[++i]);
+                } else if (positionalArgs.get(0).equals("service") && (arg.equals("-F") || arg.equals("--file-path"))) {
+                    if (i + 1 >= args.length) {
+                        System.err.println("Error: -F/--file-path requires an argument");
+                        System.exit(2);
+                    }
+                    filePaths.add(args[++i]);
                 } else {
                     positionalArgs.add(arg);
                 }
@@ -4172,6 +4179,13 @@ public class UnsandboxAsync {
                 }
                 files.add(args[++i]);
                 i++;
+            } else if (arg.equals("-F") || arg.equals("--file-path")) {
+                if (i + 1 >= args.length) {
+                    System.err.println("Error: -F/--file-path requires an argument");
+                    System.exit(2);
+                }
+                filePaths.add(args[++i]);
+                i++;
             } else if (arg.equals("-a") || arg.equals("--artifacts")) {
                 wantArtifacts = true;
                 i++;
@@ -4238,10 +4252,10 @@ public class UnsandboxAsync {
             // Route to subcommand handlers
             switch (command) {
                 case "session":
-                    handleSession(positionalArgs, publicKey, secretKey, networkMode, vcpu, language, files, targetOs);
+                    handleSession(positionalArgs, publicKey, secretKey, networkMode, vcpu, language, files, filePaths, targetOs);
                     break;
                 case "service":
-                    handleService(positionalArgs, publicKey, secretKey, networkMode, vcpu, envVars, files, targetOs);
+                    handleService(positionalArgs, publicKey, secretKey, networkMode, vcpu, envVars, files, filePaths, targetOs);
                     break;
                 case "snapshot":
                     handleSnapshot(positionalArgs, publicKey, secretKey);
@@ -4264,7 +4278,7 @@ public class UnsandboxAsync {
                     break;
                 default:
                     // Default: execute code
-                    handleExecute(positionalArgs, publicKey, secretKey, language, networkMode, vcpu, envVars, files, targetOs,
+                    handleExecute(positionalArgs, publicKey, secretKey, language, networkMode, vcpu, envVars, files, filePaths, targetOs,
                         wantArtifacts, artifactDir);
                     break;
             }
@@ -4294,6 +4308,7 @@ public class UnsandboxAsync {
         System.out.println("  -s, --shell LANG      Language for inline code");
         System.out.println("  -e, --env KEY=VAL     Set environment variable");
         System.out.println("  -f, --file FILE       Add input file to /tmp/");
+        System.out.println("  -F, --file-path FILE  Add input file with path preserved");
         System.out.println("  -a, --artifacts       Return artifacts");
         System.out.println("  -o, --output DIR      Output directory for artifacts (implies -a)");
         System.out.println("  -p, --public-key KEY  API public key");
@@ -4405,6 +4420,7 @@ public class UnsandboxAsync {
         int vcpu,
         List<String> envVars,
         List<String> files,
+        List<String> filePaths,
         String targetOs,
         boolean wantArtifacts,
         String artifactDir
@@ -4449,10 +4465,10 @@ public class UnsandboxAsync {
             }
             extra.put("env", envMap);
         }
-        if (files != null && !files.isEmpty()) {
+        if ((files != null && !files.isEmpty()) || (filePaths != null && !filePaths.isEmpty())) {
             List<Map<String, String>> inputFiles;
             try {
-                inputFiles = buildInputFiles(files);
+                inputFiles = buildInputFiles(files, filePaths);
             } catch (IOException e) {
                 System.err.println("Error: cannot read input file: " + e.getMessage());
                 System.exit(1);
@@ -4513,19 +4529,34 @@ public class UnsandboxAsync {
         return st.equals("failed") || st.equals("timeout") || st.equals("cancelled");
     }
 
-    private static List<Map<String, String>> buildInputFiles(List<String> filePaths) throws IOException {
-        if (filePaths == null || filePaths.isEmpty()) {
+    private static List<Map<String, String>> buildInputFiles(List<String> files, List<String> filePaths) throws IOException {
+        boolean hasFiles = files != null && !files.isEmpty();
+        boolean hasFilePaths = filePaths != null && !filePaths.isEmpty();
+        if (!hasFiles && !hasFilePaths) {
             return null;
         }
         List<Map<String, String>> inputFiles = new ArrayList<>();
-        for (String fpath : filePaths) {
-            Path p = Paths.get(fpath);
-            byte[] content = Files.readAllBytes(p);
-            String encoded = Base64.getEncoder().encodeToString(content);
-            Map<String, String> entry = new LinkedHashMap<>();
-            entry.put("filename", p.getFileName().toString());
-            entry.put("content", encoded);
-            inputFiles.add(entry);
+        if (hasFiles) {
+            for (String fpath : files) {
+                Path p = Paths.get(fpath);
+                byte[] content = Files.readAllBytes(p);
+                String encoded = Base64.getEncoder().encodeToString(content);
+                Map<String, String> entry = new LinkedHashMap<>();
+                entry.put("filename", p.getFileName().toString());
+                entry.put("content", encoded);
+                inputFiles.add(entry);
+            }
+        }
+        if (hasFilePaths) {
+            for (String fpath : filePaths) {
+                Path p = Paths.get(fpath);
+                byte[] content = Files.readAllBytes(p);
+                String encoded = Base64.getEncoder().encodeToString(content);
+                Map<String, String> entry = new LinkedHashMap<>();
+                entry.put("filename", fpath);
+                entry.put("content", encoded);
+                inputFiles.add(entry);
+            }
         }
         return inputFiles;
     }
@@ -4645,6 +4676,7 @@ public class UnsandboxAsync {
         int vcpu,
         String shell,
         List<String> files,
+        List<String> filePaths,
         String targetOs
     ) throws Exception {
         // Parse session-specific options
@@ -4665,6 +4697,10 @@ public class UnsandboxAsync {
         List<String> sessionFiles = new ArrayList<>();
         if (files != null) {
             sessionFiles.addAll(files);
+        }
+        List<String> sessionFilePaths = new ArrayList<>();
+        if (filePaths != null) {
+            sessionFilePaths.addAll(filePaths);
         }
 
         int i = 1; // Skip "session" command
@@ -4769,6 +4805,13 @@ public class UnsandboxAsync {
                 }
                 sessionFiles.add(args.get(++i));
                 i++;
+            } else if (arg.equals("-F") || arg.equals("--file-path")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: -F/--file-path requires an argument");
+                    System.exit(2);
+                }
+                sessionFilePaths.add(args.get(++i));
+                i++;
             } else {
                 i++;
             }
@@ -4839,10 +4882,10 @@ public class UnsandboxAsync {
             if (audit) {
                 opts.put("audit", true);
             }
-            if (!sessionFiles.isEmpty()) {
+            if (!sessionFiles.isEmpty() || !sessionFilePaths.isEmpty()) {
                 List<Map<String, String>> inputFiles;
                 try {
-                    inputFiles = buildInputFiles(sessionFiles);
+                    inputFiles = buildInputFiles(sessionFiles, sessionFilePaths);
                 } catch (IOException e) {
                     System.err.println("Error: cannot read input file: " + e.getMessage());
                     System.exit(1);
@@ -4870,6 +4913,7 @@ public class UnsandboxAsync {
         int vcpu,
         List<String> envVars,
         List<String> files,
+        List<String> filePaths,
         String targetOs
     ) throws Exception {
         // Check for "env" subcommand
@@ -5295,7 +5339,7 @@ public class UnsandboxAsync {
             resizeService(resizeId, resizeVcpu, publicKey, secretKey).join();
             System.out.println("Service resized: " + resizeId + " (" + resizeVcpu + " vCPU)");
         } else if (redeployId != null) {
-            List<Map<String, String>> inputFiles = buildInputFiles(files);
+            List<Map<String, String>> inputFiles = buildInputFiles(files, filePaths);
             String bootstrapContent = null;
             if (bootstrapFile != null) {
                 try {
@@ -5312,7 +5356,7 @@ public class UnsandboxAsync {
             System.out.println("Snapshot created: " + snapId);
         } else if (name != null) {
             // Create new service
-            List<Map<String, String>> inputFiles = buildInputFiles(files);
+            List<Map<String, String>> inputFiles = buildInputFiles(files, filePaths);
             List<String> domainList = parseDomainList(domains);
             String bootstrapContent = null;
             if (bootstrapFile != null) {

@@ -807,22 +807,9 @@ function cmd_execute(args)
     end
 
     # Add input files
-    if args["files"] !== nothing
-        input_files = []
-        for filepath in args["files"]
-            if !isfile(filepath)
-                println(stderr, "$(RED)Error: Input file not found: $filepath$(RESET)")
-                exit(1)
-            end
-            content = base64encode(read(filepath))
-            push!(input_files, Dict(
-                "filename" => basename(filepath),
-                "content" => content
-            ))
-        end
-        if !isempty(input_files)
-            payload["input_files"] = input_files
-        end
+    input_files = collect_input_files(args)
+    if !isempty(input_files)
+        payload["input_files"] = input_files
     end
 
     # Add options (-o DIR implies -a)
@@ -970,22 +957,9 @@ function cmd_session(args)
     end
 
     # Add input files
-    if args["files"] !== nothing
-        input_files = []
-        for filepath in args["files"]
-            if !isfile(filepath)
-                println(stderr, "$(RED)Error: Input file not found: $filepath$(RESET)")
-                exit(1)
-            end
-            content = base64encode(read(filepath))
-            push!(input_files, Dict(
-                "filename" => basename(filepath),
-                "content" => content
-            ))
-        end
-        if !isempty(input_files)
-            payload["input_files"] = input_files
-        end
+    input_files = collect_input_files(args)
+    if !isempty(input_files)
+        payload["input_files"] = input_files
     end
 
     println("$(YELLOW)Creating session...$(RESET)")
@@ -1085,22 +1059,9 @@ function cmd_service(args)
                 exit(1)
             end
         end
-        if args["files"] !== nothing
-            input_files = []
-            for filepath in args["files"]
-                if !isfile(filepath)
-                    println(stderr, "$(RED)Error: Input file not found: $filepath$(RESET)")
-                    exit(1)
-                end
-                content = base64encode(read(filepath))
-                push!(input_files, Dict(
-                    "filename" => basename(filepath),
-                    "content" => content
-                ))
-            end
-            if !isempty(input_files)
-                payload["input_files"] = input_files
-            end
+        input_files = collect_input_files(args)
+        if !isempty(input_files)
+            payload["input_files"] = input_files
         end
         api_request("/services/$(validate_resource_id(args["redeploy"]))/redeploy", public_key, secret_key, method="POST", data=payload)
         println("$(GREEN)Service redeploying: $(args["redeploy"])$(RESET)")
@@ -1255,22 +1216,9 @@ function cmd_service(args)
         end
 
         # Add input files
-        if args["files"] !== nothing
-            input_files = []
-            for filepath in args["files"]
-                if !isfile(filepath)
-                    println(stderr, "$(RED)Error: Input file not found: $filepath$(RESET)")
-                    exit(1)
-                end
-                content = base64encode(read(filepath))
-                push!(input_files, Dict(
-                    "filename" => basename(filepath),
-                    "content" => content
-                ))
-            end
-            if !isempty(input_files)
-                payload["input_files"] = input_files
-            end
+        input_files = collect_input_files(args)
+        if !isempty(input_files)
+            payload["input_files"] = input_files
         end
 
         result = api_request("/services", public_key, secret_key, method="POST", data=payload)
@@ -1717,9 +1665,40 @@ function cmd_key(args)
     exit(validate_key(api_key, secret_key))
 end
 
+function collect_input_files(args)
+    input_files = Dict{String,Any}[]
+    files = get(args, "files", nothing)
+    if files !== nothing
+        for filepath in files
+            if !isfile(filepath)
+                println(stderr, "$(RED)Error: Input file not found: $filepath$(RESET)")
+                exit(1)
+            end
+            push!(input_files, Dict{String,Any}(
+                "filename" => basename(filepath),
+                "content" => base64encode(read(filepath))
+            ))
+        end
+    end
+    file_paths = get(args, "file-path", nothing)
+    if file_paths !== nothing
+        for filepath in file_paths
+            if !isfile(filepath)
+                println(stderr, "$(RED)Error: Input file not found: $filepath$(RESET)")
+                exit(1)
+            end
+            push!(input_files, Dict{String,Any}(
+                "filename" => filepath,
+                "content" => base64encode(read(filepath))
+            ))
+        end
+    end
+    return input_files
+end
+
 # First positional token of argv, skipping global options and their values.
 function first_positional(argv)
-    takes_value = ("-k", "--api-key", "--account", "-n", "--network", "-e", "--env", "-f", "--files", "-o", "--output", "--output-dir", "-s", "--language")
+    takes_value = ("-k", "--api-key", "--account", "-n", "--network", "-e", "--env", "-f", "--file", "--files", "-F", "--file-path", "-o", "--output", "--output-dir", "-s", "--language")
     i = 1
     while i <= length(argv)
         a = argv[i]
@@ -1823,9 +1802,14 @@ function main()
         "--env", "-e"
             help = "Set environment variable (KEY=VALUE)"
             action = :append_arg
-        "--files", "-f"
+        "--files", "--file", "-f"
             help = "Add input file"
             action = :append_arg
+            dest_name = "files"
+        "--file-path", "-F"
+            help = "Add input file preserving relative path"
+            action = :append_arg
+            dest_name = "file-path"
         "--artifacts", "-a"
             help = "Return artifacts"
             action = :store_true
@@ -1915,9 +1899,14 @@ function main()
             help = "vCPU count (1-8)"
             arg_type = Int
             range_tester = x -> x >= 1 && x <= 8
-        "--files", "-f"
+        "--files", "--file", "-f"
             help = "Add input file"
             action = :append_arg
+            dest_name = "files"
+        "--file-path", "-F"
+            help = "Add input file preserving relative path"
+            action = :append_arg
+            dest_name = "file-path"
         "--network", "-n"
             help = "Network mode"
             arg_type = String
@@ -1942,9 +1931,14 @@ function main()
             help = "Bootstrap command or URI"
         "--bootstrap-file"
             help = "Upload local file as bootstrap script"
-        "--files", "-f"
+        "--files", "--file", "-f"
             help = "Add input file"
             action = :append_arg
+            dest_name = "files"
+        "--file-path", "-F"
+            help = "Add input file preserving relative path"
+            action = :append_arg
+            dest_name = "file-path"
         "--env", "--vault-env", "-e"
             help = "Environment variable for vault (KEY=VALUE)"
             action = :append_arg

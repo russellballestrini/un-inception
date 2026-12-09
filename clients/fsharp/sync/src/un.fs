@@ -155,6 +155,7 @@ type Args = {
     mutable Vcpu: int
     Env: ResizeArray<string>
     Files: ResizeArray<string>
+    FilePaths: ResizeArray<string>
     mutable Artifacts: bool
     mutable OutputDir: string option
     mutable SessionList: bool
@@ -1110,6 +1111,19 @@ let isSafeArtifactFilename (name: string) =
     elif UTF8Encoding(false).GetByteCount(name) > 255 then false
     else name |> Seq.forall (fun c -> c <> '/' && c <> '\\' && c >= ' ' && c <> '\u007F')
 
+let buildInputFiles (files: ResizeArray<string>) (filePaths: ResizeArray<string>) =
+    let fromFiles =
+        files
+        |> Seq.map (fun filepath ->
+            let content = File.ReadAllBytes(filepath)
+            [("filename", box (Path.GetFileName(filepath))); ("content", box (Convert.ToBase64String(content)))])
+    let fromPaths =
+        filePaths
+        |> Seq.map (fun filepath ->
+            let content = File.ReadAllBytes(filepath)
+            [("filename", box filepath); ("content", box (Convert.ToBase64String(content)))])
+    Seq.append fromFiles fromPaths |> Seq.toList
+
 let cmdExecute (args: Args) =
     let (publicKey, secretKey) = getApiKeys args.ApiKey args.AccountIndex
     let code = File.ReadAllText(args.SourceFile.Value)
@@ -1127,13 +1141,8 @@ let cmdExecute (args: Args) =
         if not (List.isEmpty envVars) then
             payload <- payload @ [("env", box envVars)]
 
-    if args.Files.Count > 0 then
-        let inputFiles =
-            args.Files
-            |> Seq.map (fun filepath ->
-                let content = File.ReadAllBytes(filepath)
-                [("filename", box (Path.GetFileName(filepath))); ("content", box (Convert.ToBase64String(content)))])
-            |> Seq.toList
+    if args.Files.Count > 0 || args.FilePaths.Count > 0 then
+        let inputFiles = buildInputFiles args.Files args.FilePaths
         payload <- payload @ [("input_files", box inputFiles)]
 
     // -o DIR implies -a: an output directory only makes sense with artifacts
@@ -1329,13 +1338,8 @@ let cmdSession (args: Args) =
         elif args.SessionScreen then
             payload <- payload @ [("multiplexer", box "screen")]
 
-        if args.Files.Count > 0 then
-            let inputFiles =
-                args.Files
-                |> Seq.map (fun filepath ->
-                    let content = File.ReadAllBytes(filepath)
-                    [("filename", box (Path.GetFileName(filepath))); ("content", box (Convert.ToBase64String(content)))])
-                |> Seq.toList
+        if args.Files.Count > 0 || args.FilePaths.Count > 0 then
+            let inputFiles = buildInputFiles args.Files args.FilePaths
             payload <- payload @ [("input_files", box inputFiles)]
 
         printfn "%sCreating session...%s" yellow reset
@@ -2325,13 +2329,8 @@ let cmdService (args: Args) =
             else
                 eprintfn "%sError: Bootstrap file not found: %s%s" red args.ServiceBootstrapFile.Value reset
                 exit 1
-        if args.Files.Count > 0 then
-            let inputFiles =
-                args.Files
-                |> Seq.map (fun filepath ->
-                    let content = File.ReadAllBytes(filepath)
-                    [("filename", box (Path.GetFileName(filepath))); ("content", box (Convert.ToBase64String(content)))])
-                |> Seq.toList
+        if args.Files.Count > 0 || args.FilePaths.Count > 0 then
+            let inputFiles = buildInputFiles args.Files args.FilePaths
             payload <- payload @ [("input_files", box inputFiles)]
         let result = apiRequest (sprintf "/services/%s/redeploy" (validatePathId args.ServiceRedeploy.Value)) "POST" (Some payload) publicKey secretKey
         printfn "%sService redeployed: %s%s" green args.ServiceRedeploy.Value reset
@@ -2421,13 +2420,8 @@ let cmdService (args: Args) =
             else
                 eprintfn "%sError: Bootstrap file not found: %s%s" red args.ServiceBootstrapFile.Value reset
                 exit 1
-        if args.Files.Count > 0 then
-            let inputFiles =
-                args.Files
-                |> Seq.map (fun filepath ->
-                    let content = File.ReadAllBytes(filepath)
-                    [("filename", box (Path.GetFileName(filepath))); ("content", box (Convert.ToBase64String(content)))])
-                |> Seq.toList
+        if args.Files.Count > 0 || args.FilePaths.Count > 0 then
+            let inputFiles = buildInputFiles args.Files args.FilePaths
             payload <- payload @ [("input_files", box inputFiles)]
         if args.Network.IsSome then
             payload <- payload @ [("network_mode", box args.Network.Value)]
@@ -2482,6 +2476,7 @@ let parseArgs (argv: string[]) =
         Vcpu = 0
         Env = ResizeArray<string>()
         Files = ResizeArray<string>()
+        FilePaths = ResizeArray<string>()
         Artifacts = false
         OutputDir = None
         SessionList = false
@@ -2634,7 +2629,8 @@ let parseArgs (argv: string[]) =
                 exit 1
         | ("-e" | "--env") as flag -> args.Env.Add(requireArg flag)
         | "--env-file" -> args.EnvFile <- Some (requireArg "--env-file")
-        | ("-f" | "--files") as flag -> args.Files.Add(requireArg flag)
+        | ("-f" | "--file" | "--files") as flag -> args.Files.Add(requireArg flag)
+        | ("-F" | "--file-path") as flag -> args.FilePaths.Add(requireArg flag)
         | "-a" | "--artifacts" -> args.Artifacts <- true
         | ("-o" | "--output" | "--output-dir") as flag ->
             args.OutputDir <- Some (requireArg flag)
@@ -2849,7 +2845,8 @@ let printHelp () =
     printfn ""
     printfn "Execute options:"
     printfn "  -e KEY=VALUE      Set environment variable"
-    printfn "  -f FILE           Add input file"
+    printfn "  -f, --file FILE   Add input file"
+    printfn "  -F, --file-path FILE  Add input file with path preserved"
     printfn "  -a                Return artifacts"
     printfn "  -o DIR            Output directory for artifacts"
     printfn "  -n MODE           Network mode (zerotrust/semitrusted)"

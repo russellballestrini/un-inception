@@ -15409,7 +15409,12 @@ int main(int argc, char *argv[]) {
             } else if (strcmp(argv[i], "--bootstrap-file") == 0 && i + 1 < argc) {
                 i++;
                 bootstrap_file = argv[i];
-            } else if (strcmp(argv[i], "-f") == 0 && i + 1 < argc) {
+            } else if (strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--file") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: %s requires a file path\n", argv[i]);
+                    cli_free_input_files(service_input_files, &service_input_file_count);
+                    return 1;
+                }
                 i++;
                 if (service_input_file_count >= MAX_INPUT_FILES) {
                     fprintf(stderr, "Error: too many input files (max %d)\n", MAX_INPUT_FILES);
@@ -15439,8 +15444,13 @@ int main(int argc, char *argv[]) {
                 service_input_files[service_input_file_count].filename = fname;
                 service_input_files[service_input_file_count].content_base64 = b64;
                 service_input_file_count++;
-            } else if (strcmp(argv[i], "-F") == 0 && i + 1 < argc) {
-                // -F preserves relative path (for directory structures)
+            } else if (strcmp(argv[i], "-F") == 0 || strcmp(argv[i], "--file-path") == 0) {
+                // -F/--file-path preserves relative path (for directory structures)
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: %s requires a file path\n", argv[i]);
+                    cli_free_input_files(service_input_files, &service_input_file_count);
+                    return 1;
+                }
                 i++;
                 if (service_input_file_count >= MAX_INPUT_FILES) {
                     fprintf(stderr, "Error: too many input files (max %d)\n", MAX_INPUT_FILES);
@@ -16531,7 +16541,11 @@ jobs_cleanup:
                 multiplexer = "tmux";
             } else if (strcmp(argv[i], "--screen") == 0) {
                 multiplexer = "screen";
-            } else if (strcmp(argv[i], "-f") == 0 && i + 1 < argc) {
+            } else if (strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--file") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: %s requires a file path\n", argv[i]);
+                    SESSION_RETURN(1);
+                }
                 i++;
                 if (session_input_file_count >= MAX_INPUT_FILES) {
                     fprintf(stderr, "Error: too many input files (max %d)\n", MAX_INPUT_FILES);
@@ -16559,8 +16573,12 @@ jobs_cleanup:
                 session_input_files[session_input_file_count].filename = fname;
                 session_input_files[session_input_file_count].content_base64 = b64;
                 session_input_file_count++;
-            } else if (strcmp(argv[i], "-F") == 0 && i + 1 < argc) {
-                // -F preserves relative path (for directory structures)
+            } else if (strcmp(argv[i], "-F") == 0 || strcmp(argv[i], "--file-path") == 0) {
+                // -F/--file-path preserves relative path (for directory structures)
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: %s requires a file path\n", argv[i]);
+                    SESSION_RETURN(1);
+                }
                 i++;
                 if (session_input_file_count >= MAX_INPUT_FILES) {
                     fprintf(stderr, "Error: too many input files (max %d)\n", MAX_INPUT_FILES);
@@ -16692,7 +16710,13 @@ jobs_cleanup:
             env_vars[env_var_count].key = ekey;
             env_vars[env_var_count].value = evalue;
             env_var_count++;
-        } else if (strcmp(argv[i], "-f") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--file") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: %s requires a file path\n", argv[i]);
+                cli_free_input_files(input_files, &input_file_count);
+                cli_free_env_vars(env_vars, &env_var_count);
+                return 1;
+            }
             i++;
             if (input_file_count >= MAX_INPUT_FILES) {
                 fprintf(stderr, "Error: too many input files (max %d)\n", MAX_INPUT_FILES);
@@ -16729,8 +16753,14 @@ jobs_cleanup:
             input_files[input_file_count].filename = fname;
             input_files[input_file_count].content_base64 = b64;
             input_file_count++;
-        } else if (strcmp(argv[i], "-F") == 0 && i + 1 < argc) {
-            // -F preserves relative path (for directory structures)
+        } else if (strcmp(argv[i], "-F") == 0 || strcmp(argv[i], "--file-path") == 0) {
+            // -F/--file-path preserves relative path (for directory structures)
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: %s requires a file path\n", argv[i]);
+                cli_free_input_files(input_files, &input_file_count);
+                cli_free_env_vars(env_vars, &env_var_count);
+                return 1;
+            }
             i++;
             if (input_file_count >= MAX_INPUT_FILES) {
                 fprintf(stderr, "Error: too many input files (max %d)\n", MAX_INPUT_FILES);

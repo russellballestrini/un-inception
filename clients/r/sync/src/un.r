@@ -2415,22 +2415,9 @@ cmd_execute <- function(args) {
     }
 
     # Add input files
-    if (!is.null(args$files)) {
-        input_files <- list()
-        for (filepath in args$files) {
-            if (!file.exists(filepath)) {
-                cat(sprintf("%sError: Input file not found: %s%s\n", RED, filepath, RESET), file = stderr())
-                quit(status = 1)
-            }
-            content <- base64enc::base64encode(filepath)
-            input_files[[length(input_files) + 1]] <- list(
-                filename = basename(filepath),
-                content = content
-            )
-        }
-        if (length(input_files) > 0) {
-            payload$input_files <- input_files
-        }
+    input_files <- collect_input_files(args$files, args$file_paths)
+    if (length(input_files) > 0) {
+        payload$input_files <- input_files
     }
 
     # Add options (-o DIR implies -a)
@@ -2594,22 +2581,9 @@ cmd_session <- function(args) {
     }
 
     # Add input files
-    if (!is.null(args$files)) {
-        input_files <- list()
-        for (filepath in args$files) {
-            if (!file.exists(filepath)) {
-                cat(sprintf("%sError: Input file not found: %s%s\n", RED, filepath, RESET), file = stderr())
-                quit(status = 1)
-            }
-            content <- base64enc::base64encode(filepath)
-            input_files[[length(input_files) + 1]] <- list(
-                filename = basename(filepath),
-                content = content
-            )
-        }
-        if (length(input_files) > 0) {
-            payload$input_files <- input_files
-        }
+    input_files <- collect_input_files(args$files, args$file_paths)
+    if (length(input_files) > 0) {
+        payload$input_files <- input_files
     }
 
     cat(sprintf("%sCreating session...%s\n", YELLOW, RESET))
@@ -3399,22 +3373,9 @@ cmd_service <- function(args) {
                 quit(status = 1)
             }
         }
-        if (!is.null(args$files)) {
-            input_files <- list()
-            for (filepath in args$files) {
-                if (!file.exists(filepath)) {
-                    cat(sprintf("%sError: Input file not found: %s%s\n", RED, filepath, RESET), file = stderr())
-                    quit(status = 1)
-                }
-                content <- base64enc::base64encode(filepath)
-                input_files[[length(input_files) + 1]] <- list(
-                    filename = basename(filepath),
-                    content = content
-                )
-            }
-            if (length(input_files) > 0) {
-                payload$input_files <- input_files
-            }
+        input_files <- collect_input_files(args$files, args$file_paths)
+        if (length(input_files) > 0) {
+            payload$input_files <- input_files
         }
         result <- api_request(paste0("/services/", validate_resource_id(args$redeploy), "/redeploy"), public_key, secret_key, method = "POST", data = payload)
         cat(sprintf("%sService redeploying: %s%s\n", GREEN, args$redeploy, RESET))
@@ -3597,22 +3558,9 @@ cmd_service <- function(args) {
         }
 
         # Add input files
-        if (!is.null(args$files)) {
-            input_files <- list()
-            for (filepath in args$files) {
-                if (!file.exists(filepath)) {
-                    cat(sprintf("%sError: Input file not found: %s%s\n", RED, filepath, RESET), file = stderr())
-                    quit(status = 1)
-                }
-                content <- base64enc::base64encode(filepath)
-                input_files[[length(input_files) + 1]] <- list(
-                    filename = basename(filepath),
-                    content = content
-                )
-            }
-            if (length(input_files) > 0) {
-                payload$input_files <- input_files
-            }
+        input_files <- collect_input_files(args$files, args$file_paths)
+        if (length(input_files) > 0) {
+            payload$input_files <- input_files
         }
 
         result <- api_request("/services", public_key, secret_key, method = "POST", data = payload)
@@ -3649,6 +3597,35 @@ require_arg <- function(args, idx, flag) {
     args[idx]
 }
 
+collect_input_files <- function(files, file_paths) {
+    input_files <- list()
+    if (!is.null(files)) {
+        for (filepath in files) {
+            if (!file.exists(filepath)) {
+                cat(sprintf("%sError: Input file not found: %s%s\n", RED, filepath, RESET), file = stderr())
+                quit(status = 1)
+            }
+            input_files[[length(input_files) + 1]] <- list(
+                filename = basename(filepath),
+                content = base64enc::base64encode(filepath)
+            )
+        }
+    }
+    if (!is.null(file_paths)) {
+        for (filepath in file_paths) {
+            if (!file.exists(filepath)) {
+                cat(sprintf("%sError: Input file not found: %s%s\n", RED, filepath, RESET), file = stderr())
+                quit(status = 1)
+            }
+            input_files[[length(input_files) + 1]] <- list(
+                filename = filepath,
+                content = base64enc::base64encode(filepath)
+            )
+        }
+    }
+    input_files
+}
+
 parse_args <- function() {
     args <- commandArgs(trailingOnly = TRUE)
 
@@ -3660,6 +3637,7 @@ parse_args <- function() {
         network = NULL,
         env = NULL,
         files = NULL,
+        file_paths = NULL,
         artifacts = FALSE,
         output_dir = NULL,
         command = NULL,
@@ -3816,8 +3794,11 @@ parse_args <- function() {
         } else if (arg == "--env-file") {
             result$svc_env_file <- require_arg(args, i + 1, arg)
             i <- i + 2
-        } else if (arg %in% c("-f", "--files")) {
+        } else if (arg %in% c("-f", "--file", "--files")) {
             result$files <- c(result$files, require_arg(args, i + 1, arg))
+            i <- i + 2
+        } else if (arg %in% c("-F", "--file-path")) {
+            result$file_paths <- c(result$file_paths, require_arg(args, i + 1, arg))
             i <- i + 2
         } else if (arg %in% c("-a", "--artifacts")) {
             result$artifacts <- TRUE

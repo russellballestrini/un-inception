@@ -424,6 +424,33 @@ variable sa-fid
     s\" \n" sa-fid @ write-file throw
 ;
 
+\ Emit -f/--file (basename) and -F/--file-path (relative path) case arms.
+variable ifc-fid
+: write-input-file-cases ( fid -- )
+    ifc-fid !
+    s\"     -f|--file)" ifc-fid @ write-line throw
+    s\"       if [ $# -lt 2 ]; then echo 'Error: -f/--file requires a path' >&2; exit 1; fi" ifc-fid @ write-line throw
+    s\"       shift; INFILE=$1" ifc-fid @ write-line throw
+    s\"       if [ -f \"$INFILE\" ]; then" ifc-fid @ write-line throw
+    s\"         BASENAME=$(basename -- \"$INFILE\")" ifc-fid @ write-line throw
+    s\"         OBJ=$(base64 -- \"$INFILE\" | tr -d '\\r\\n' | jq -cRs --arg f \"$BASENAME\" '{filename: $f, content: .}') || exit 1" ifc-fid @ write-line throw
+    s\"         INPUT_FILES=${INPUT_FILES:+$INPUT_FILES,}$OBJ" ifc-fid @ write-line throw
+    s\"       else" ifc-fid @ write-line throw
+    s\"         echo \"Error: File not found: $INFILE\" >&2" ifc-fid @ write-line throw
+    s\"         exit 1" ifc-fid @ write-line throw
+    s\"       fi ;;" ifc-fid @ write-line throw
+    s\"     -F|--file-path)" ifc-fid @ write-line throw
+    s\"       if [ $# -lt 2 ]; then echo 'Error: -F/--file-path requires a path' >&2; exit 1; fi" ifc-fid @ write-line throw
+    s\"       shift; INFILE=$1" ifc-fid @ write-line throw
+    s\"       if [ -f \"$INFILE\" ]; then" ifc-fid @ write-line throw
+    s\"         OBJ=$(base64 -- \"$INFILE\" | tr -d '\\r\\n' | jq -cRs --arg f \"$INFILE\" '{filename: $f, content: .}') || exit 1" ifc-fid @ write-line throw
+    s\"         INPUT_FILES=${INPUT_FILES:+$INPUT_FILES,}$OBJ" ifc-fid @ write-line throw
+    s\"       else" ifc-fid @ write-line throw
+    s\"         echo \"Error: File not found: $INFILE\" >&2" ifc-fid @ write-line throw
+    s\"         exit 1" ifc-fid @ write-line throw
+    s\"       fi ;;" ifc-fid @ write-line throw
+;
+
 \ Load the public key from accounts.csv row n into csv-pk-buf (bash prints
 \ only the public key over a pipe; the secret stays in bash, see write-sk)
 : load-accounts-csv-index ( n -- flag )
@@ -508,13 +535,27 @@ variable pa-i
             2drop
             pa-i @ 1+ argc @ < 0= if network-missing then
             1 pa-i +!  pa-i @ arg set-network-mode
+        else 2dup s\" -f" compare 0= >r 2dup s\" --file" compare 0= r> or if
+            2drop
+            pa-i @ 1+ argc @ < 0= if
+                s\" Error: -f/--file requires a path" stderr write-line drop
+                1 (bye)
+            then
+            1 pa-i +!
+        else 2dup s\" -F" compare 0= >r 2dup s\" --file-path" compare 0= r> or if
+            2drop
+            pa-i @ 1+ argc @ < 0= if
+                s\" Error: -F/--file-path requires a path" stderr write-line drop
+                1 (bye)
+            then
+            1 pa-i +!
         else 2dup 9 min s\" --output=" compare 0= if
             9 /string set-out-dir
         else src-len @ 0= if
             src-len ! src-addr !
         else
             2drop
-        then then then then then then
+        then then then then then then then then
         1 pa-i +!
     repeat
     src-len @ 0= if
@@ -567,6 +608,16 @@ variable pa-i
     s\" \n" r@ write-file throw
     r@ write-network-init
     s\" BODY=$(jq -Rs --arg l \"$EXEC_LANG\" '{language: $l, code: .}' < \"$FILE\")" r@ write-line throw
+    s\" INPUT_FILES=''" r@ write-line throw
+    1 r@ write-set-args
+    s\" while [ $# -gt 0 ]; do" r@ write-line throw
+    s\"   case \"$1\" in" r@ write-line throw
+    s\"     -o|--output|-n|--network) [ $# -ge 2 ] && shift ;;" r@ write-line throw
+    r@ write-input-file-cases
+    s\"   esac" r@ write-line throw
+    s\"   shift" r@ write-line throw
+    s\" done" r@ write-line throw
+    s\" if [ -n \"$INPUT_FILES\" ]; then BODY=$(printf '%s' \"$BODY\" | jq -c --argjson f \"[$INPUT_FILES]\" '. + {input_files: $f}') || exit 1; fi" r@ write-line throw
     s\" BODY" r@ write-os
     s\" BODY" r@ write-network
     s\" if [ \"$UN_ARTIFACTS\" = 1 ]; then BODY=$(printf '%s' \"$BODY\" | jq -c '. + {return_artifact: true}') || exit 1; fi" r@ write-line throw
@@ -673,6 +724,16 @@ variable pa-i
     s\" \n" r@ write-file throw
     r@ write-network-init
     s\" BODY=$(jq -Rs --arg l \"$EXEC_LANG\" '{language: $l, code: ., ttl: 300}' < \"$FILE\")" r@ write-line throw
+    s\" INPUT_FILES=''" r@ write-line throw
+    1 r@ write-set-args
+    s\" while [ $# -gt 0 ]; do" r@ write-line throw
+    s\"   case \"$1\" in" r@ write-line throw
+    s\"     -o|--output|-n|--network) [ $# -ge 2 ] && shift ;;" r@ write-line throw
+    r@ write-input-file-cases
+    s\"   esac" r@ write-line throw
+    s\"   shift" r@ write-line throw
+    s\" done" r@ write-line throw
+    s\" if [ -n \"$INPUT_FILES\" ]; then BODY=$(printf '%s' \"$BODY\" | jq -c --argjson f \"[$INPUT_FILES]\" '. + {input_files: $f}') || exit 1; fi" r@ write-line throw
     s\" BODY" r@ write-os
     s\" BODY" r@ write-network
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
@@ -1277,17 +1338,7 @@ variable pa-i
     s\"       if [ $# -lt 2 ]; then echo 'Error: --bootstrap-file requires a path' >&2; exit 1; fi" r@ write-line throw
     s\"       shift; BOOTSTRAP_FILE=$1 ;;" r@ write-line throw
     s\"     --bootstrap-file=*) BOOTSTRAP_FILE=${1#--bootstrap-file=} ;;" r@ write-line throw
-    s\"     -f|--file)" r@ write-line throw
-    s\"       if [ $# -lt 2 ]; then echo 'Error: -f/--file requires a path' >&2; exit 1; fi" r@ write-line throw
-    s\"       shift; FILE=$1" r@ write-line throw
-    s\"       if [ -f \"$FILE\" ]; then" r@ write-line throw
-    s\"         BASENAME=$(basename -- \"$FILE\")" r@ write-line throw
-    s\"         OBJ=$(base64 -- \"$FILE\" | tr -d '\\r\\n' | jq -cRs --arg f \"$BASENAME\" '{filename: $f, content: .}') || exit 1" r@ write-line throw
-    s\"         INPUT_FILES=${INPUT_FILES:+$INPUT_FILES,}$OBJ" r@ write-line throw
-    s\"       else" r@ write-line throw
-    s\"         echo \"Error: File not found: $FILE\" >&2" r@ write-line throw
-    s\"         exit 1" r@ write-line throw
-    s\"       fi ;;" r@ write-line throw
+    r@ write-input-file-cases
     s\"   esac" r@ write-line throw
     s\"   shift" r@ write-line throw
     s\" done" r@ write-line throw
@@ -1620,15 +1671,7 @@ variable pa-i
     s\"     -e|--env) shift; VAL=${1-}" r@ write-line throw
     s\"       if [ -n \"$ENV_CONTENT\" ]; then ENV_CONTENT=\"$ENV_CONTENT\"$'\\n'\"$VAL\"; else ENV_CONTENT=$VAL; fi ;;" r@ write-line throw
     s\"     --env-file) shift; ENV_FILE=${1-} ;;" r@ write-line throw
-    s\"     -f) shift; FILE=${1-}" r@ write-line throw
-    s\"       if [ -f \"$FILE\" ]; then" r@ write-line throw
-    s\"         BASENAME=$(basename -- \"$FILE\")" r@ write-line throw
-    s\"         OBJ=$(base64 -- \"$FILE\" | tr -d '\\r\\n' | jq -cRs --arg f \"$BASENAME\" '{filename: $f, content: .}') || exit 1" r@ write-line throw
-    s\"         INPUT_FILES=${INPUT_FILES:+$INPUT_FILES,}$OBJ" r@ write-line throw
-    s\"       else" r@ write-line throw
-    s\"         echo \"Error: File not found: $FILE\" >&2" r@ write-line throw
-    s\"         exit 1" r@ write-line throw
-    s\"       fi ;;" r@ write-line throw
+    r@ write-input-file-cases
     s\"   esac" r@ write-line throw
     s\"   shift" r@ write-line throw
     s\" done" r@ write-line throw
@@ -1865,15 +1908,7 @@ variable rot-len
     s\"     --screen) MULTIPLEXER='screen' ;;" r@ write-line throw
     s\"     -v|--vcpu) shift; VCPU=${1-}; case \"$VCPU\" in [1-8]) ;; *) echo 'Error: --vcpu must be between 1 and 8' >&2; exit 1 ;; esac ;;" r@ write-line throw
     r@ write-network-case
-    s\"     -f) shift; FILE=${1-}" r@ write-line throw
-    s\"       if [ -f \"$FILE\" ]; then" r@ write-line throw
-    s\"         BASENAME=$(basename -- \"$FILE\")" r@ write-line throw
-    s\"         OBJ=$(base64 -- \"$FILE\" | tr -d '\\r\\n' | jq -cRs --arg f \"$BASENAME\" '{filename: $f, content: .}') || exit 1" r@ write-line throw
-    s\"         INPUT_FILES=${INPUT_FILES:+$INPUT_FILES,}$OBJ" r@ write-line throw
-    s\"       else" r@ write-line throw
-    s\"         echo \"Error: File not found: $FILE\" >&2" r@ write-line throw
-    s\"         exit 1" r@ write-line throw
-    s\"       fi ;;" r@ write-line throw
+    r@ write-input-file-cases
     s\"   esac" r@ write-line throw
     s\"   shift" r@ write-line throw
     s\" done" r@ write-line throw
@@ -2025,7 +2060,12 @@ variable rot-len
         last-rc @ (bye)
     then
 
-    2dup s\" -f" compare 0= if
+    2dup s\" -f" compare 0= >r 2dup s\" --file" compare 0= r> or if
+        2drop session-create
+        last-rc @ (bye)
+    then
+
+    2dup s\" -F" compare 0= >r 2dup s\" --file-path" compare 0= r> or if
         2drop session-create
         last-rc @ (bye)
     then
@@ -2086,6 +2126,16 @@ variable rot-len
     then
 
     2dup s\" -v" compare 0= >r 2dup s\" --vcpu" compare 0= r> or if
+        2drop service-create
+        last-rc @ (bye)
+    then
+
+    2dup s\" -f" compare 0= >r 2dup s\" --file" compare 0= r> or if
+        2drop service-create
+        last-rc @ (bye)
+    then
+
+    2dup s\" -F" compare 0= >r 2dup s\" --file-path" compare 0= r> or if
         2drop service-create
         last-rc @ (bye)
     then

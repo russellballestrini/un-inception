@@ -2137,6 +2137,25 @@ sub parse-vcpu-arg(@args, Int $i --> Int) {
     return $n;
 }
 
+sub encode-input-files(@input-files) {
+    my @files;
+    for @input-files -> $entry {
+        my ($filepath, $preserve-path) = $entry ~~ Hash
+            ?? ($entry<path>, $entry<preserve-path>)
+            !! ($entry, False);
+        unless $filepath.IO.e {
+            note "{$RED}Error: Input file not found: $filepath{$RESET}";
+            exit 1;
+        }
+        my $content = $filepath.IO.slurp(:bin);
+        @files.push({
+            filename => ($preserve-path ?? $filepath !! $filepath.IO.basename),
+            content => base64-encode($content)
+        });
+    }
+    return @files;
+}
+
 sub cmd-execute(@args, Int :$account-index = -1) {
     my ($public-key, $secret-key) = get-credentials(:$account-index);
     my $source-file = '';
@@ -2164,8 +2183,11 @@ sub cmd-execute(@args, Int :$account-index = -1) {
                 }
                 %env-vars{$pair.substr(0, $eq)} = $pair.substr($eq + 1);
             }
-            when '-f' {
-                @input-files.push(require-arg(@args, $i, '-f'));
+            when '-f' | '--file' {
+                @input-files.push({ path => require-arg(@args, $i, ~$_), preserve-path => False });
+            }
+            when '-F' | '--file-path' {
+                @input-files.push({ path => require-arg(@args, $i, ~$_), preserve-path => True });
             }
             when '-a' | '--artifacts' {
                 $artifacts = True;
@@ -2229,18 +2251,7 @@ sub cmd-execute(@args, Int :$account-index = -1) {
 
     # Add input files
     if @input-files {
-        my @files;
-        for @input-files -> $filepath {
-            unless $filepath.IO.e {
-                note "{$RED}Error: Input file not found: $filepath{$RESET}";
-                exit 1;
-            }
-            my $content = $filepath.IO.slurp(:bin);
-            @files.push({
-                filename => $filepath.IO.basename,
-                content => base64-encode($content)
-            });
-        }
+        my @files = encode-input-files(@input-files);
         %payload<input_files> = @files;
     }
 
@@ -2414,13 +2425,11 @@ sub cmd-session(@args, Int :$account-index = -1) {
                 $vcpu-set = True;
                 $i++;
             }
-            when '-f' {
-                if $i + 1 >= @args.elems {
-                    note "{$RED}Error: -f requires a file path{$RESET}";
-                    exit 1;
-                }
-                $i++;
-                @input-files.push(@args[$i]);
+            when '-f' | '--file' {
+                @input-files.push({ path => require-arg(@args, $i, ~$_), preserve-path => False });
+            }
+            when '-F' | '--file-path' {
+                @input-files.push({ path => require-arg(@args, $i, ~$_), preserve-path => True });
             }
         }
         $i++;
@@ -2487,18 +2496,7 @@ sub cmd-session(@args, Int :$account-index = -1) {
 
     # Add input files
     if @input-files {
-        my @files;
-        for @input-files -> $filepath {
-            unless $filepath.IO.e {
-                note "{$RED}Error: Input file not found: $filepath{$RESET}";
-                exit 1;
-            }
-            my $content = $filepath.IO.slurp(:bin);
-            @files.push({
-                filename => $filepath.IO.basename,
-                content => base64-encode($content)
-            });
-        }
+        my @files = encode-input-files(@input-files);
         %payload<input_files> = @files;
     }
 
@@ -2695,7 +2693,15 @@ sub cmd-service(@args, Int :$account-index = -1) {
                 }
                 $set-unfreeze-on-demand-id = require-arg(@args, $i, '--set-unfreeze-on-demand');
                 my $val = require-arg(@args, $i, '--set-unfreeze-on-demand');
-                $set-unfreeze-on-demand-val = ($val eq 'true' || $val eq '1');
+                my $lower = $val.lc;
+                if $lower eq 'true' || $lower eq '1' {
+                    $set-unfreeze-on-demand-val = True;
+                } elsif $lower eq 'false' || $lower eq '0' {
+                    $set-unfreeze-on-demand-val = False;
+                } else {
+                    note "{$RED}Error: --set-unfreeze-on-demand requires true|false|1|0 (got '$val'){$RESET}";
+                    exit 1;
+                }
             }
             when '--unfreeze-on-demand' {
                 $unfreeze-on-demand = True;
@@ -2780,13 +2786,11 @@ sub cmd-service(@args, Int :$account-index = -1) {
                     exit 1;
                 }
             }
-            when '-f' {
-                if $i + 1 >= @args.elems {
-                    note "{$RED}Error: -f requires a file path{$RESET}";
-                    exit 1;
-                }
-                $i++;
-                @input-files.push(@args[$i]);
+            when '-f' | '--file' {
+                @input-files.push({ path => require-arg(@args, $i, ~$_), preserve-path => False });
+            }
+            when '-F' | '--file-path' {
+                @input-files.push({ path => require-arg(@args, $i, ~$_), preserve-path => True });
             }
         }
         $i++;
@@ -2975,18 +2979,7 @@ sub cmd-service(@args, Int :$account-index = -1) {
             }
         }
         if @input-files {
-            my @files;
-            for @input-files -> $filepath {
-                unless $filepath.IO.e {
-                    note "{$RED}Error: Input file not found: $filepath{$RESET}";
-                    exit 1;
-                }
-                my $content = $filepath.IO.slurp(:bin);
-                @files.push({
-                    filename => $filepath.IO.basename,
-                    content => base64-encode($content)
-                });
-            }
+            my @files = encode-input-files(@input-files);
             %payload<input_files> = @files;
         }
         api-request("/services/{cli-path-id($redeploy-id)}/redeploy", 'POST', %payload, :$public-key, :$secret-key);
@@ -3055,18 +3048,7 @@ sub cmd-service(@args, Int :$account-index = -1) {
 
         # Add input files
         if @input-files {
-            my @files;
-            for @input-files -> $filepath {
-                unless $filepath.IO.e {
-                    note "{$RED}Error: Input file not found: $filepath{$RESET}";
-                    exit 1;
-                }
-                my $content = $filepath.IO.slurp(:bin);
-                @files.push({
-                    filename => $filepath.IO.basename,
-                    content => base64-encode($content)
-                });
-            }
+            my @files = encode-input-files(@input-files);
             %payload<input_files> = @files;
         }
 

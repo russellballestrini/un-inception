@@ -159,15 +159,17 @@
     (remove-if (lambda (c) (member c '(#\Newline #\Return #\Space #\Tab))) raw)))
 
 (defun build-input-files-json (files)
-  "Build input_files JSON array from list of filenames"
+  "Build input_files JSON array from list of filenames or (filepath . preserve-path) pairs"
   (if (null files)
       ""
       (format nil ",\"input_files\":[~{~a~^,~}]"
-              (mapcar (lambda (f)
-                        (let* ((basename (file-namestring f))
+              (mapcar (lambda (entry)
+                        (let* ((f (if (consp entry) (car entry) entry))
+                               (preserve-path (if (consp entry) (cdr entry) nil))
+                               (fname (if preserve-path f (file-namestring f)))
                                (content (base64-encode-file f)))
                           (format nil "{\"filename\":\"~a\",\"content\":\"~a\"}"
-                                  (escape-json basename) content)))
+                                  (escape-json fname) content)))
                       files))))
 
 (defparameter *curl-max-time* "120"
@@ -819,7 +821,7 @@
   (list (secret-header (format nil "X-Sudo-OTP: ~a" (strip-header-ctl otp)))
         (secret-header (format nil "X-Sudo-Challenge: ~a" (strip-header-ctl challenge-id)))))
 
-(defun execute-cmd (file &key artifacts output-dir)
+(defun execute-cmd (file &key artifacts output-dir input-files)
   "Execute FILE via POST /execute. ARTIFACTS (-a) sends return_artifact:true;
    OUTPUT-DIR (-o DIR) implies -a. An HTTP 202 job_id is polled to completion.
    Prints stdout/stderr, saves artifacts, and exits with our remote exit_code
@@ -832,8 +834,9 @@
       (format *error-output* "Error: Unknown extension: ~a~%" ext)
       (uiop:quit 1))
     (let* ((code (read-file file))
-           (json (format nil "{\"language\":\"~a\",\"code\":\"~a\"~a~a~a}"
-                         language (escape-json code) (os-json) (network-json)
+           (input-files-json (build-input-files-json input-files))
+           (json (format nil "{\"language\":\"~a\",\"code\":\"~a\"~a~a~a~a}"
+                         language (escape-json code) input-files-json (os-json) (network-json)
                          (if want-artifacts ",\"return_artifact\":true" "")))
            (response (curl-post api-key "/execute" json))
            (parsed (json-parse response))
@@ -2197,16 +2200,34 @@
         (uiop:quit 1)))))
 
 (defun parse-input-files (args)
-  "Parse -f flags from args and return list of filenames"
+  "Parse -f/--file and -F/--file-path flags from args and return list of (filepath . preserve-path) pairs"
   (let ((files nil))
-    (loop for i from 0 below (1- (length args))
-          do (when (string= (nth i args) "-f")
-               (let ((file (nth (1+ i) args)))
-                 (if (probe-file file)
-                     (push file files)
-                     (progn
-                       (format *error-output* "Error: File not found: ~a~%" file)
-                       (uiop:quit 1))))))
+    (do ((tail args (cdr tail)))
+        ((null tail))
+      (let ((opt (car tail)))
+        (cond
+          ((or (string= opt "-f") (string= opt "--file"))
+           (unless (cdr tail)
+             (format *error-output* "~aError: ~a requires a value~a~%" *red* opt *reset*)
+             (uiop:quit 1))
+           (let ((file (cadr tail)))
+             (if (probe-file file)
+                 (push (cons file nil) files)
+                 (progn
+                   (format *error-output* "Error: File not found: ~a~%" file)
+                   (uiop:quit 1))))
+           (setf tail (cdr tail)))
+          ((or (string= opt "-F") (string= opt "--file-path"))
+           (unless (cdr tail)
+             (format *error-output* "~aError: ~a requires a value~a~%" *red* opt *reset*)
+             (uiop:quit 1))
+           (let ((file (cadr tail)))
+             (if (probe-file file)
+                 (push (cons file t) files)
+                 (progn
+                   (format *error-output* "Error: File not found: ~a~%" file)
+                   (uiop:quit 1))))
+           (setf tail (cdr tail))))))
     (nreverse files)))
 
 (defun get-languages-cache-path ()
@@ -2524,7 +2545,8 @@ Preserves `paas` subcommand arguments (where -n means --lines) and exits on inva
                         (setf multiplexer "tmux"))
                        ((string= opt "--screen")
                         (setf multiplexer "screen"))
-                       ((string= opt "-f")
+                       ((or (string= opt "-f") (string= opt "--file")
+                            (string= opt "-F") (string= opt "--file-path"))
                         (when (cdr tail) (setf tail (cdr tail)))) ; already parsed
                        ((and (> (length opt) 0) (char= (char opt 0) #\-))
                         (format *error-output* "Unknown option: ~a~%" opt)
@@ -2671,7 +2693,9 @@ Preserves `paas` subcommand arguments (where -n means --lines) and exits on inva
                       ((and (string= opt "--redeploy") (cdr tail)) (setf redeploy-id (cadr tail) tail (cdr tail)))
                       ((and (string= opt "--bootstrap") (cdr tail)) (setf bootstrap (cadr tail) tail (cdr tail)))
                       ((and (string= opt "--bootstrap-file") (cdr tail)) (setf bootstrap-file (cadr tail) tail (cdr tail)))
-                      ((and (string= opt "-f") (cdr tail)) (setf tail (cdr tail))))))
+                      ((and (or (string= opt "-f") (string= opt "--file")
+                                (string= opt "-F") (string= opt "--file-path"))
+                            (cdr tail)) (setf tail (cdr tail))))))
                 (when (or (null redeploy-id) (and (> (length redeploy-id) 0) (char= (char redeploy-id 0) #\-)))
                   (format *error-output* "~aError: --redeploy requires service ID~a~%" *red* *reset*)
                   (uiop:quit 1))
@@ -2704,7 +2728,9 @@ Preserves `paas` subcommand arguments (where -n means --lines) and exits on inva
                        (setf vcpu (parse-vcpu-arg (cadr tail)) tail (cdr tail)))
                       ((and (or (string= opt "-e") (string= opt "--env")) (cdr tail)) (push (cadr tail) env-vars) (setf tail (cdr tail)))
                       ((and (string= opt "--env-file") (cdr tail)) (setf env-file (cadr tail) tail (cdr tail)))
-                      ((and (string= opt "-f") (cdr tail)) (setf tail (cdr tail))))))
+                      ((and (or (string= opt "-f") (string= opt "--file")
+                                (string= opt "-F") (string= opt "--file-path"))
+                            (cdr tail)) (setf tail (cdr tail))))))
                 (service-cmd "create" nil name ports bootstrap bootstrap-file service-type input-files (nreverse env-vars) env-file vcpu)))
              (t
                (format t "Error: Invalid service command~%")
@@ -2842,9 +2868,9 @@ Preserves `paas` subcommand arguments (where -n means --lines) and exits on inva
                (format t "~aError: Invalid image command~a~%" *red* *reset*)
                (uiop:quit 1))))
           (t
-            ;; Execute: un.lisp [-a|--artifacts] [-o|--output DIR] <source_file>
+            ;; Execute: un.lisp [-a|--artifacts] [-o|--output DIR] [-f|--file FILE] [-F|--file-path FILE] <source_file>
             ;; (-o DIR implies -a)
-            (let ((artifacts nil) (output-dir nil) (file nil))
+            (let ((artifacts nil) (output-dir nil) (input-files nil) (file nil))
               (loop while args
                     do (let ((opt (pop args)))
                          (cond
@@ -2855,16 +2881,34 @@ Preserves `paas` subcommand arguments (where -n means --lines) and exits on inva
                               (format *error-output* "Error: ~a requires DIR~%" opt)
                               (uiop:quit 2))
                             (setf output-dir (pop args) artifacts t))
+                           ((or (string= opt "-f") (string= opt "--file"))
+                            (unless (and args (plusp (length (first args))))
+                              (format *error-output* "Error: ~a requires FILE~%" opt)
+                              (uiop:quit 2))
+                            (let ((f (pop args)))
+                              (unless (probe-file f)
+                                (format *error-output* "Error: File not found: ~a~%" f)
+                                (uiop:quit 1))
+                              (push (cons f nil) input-files)))
+                           ((or (string= opt "-F") (string= opt "--file-path"))
+                            (unless (and args (plusp (length (first args))))
+                              (format *error-output* "Error: ~a requires FILE~%" opt)
+                              (uiop:quit 2))
+                            (let ((f (pop args)))
+                              (unless (probe-file f)
+                                (format *error-output* "Error: File not found: ~a~%" f)
+                                (uiop:quit 1))
+                              (push (cons f t) input-files)))
                            ((and (null file) (plusp (length opt)) (char/= (char opt 0) #\-))
                             (setf file opt))
                            (t
                             (format *error-output* "Error: unexpected argument: ~a~%" opt)
-                            (format *error-output* "Usage: un.lisp [-a] [-o DIR] <source_file>~%")
+                            (format *error-output* "Usage: un.lisp [-a] [-o DIR] [-f FILE] [-F FILE] <source_file>~%")
                             (uiop:quit 2)))))
               (unless file
                 (format *error-output* "Error: source file required~%")
                 (uiop:quit 2))
-              (execute-cmd file :artifacts artifacts :output-dir output-dir)))))))
+              (execute-cmd file :artifacts artifacts :output-dir output-dir :input-files (nreverse input-files))))))))
 
 (handler-case (main)
   (unsandbox-api-error (e)

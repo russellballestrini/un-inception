@@ -160,6 +160,7 @@ class Args {
   bool vcpuSpecified = false;
   List<String> env = [];
   List<String> files = [];
+  List<String> filePaths = [];
   bool artifacts = false;
   String? outputDir;
   bool sessionList = false;
@@ -1046,16 +1047,8 @@ Future<void> cmdExecute(Args args) async {
     }
   }
 
-  if (args.files.isNotEmpty) {
-    final inputFiles = <Map<String, String>>[];
-    for (final filepath in args.files) {
-      final content = await File(filepath).readAsBytes();
-      inputFiles.add({
-        'filename': filepath.split('/').last,
-        'content': base64Encode(content),
-      });
-    }
-    payload['input_files'] = inputFiles;
+  if (args.files.isNotEmpty || args.filePaths.isNotEmpty) {
+    payload['input_files'] = await buildInputFiles(args.files, args.filePaths);
   }
 
   if (args.artifacts) {
@@ -1230,21 +1223,8 @@ Future<void> cmdSession(Args args) async {
   }
 
   // Add input files
-  if (args.files.isNotEmpty) {
-    final inputFiles = <Map<String, String>>[];
-    for (final filepath in args.files) {
-      final file = File(filepath);
-      if (!await file.exists()) {
-        stderr.writeln('${red}Error: Input file not found: $filepath$reset');
-        exit(1);
-      }
-      final content = await file.readAsBytes();
-      inputFiles.add({
-        'filename': filepath.split('/').last,
-        'content': base64Encode(content),
-      });
-    }
-    payload['input_files'] = inputFiles;
+  if (args.files.isNotEmpty || args.filePaths.isNotEmpty) {
+    payload['input_files'] = await buildInputFiles(args.files, args.filePaths);
   }
 
   print('${yellow}Creating session...$reset');
@@ -1369,21 +1349,8 @@ Future<void> cmdService(Args args) async {
         exit(1);
       }
     }
-    if (args.files.isNotEmpty) {
-      final inputFiles = <Map<String, String>>[];
-      for (final filepath in args.files) {
-        final file = File(filepath);
-        if (!await file.exists()) {
-          stderr.writeln('${red}Error: Input file not found: $filepath$reset');
-          exit(1);
-        }
-        final content = await file.readAsBytes();
-        inputFiles.add({
-          'filename': filepath.split('/').last,
-          'content': base64Encode(content),
-        });
-      }
-      payload['input_files'] = inputFiles;
+    if (args.files.isNotEmpty || args.filePaths.isNotEmpty) {
+      payload['input_files'] = await buildInputFiles(args.files, args.filePaths);
     }
     await apiRequestCurl('/services/${validatePathSegment(args.serviceRedeploy)}/redeploy', 'POST', jsonEncode(payload), publicKey, secretKey);
     print('${green}Service redeploying: ${args.serviceRedeploy}$reset');
@@ -1513,21 +1480,8 @@ Future<void> cmdService(Args args) async {
     }
 
     // Add input files
-    if (args.files.isNotEmpty) {
-      final inputFiles = <Map<String, String>>[];
-      for (final filepath in args.files) {
-        final file = File(filepath);
-        if (!await file.exists()) {
-          stderr.writeln('${red}Error: Input file not found: $filepath$reset');
-          exit(1);
-        }
-        final content = await file.readAsBytes();
-        inputFiles.add({
-          'filename': filepath.split('/').last,
-          'content': base64Encode(content),
-        });
-      }
-      payload['input_files'] = inputFiles;
+    if (args.files.isNotEmpty || args.filePaths.isNotEmpty) {
+      payload['input_files'] = await buildInputFiles(args.files, args.filePaths);
     }
 
     final result = await apiRequestCurl('/services', 'POST', jsonEncode(payload), publicKey, secretKey);
@@ -2691,6 +2645,35 @@ String normalizeTargetOs(String value) {
   return os;
 }
 
+Future<List<Map<String, String>>> buildInputFiles(List<String> files, List<String> filePaths) async {
+  final inputFiles = <Map<String, String>>[];
+  for (final filepath in files) {
+    final file = File(filepath);
+    if (!await file.exists()) {
+      stderr.writeln('${red}Error: Input file not found: $filepath$reset');
+      exit(1);
+    }
+    final content = await file.readAsBytes();
+    inputFiles.add({
+      'filename': filepath.split(RegExp(r'[/\\]')).last,
+      'content': base64Encode(content),
+    });
+  }
+  for (final filepath in filePaths) {
+    final file = File(filepath);
+    if (!await file.exists()) {
+      stderr.writeln('${red}Error: Input file not found: $filepath$reset');
+      exit(1);
+    }
+    final content = await file.readAsBytes();
+    inputFiles.add({
+      'filename': filepath,
+      'content': base64Encode(content),
+    });
+  }
+  return inputFiles;
+}
+
 Args parseArgs(List<String> argv) {
   final args = Args();
   var i = 0;
@@ -2769,8 +2752,13 @@ Args parseArgs(List<String> argv) {
         args.env.add(requireArg(flag));
         break;
       case '-f':
+      case '--file':
       case '--files':
         args.files.add(requireArg(flag));
+        break;
+      case '-F':
+      case '--file-path':
+        args.filePaths.add(requireArg(flag));
         break;
       case '-a':
       case '--artifacts':
@@ -3129,7 +3117,8 @@ Usage: dart un.dart [options] <source_file>
 
 Execute options:
   -e KEY=VALUE      Set environment variable
-  -f FILE           Add input file
+  -f, --file FILE   Add input file
+  -F, --file-path FILE  Add input file with path preserved
   -a                Return artifacts
   -o DIR            Output directory for artifacts
   -n MODE           Network mode (zerotrust/semitrusted)

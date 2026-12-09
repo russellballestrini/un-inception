@@ -1810,7 +1810,7 @@ defmodule Un do
     IO.puts("  --account N    Use accounts.csv row N (bypasses env vars)")
     IO.puts("  --os OS        Target OS: linux (default) or freebsd (execute, session, service)")
     IO.puts("")
-    IO.puts("Execute options: -a/--artifacts, -o/--output DIR (implies -a), -e KEY=VALUE, -f FILE, -n MODE, -v N")
+    IO.puts("Execute options: -a/--artifacts, -o/--output DIR (implies -a), -e KEY=VALUE, -f/--file FILE, -F/--file-path FILE, -n MODE, -v N")
     IO.puts("Session options: --list, --kill ID, --freeze ID, --unfreeze ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --tmux, --screen, --snapshot ID, --restore ID")
     IO.puts("Service options: --list, --info ID, --logs ID, --tail ID, --name, --ports, --domains, --bootstrap, --dump-bootstrap ID [FILE], --dump-file FILE, -e KEY=VALUE, --env-file FILE")
     IO.puts("                --set-unfreeze-on-demand ID true|false")
@@ -2168,7 +2168,7 @@ defmodule Un do
         api_key = get_api_key()
         shell = get_opt(args, "--shell", "-s", "bash")
         network = get_opt(args, "--network", "-n", nil)
-        input_files = get_all_opts(args, "-f")
+        input_files = get_all_input_files(args)
 
         multiplexer =
           Enum.reduce(args, nil, fn
@@ -2231,7 +2231,11 @@ defmodule Un do
   defp validate_session_args([]), do: :ok
   defp validate_session_args(["--shell", _ | rest]), do: validate_session_args(rest)
   defp validate_session_args(["-s", _ | rest]), do: validate_session_args(rest)
-  defp validate_session_args(["-f", _ | rest]), do: validate_session_args(rest)
+  defp validate_session_args([flag, _ | rest]) when flag in ["-f", "--file", "-F", "--file-path"], do: validate_session_args(rest)
+  defp validate_session_args([flag]) when flag in ["-f", "--file", "-F", "--file-path"] do
+    IO.puts(:stderr, "#{@red}Error: #{flag} requires a value#{@reset}")
+    System.halt(1)
+  end
   defp validate_session_args(["-n", _ | rest]), do: validate_session_args(rest)
   defp validate_session_args(["--network", _ | rest]), do: validate_session_args(rest)
   defp validate_session_args(["-v", _ | rest]), do: validate_session_args(rest)
@@ -2372,11 +2376,25 @@ defmodule Un do
   end
 
   defp service_command(["--set-unfreeze-on-demand", service_id, enabled | _]) do
+    enabled_bool =
+      case String.downcase(enabled) do
+        v when v in ["true", "1", "yes", "on"] ->
+          true
+        v when v in ["false", "0", "no", "off"] ->
+          false
+        _ ->
+          IO.puts(:stderr, "#{@red}Error: --set-unfreeze-on-demand requires true|false|1|0|yes|no|on|off (got '#{enabled}')#{@reset}")
+          System.halt(1)
+      end
     api_key = get_api_key()
-    enabled_bool = String.downcase(enabled) in ["true", "1", "yes", "on"]
     json = "{\"unfreeze_on_demand\":#{enabled_bool}}"
     curl_patch(api_key, "/services/#{cli_resource_id(service_id)}", json)
     IO.puts("#{@green}Service unfreeze_on_demand set to #{enabled_bool}: #{service_id}#{@reset}")
+  end
+
+  defp service_command(["--set-unfreeze-on-demand" | _]) do
+    IO.puts(:stderr, "#{@red}Error: --set-unfreeze-on-demand requires service ID and true|false#{@reset}")
+    System.halt(1)
   end
 
   defp service_command(["--snapshot", service_id | rest]) do
@@ -2403,7 +2421,7 @@ defmodule Un do
     api_key = get_api_key()
     bootstrap = get_opt(rest, "--bootstrap", nil, nil)
     bootstrap_file = get_opt(rest, "--bootstrap-file", nil, nil)
-    input_files = get_all_opts(rest, "-f")
+    input_files = get_all_input_files(rest)
 
     bootstrap_part = if bootstrap, do: "\"bootstrap\":\"#{escape_json(bootstrap)}\"", else: nil
     bootstrap_content_part =
@@ -2563,7 +2581,7 @@ defmodule Un do
     network = get_opt(args, "--network", "-n", nil)
     vcpu = get_opt(args, "--vcpu", "-v", nil)
     service_type = get_opt(args, "--type", nil, nil)
-    input_files = get_all_opts(args, "-f")
+    input_files = get_all_input_files(args)
     envs = get_all_opts(args, ["-e", "--env"])
     env_file = get_opt(args, "--env-file", nil, nil)
 
@@ -3694,10 +3712,14 @@ defmodule Un do
   defp build_input_files_json([]), do: ""
   defp build_input_files_json(files) do
     file_jsons = files
-      |> Enum.map(fn f ->
-        b64 = read_and_base64(f)
-        basename = Path.basename(f)
-        "{\"filename\":\"#{escape_json(basename)}\",\"content\":\"#{b64}\"}"
+      |> Enum.map(fn
+        {:preserve_path, f} ->
+          b64 = read_and_base64(f)
+          "{\"filename\":\"#{escape_json(f)}\",\"content\":\"#{b64}\"}"
+        f ->
+          b64 = read_and_base64(f)
+          basename = Path.basename(f)
+          "{\"filename\":\"#{escape_json(basename)}\",\"content\":\"#{b64}\"}"
       end)
       |> Enum.join(",")
     ",\"input_files\":[#{file_jsons}]"
@@ -4003,8 +4025,11 @@ defmodule Un do
     end
   end
 
-  defp parse_exec_args(["-f", path | rest], file, opts),
+  defp parse_exec_args([flag, path | rest], file, opts) when flag in ["-f", "--file"],
     do: parse_exec_args(rest, file, %{opts | input_files: [path | opts.input_files]})
+
+  defp parse_exec_args([flag, path | rest], file, opts) when flag in ["-F", "--file-path"],
+    do: parse_exec_args(rest, file, %{opts | input_files: [{:preserve_path, path} | opts.input_files]})
 
   defp parse_exec_args([flag, mode | rest], file, opts) when flag in ["-n", "--network"],
     do: parse_exec_args(rest, file, Map.put(opts, :network, mode))
@@ -4013,7 +4038,7 @@ defmodule Un do
     do: parse_exec_args(rest, file, Map.put(opts, :vcpu, cli_vcpu(n)))
 
   defp parse_exec_args([flag | _rest], _file, _opts)
-       when flag in ["-s", "-o", "--output", "-e", "--env", "-f", "-n", "--network", "-v", "--vcpu"] do
+       when flag in ["-s", "-o", "--output", "-e", "--env", "-f", "--file", "-F", "--file-path", "-n", "--network", "-v", "--vcpu"] do
     IO.puts(:stderr, "Error: #{flag} requires a value")
     System.halt(1)
   end
@@ -4057,6 +4082,27 @@ defmodule Un do
 
   defp get_all_opts([_arg | rest], flag, acc) do
     get_all_opts(rest, flag, acc)
+  end
+
+  defp get_all_input_files(args), do: get_all_input_files(args, [])
+
+  defp get_all_input_files([], acc), do: Enum.reverse(acc)
+
+  defp get_all_input_files([flag], _acc) when flag in ["-f", "--file", "-F", "--file-path"] do
+    IO.puts(:stderr, "#{@red}Error: #{flag} requires a value#{@reset}")
+    System.halt(1)
+  end
+
+  defp get_all_input_files([flag, path | rest], acc) when flag in ["-f", "--file"] do
+    get_all_input_files(rest, [path | acc])
+  end
+
+  defp get_all_input_files([flag, path | rest], acc) when flag in ["-F", "--file-path"] do
+    get_all_input_files(rest, [{:preserve_path, path} | acc])
+  end
+
+  defp get_all_input_files([_arg | rest], acc) do
+    get_all_input_files(rest, acc)
   end
 
   defp check_clock_drift(response) do

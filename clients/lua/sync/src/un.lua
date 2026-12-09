@@ -1936,7 +1936,7 @@ local function run_file(filename, target_os, exec_opts)
         os.exit(1)
     end
 
-    local result = Un.execute(lang, code, { os = target_os, return_artifact = exec_opts.return_artifact })
+    local result = Un.execute(lang, code, { os = target_os, return_artifact = exec_opts.return_artifact, input_files = exec_opts.input_files })
     finish_execute(result, exec_opts)
 end
 
@@ -2215,6 +2215,23 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 exec_opts.output_dir = args[k + 1]
                 exec_opts.return_artifact = true
                 k = k + 1
+            elseif a == "-f" or a == "--file" or a == "--files" or a == "-F" or a == "--file-path" then
+                if k + 1 > #args or not args[k + 1] or args[k + 1] == "" then
+                    io.stderr:write(RED .. "Error: " .. a .. " requires a file path" .. RESET .. "\n")
+                    os.exit(1)
+                end
+                local fpath = args[k + 1]
+                local fh = io.open(fpath, "rb")
+                if not fh then
+                    io.stderr:write(RED .. "Error: Input file not found: " .. tostring(fpath) .. RESET .. "\n")
+                    os.exit(1)
+                end
+                local fcontent = fh:read("*a")
+                fh:close()
+                exec_opts.input_files = exec_opts.input_files or {}
+                local fname = (a == "-F" or a == "--file-path") and fpath or (fpath:match("([^/\\]+)$") or fpath)
+                table.insert(exec_opts.input_files, { filename = fname, content = base64_encode(fcontent) })
+                k = k + 1
             else
                 table.insert(kept, a)
             end
@@ -2383,9 +2400,11 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 multiplexer = "tmux"
             elseif args[i] == "--screen" then
                 multiplexer = "screen"
-            elseif args[i] == "-f" or args[i] == "--file" or args[i] == "--files" then
+            elseif args[i] == "-f" or args[i] == "--file" or args[i] == "--files"
+                or args[i] == "-F" or args[i] == "--file-path" then
+                local flag = args[i]
                 if i + 1 > #args or not args[i + 1] or args[i + 1] == "" then
-                    io.stderr:write(RED .. "Error: " .. args[i] .. " requires a file path" .. RESET .. "\n")
+                    io.stderr:write(RED .. "Error: " .. flag .. " requires a file path" .. RESET .. "\n")
                     os.exit(1)
                 end
                 local fpath = args[i + 1]
@@ -2398,7 +2417,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 local fcontent = fh:read("*a")
                 fh:close()
                 input_files = input_files or {}
-                local fname = fpath:match("([^/\\]+)$") or fpath
+                local fname = (flag == "-F" or flag == "--file-path") and fpath or (fpath:match("([^/\\]+)$") or fpath)
                 table.insert(input_files, { filename = fname, content = base64_encode(fcontent) })
             elseif args[i] == "-n" or args[i] == "--network" then
                 if i + 1 > #args or not args[i + 1] or args[i + 1] == "" then
@@ -2732,9 +2751,11 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 create.env_file = fh:read("*a")
                 fh:close()
                 i = i + 1
-            elseif args[i] == "-f" or args[i] == "--files" then
+            elseif args[i] == "-f" or args[i] == "--file" or args[i] == "--files"
+                or args[i] == "-F" or args[i] == "--file-path" then
+                local flag = args[i]
                 if i + 1 > #args or not args[i + 1] or args[i + 1] == "" then
-                    io.stderr:write(RED .. "Error: " .. args[i] .. " requires a file path" .. RESET .. "\n")
+                    io.stderr:write(RED .. "Error: " .. flag .. " requires a file path" .. RESET .. "\n")
                     os.exit(1)
                 end
                 local fpath = args[i + 1]
@@ -2746,7 +2767,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 local fcontent = fh:read("*a")
                 fh:close()
                 create.input_files = create.input_files or {}
-                local fname = fpath:match("([^/\\]+)$") or fpath
+                local fname = (flag == "-F" or flag == "--file-path") and fpath or (fpath:match("([^/\\]+)$") or fpath)
                 table.insert(create.input_files, { filename = fname, content = base64_encode(fcontent) })
                 i = i + 1
             end
@@ -3318,7 +3339,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             io.stderr:write(RED .. "Error: -s requires language and code" .. RESET .. "\n")
             os.exit(1)
         end
-        local result = Un.execute(lang, code, { os = target_os, return_artifact = exec_opts.return_artifact })
+        local result = Un.execute(lang, code, { os = target_os, return_artifact = exec_opts.return_artifact, input_files = exec_opts.input_files })
         finish_execute(result, exec_opts)
     elseif cmd == "--help" or cmd == "-h" then
         print("Usage: lua un.lua [options] <source_file>")

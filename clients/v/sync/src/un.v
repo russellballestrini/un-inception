@@ -289,8 +289,8 @@ fn base64_encode_file(filename string) string {
 	return base64.encode(data)
 }
 
-fn build_input_files_json(files []string) string {
-	if files.len == 0 {
+fn build_input_files_json(files []string, files_path []string) string {
+	if files.len == 0 && files_path.len == 0 {
 		return ''
 	}
 	mut entries := []string{}
@@ -298,6 +298,10 @@ fn build_input_files_json(files []string) string {
 		basename := os.file_name(f)
 		content := base64_encode_file(f)
 		entries << '{"filename":"${escape_json(basename)}","content":"${escape_json(content)}"}'
+	}
+	for f in files_path {
+		content := base64_encode_file(f)
+		entries << '{"filename":"${escape_json(f)}","content":"${escape_json(content)}"}'
 	}
 	return ',"input_files":[' + entries.join(',') + ']'
 }
@@ -1147,7 +1151,7 @@ fn cmd_key(buy_credit bool, api_key string) {
 	println('Time Remaining: ${remaining}')
 }
 
-fn cmd_execute(source_file string, envs []string, artifacts bool, out_dir string, network string, vcpu int, target_os string, api_key string) {
+fn cmd_execute(source_file string, envs []string, artifacts bool, out_dir string, network string, vcpu int, target_os string, api_key string, input_files []string, input_files_path []string) {
 	lang := detect_language(source_file) or {
 		eprintln('${red}Error: ${err}${reset}')
 		exit(1)
@@ -1192,6 +1196,7 @@ fn cmd_execute(source_file string, envs []string, artifacts bool, out_dir string
 	if target_os != '' {
 		json += ',"os":"${escape_json(target_os)}"'
 	}
+	json += build_input_files_json(input_files, input_files_path)
 	json += '}'
 
 	pub_key := public_key_for(api_key)
@@ -1497,7 +1502,7 @@ fn resolve_exec_body(response string, pub_key string, secret_key string, what st
 	return response
 }
 
-fn cmd_session(list bool, kill string, freeze string, unfreeze string, boost string, unboost string, execute string, command string, shell string, network string, vcpu int, target_os string, tmux bool, screen bool, input_files []string, api_key string) {
+fn cmd_session(list bool, kill string, freeze string, unfreeze string, boost string, unboost string, execute string, command string, shell string, network string, vcpu int, target_os string, tmux bool, screen bool, input_files []string, input_files_path []string, api_key string) {
 	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
 	require_path_ids([kill, freeze, unfreeze, boost, unboost, execute])
@@ -1603,7 +1608,7 @@ fn cmd_session(list bool, kill string, freeze string, unfreeze string, boost str
 	} else if screen {
 		json += ',"multiplexer":"screen"'
 	}
-	json += build_input_files_json(input_files)
+	json += build_input_files_json(input_files, input_files_path)
 	json += '}'
 
 	println('${yellow}Creating session...${reset}')
@@ -1612,7 +1617,7 @@ fn cmd_session(list bool, kill string, freeze string, unfreeze string, boost str
 	println(exec_curl_body(cmd, json))
 }
 
-fn cmd_service(name string, ports string, service_type string, bootstrap string, bootstrap_file string, list bool, info string, logs string, tail string, sleep string, wake string, destroy string, lock_id string, unlock_id string, resize string, redeploy string, execute string, command string, dump_bootstrap string, dump_file string, network string, vcpu int, target_os string, input_files []string, svc_envs []string, svc_env_file string, unfreeze_on_demand bool, set_unfreeze_on_demand_id string, set_unfreeze_on_demand_enabled string, api_key string, domains string) {
+fn cmd_service(name string, ports string, service_type string, bootstrap string, bootstrap_file string, list bool, info string, logs string, tail string, sleep string, wake string, destroy string, lock_id string, unlock_id string, resize string, redeploy string, execute string, command string, dump_bootstrap string, dump_file string, network string, vcpu int, target_os string, input_files []string, input_files_path []string, svc_envs []string, svc_env_file string, unfreeze_on_demand bool, set_unfreeze_on_demand_id string, set_unfreeze_on_demand_enabled string, api_key string, domains string) {
 	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
 	require_path_ids([info, logs, tail, sleep, wake, destroy, lock_id, unlock_id, resize, redeploy, execute,
@@ -1721,7 +1726,7 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 			parts << '"bootstrap_content":"${escape_json(boot_code)}"'
 		}
 		mut json := '{' + parts.join(',')
-		files_json := build_input_files_json(input_files)
+		files_json := build_input_files_json(input_files, input_files_path)
 		if files_json != '' {
 			// files_json starts with ','; drop it when it is our first field
 			json += if parts.len == 0 { files_json[1..] } else { files_json }
@@ -1837,7 +1842,7 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 		if unfreeze_on_demand {
 			json += ',"unfreeze_on_demand":true'
 		}
-		json += build_input_files_json(input_files)
+		json += build_input_files_json(input_files, input_files_path)
 		json += '}'
 
 		println('${yellow}Creating service...${reset}')
@@ -3340,6 +3345,7 @@ fn main() {
 		mut hot := false
 
 		mut input_files := []string{}
+		mut input_files_path := []string{}
 		mut i := 2
 		for i < args.len {
 			match args[i] {
@@ -3456,11 +3462,21 @@ fn main() {
 				'--account' {
 					i++  // already handled in first pass
 				}
-				'-f' {
-					f := require_arg(args, i, '-f')
+				'-f', '--file' {
+					f := require_arg(args, i, args[i])
 					i++
 					if os.exists(f) {
 						input_files << f
+					} else {
+						eprintln('Error: File not found: ${f}')
+						exit(1)
+					}
+				}
+				'-F', '--file-path' {
+					f := require_arg(args, i, args[i])
+					i++
+					if os.exists(f) {
+						input_files_path << f
 					} else {
 						eprintln('Error: File not found: ${f}')
 						exit(1)
@@ -3476,7 +3492,7 @@ fn main() {
 			return
 		}
 
-		cmd_session(list, kill, freeze, unfreeze, boost, unboost, execute, command, shell, network, vcpu, target_os, tmux, screen, input_files, api_key)
+		cmd_session(list, kill, freeze, unfreeze, boost, unboost, execute, command, shell, network, vcpu, target_os, tmux, screen, input_files, input_files_path, api_key)
 		return
 	}
 
@@ -3504,6 +3520,7 @@ fn main() {
 		mut network := ''
 		mut vcpu := 0
 		mut input_files := []string{}
+		mut input_files_path := []string{}
 		mut svc_envs := []string{}
 		mut svc_env_file := ''
 		mut env_action := ''
@@ -3672,11 +3689,21 @@ fn main() {
 				'--account' {
 					i++  // already handled in first pass
 				}
-				'-f' {
-					f := require_arg(args, i, '-f')
+				'-f', '--file' {
+					f := require_arg(args, i, args[i])
 					i++
 					if os.exists(f) {
 						input_files << f
+					} else {
+						eprintln('Error: File not found: ${f}')
+						exit(1)
+					}
+				}
+				'-F', '--file-path' {
+					f := require_arg(args, i, args[i])
+					i++
+					if os.exists(f) {
+						input_files_path << f
 					} else {
 						eprintln('Error: File not found: ${f}')
 						exit(1)
@@ -3699,7 +3726,7 @@ fn main() {
 		}
 
 		cmd_service(name, ports, service_type, bootstrap, bootstrap_file, list, info, logs, tail, sleep, wake, destroy, lock_id, unlock_id, resize, redeploy, execute, command, dump_bootstrap, dump_file, network,
-			vcpu, target_os, input_files, svc_envs, svc_env_file, unfreeze_on_demand, set_unfreeze_on_demand_id, set_unfreeze_on_demand_enabled, api_key, domains)
+			vcpu, target_os, input_files, input_files_path, svc_envs, svc_env_file, unfreeze_on_demand, set_unfreeze_on_demand_id, set_unfreeze_on_demand_enabled, api_key, domains)
 		return
 	}
 
@@ -4002,6 +4029,8 @@ fn main() {
 
 	// Execute mode
 	mut envs := []string{}
+	mut input_files := []string{}
+	mut input_files_path := []string{}
 	mut artifacts := false
 	mut out_dir := ''
 	mut network := ''
@@ -4014,6 +4043,26 @@ fn main() {
 			'-e', '--env' {
 				envs << require_arg(args, i, args[i])
 				i++
+			}
+			'-f', '--file' {
+				f := require_arg(args, i, args[i])
+				i++
+				if os.exists(f) {
+					input_files << f
+				} else {
+					eprintln('Error: File not found: ${f}')
+					exit(1)
+				}
+			}
+			'-F', '--file-path' {
+				f := require_arg(args, i, args[i])
+				i++
+				if os.exists(f) {
+					input_files_path << f
+				} else {
+					eprintln('Error: File not found: ${f}')
+					exit(1)
+				}
 			}
 			'-a', '--artifacts' {
 				artifacts = true
@@ -4071,5 +4120,5 @@ fn main() {
 		exit(1)
 	}
 
-	cmd_execute(source_file, envs, artifacts, out_dir, network, vcpu, target_os, api_key)
+	cmd_execute(source_file, envs, artifacts, out_dir, network, vcpu, target_os, api_key, input_files, input_files_path)
 }

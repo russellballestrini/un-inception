@@ -775,6 +775,37 @@ def cmd_service_env(args)
   end
 end
 
+def build_input_files(args) : Array(JSON::Any)
+  input_files = [] of JSON::Any
+  if files = args[:files]?.as?(Array(String))
+    files.each do |filepath|
+      unless File.exists?(filepath)
+        STDERR.puts "#{RED}Error: Input file not found: #{filepath}#{RESET}"
+        exit 1
+      end
+      content = Base64.strict_encode(File.read(filepath))
+      input_files << JSON.parse({
+        filename: File.basename(filepath),
+        content: content
+      }.to_json)
+    end
+  end
+  if files_path = args[:files_path]?.as?(Array(String))
+    files_path.each do |filepath|
+      unless File.exists?(filepath)
+        STDERR.puts "#{RED}Error: Input file not found: #{filepath}#{RESET}"
+        exit 1
+      end
+      content = Base64.strict_encode(File.read(filepath))
+      input_files << JSON.parse({
+        filename: filepath,
+        content: content
+      }.to_json)
+    end
+  end
+  input_files
+end
+
 def cmd_execute(args)
   public_key, secret_key = get_api_keys(args[:api_key]?.as?(String), args_public_key: args[:public_key]?.as?(String), account: args[:account]?.as?(Int32))
 
@@ -810,22 +841,9 @@ def cmd_execute(args)
   end
 
   # Add input files
-  if files = args[:files]?.as?(Array(String))
-    input_files = [] of JSON::Any
-    files.each do |filepath|
-      unless File.exists?(filepath)
-        STDERR.puts "#{RED}Error: Input file not found: #{filepath}#{RESET}"
-        exit 1
-      end
-      content = Base64.strict_encode(File.read(filepath))
-      input_files << JSON.parse({
-        filename: File.basename(filepath),
-        content: content
-      }.to_json)
-    end
-    unless input_files.empty?
-      payload.as_h["input_files"] = JSON.parse(input_files.to_json)
-    end
+  input_files = build_input_files(args)
+  unless input_files.empty?
+    payload.as_h["input_files"] = JSON.parse(input_files.to_json)
   end
 
   # Add options (-o DIR implies -a)
@@ -1015,22 +1033,9 @@ def cmd_session(args)
   end
 
   # Add input files
-  if files = args[:files]?.as?(Array(String))
-    input_files = [] of JSON::Any
-    files.each do |filepath|
-      unless File.exists?(filepath)
-        STDERR.puts "#{RED}Error: Input file not found: #{filepath}#{RESET}"
-        exit 1
-      end
-      content = Base64.strict_encode(File.read(filepath))
-      input_files << JSON.parse({
-        filename: File.basename(filepath),
-        content: content
-      }.to_json)
-    end
-    unless input_files.empty?
-      payload.as_h["input_files"] = JSON.parse(input_files.to_json)
-    end
+  input_files = build_input_files(args)
+  unless input_files.empty?
+    payload.as_h["input_files"] = JSON.parse(input_files.to_json)
   end
 
   puts "#{YELLOW}Creating session...#{RESET}"
@@ -2215,22 +2220,9 @@ def cmd_service(args)
         exit 1
       end
     end
-    if files = args[:files]?.as?(Array(String))
-      input_files = [] of JSON::Any
-      files.each do |filepath|
-        unless File.exists?(filepath)
-          STDERR.puts "#{RED}Error: Input file not found: #{filepath}#{RESET}"
-          exit 1
-        end
-        content = Base64.strict_encode(File.read(filepath))
-        input_files << JSON.parse({
-          filename: File.basename(filepath),
-          content: content
-        }.to_json)
-      end
-      unless input_files.empty?
-        payload.as_h["input_files"] = JSON.parse(input_files.to_json)
-      end
+    input_files = build_input_files(args)
+    unless input_files.empty?
+      payload.as_h["input_files"] = JSON.parse(input_files.to_json)
     end
     result = api_request("/services/#{path_id(redeploy_id)}/redeploy", public_key, secret_key, method: "POST", data: payload)
     puts "#{GREEN}Service redeployed: #{redeploy_id}#{RESET}"
@@ -2313,22 +2305,9 @@ def cmd_service(args)
     end
 
     # Add input files
-    if files = args[:files]?.as?(Array(String))
-      input_files = [] of JSON::Any
-      files.each do |filepath|
-        unless File.exists?(filepath)
-          STDERR.puts "#{RED}Error: Input file not found: #{filepath}#{RESET}"
-          exit 1
-        end
-        content = Base64.strict_encode(File.read(filepath))
-        input_files << JSON.parse({
-          filename: File.basename(filepath),
-          content: content
-        }.to_json)
-      end
-      unless input_files.empty?
-        payload.as_h["input_files"] = JSON.parse(input_files.to_json)
-      end
+    input_files = build_input_files(args)
+    unless input_files.empty?
+      payload.as_h["input_files"] = JSON.parse(input_files.to_json)
     end
 
     # Create service
@@ -2449,6 +2428,7 @@ def main
     :network => nil,
     :env => [] of String,
     :files => [] of String,
+    :files_path => [] of String,
     :artifacts => false,
     :output_dir => nil,
     :command => nil,
@@ -2564,7 +2544,20 @@ def main
       args[:env].as(Array(String)) << e
       args[:svc_envs].as(Array(String)) << e
     }
-    opts.on("-f FILE", "--files=FILE", "Input file") { |f| args[:files].as(Array(String)) << f }
+    opts.on("-f FILE", "--file=FILE", "Input file") { |f|
+      if f.empty?
+        STDERR.puts "#{RED}Error: --file requires a file path#{RESET}"
+        exit 1
+      end
+      args[:files].as(Array(String)) << f
+    }
+    opts.on("-F FILE", "--file-path=FILE", "Input file preserving relative path") { |f|
+      if f.empty?
+        STDERR.puts "#{RED}Error: --file-path requires a file path#{RESET}"
+        exit 1
+      end
+      args[:files_path].as(Array(String)) << f
+    }
     opts.on("-a", "--artifacts", "Return artifacts") { args[:artifacts] = true }
     opts.on("-o DIR", "--output-dir=DIR", "Output directory") { |d| args[:output_dir] = d }
     opts.on("--output=DIR", "Output directory (alias of --output-dir)") { |d| args[:output_dir] = d }

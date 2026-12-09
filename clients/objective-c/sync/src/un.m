@@ -2422,12 +2422,53 @@ static NSInteger UNParseAccountIndex(NSString* raw) {
     return val;
 }
 
+static NSArray* UNBuildInputFilesCLI(NSArray* inputFiles, NSArray* inputFilesPath) {
+    NSFileManager* fm = [NSFileManager defaultManager];
+    NSMutableArray* files = [NSMutableArray array];
+    {
+        NSEnumerator* filepathEnum = [inputFiles objectEnumerator];
+        NSString* filepath;
+        while ((filepath = [filepathEnum nextObject]) != nil) {
+            if (![fm fileExistsAtPath:filepath]) {
+                fprintf(stderr, "%sError: Input file not found: %s%s\n",
+                        [RED UTF8String], [filepath UTF8String], [RESET UTF8String]);
+                exit(1);
+            }
+            NSData* content = [NSData dataWithContentsOfFile:filepath];
+            NSString* b64Content = [content base64EncodedStringWithOptions:0];
+            [files addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                [filepath lastPathComponent], @"filename",
+                b64Content, @"content",
+                nil]];
+        }
+    }
+    {
+        NSEnumerator* filepathEnum = [inputFilesPath objectEnumerator];
+        NSString* filepath;
+        while ((filepath = [filepathEnum nextObject]) != nil) {
+            if (![fm fileExistsAtPath:filepath]) {
+                fprintf(stderr, "%sError: Input file not found: %s%s\n",
+                        [RED UTF8String], [filepath UTF8String], [RESET UTF8String]);
+                exit(1);
+            }
+            NSData* content = [NSData dataWithContentsOfFile:filepath];
+            NSString* b64Content = [content base64EncodedStringWithOptions:0];
+            [files addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                filepath, @"filename",
+                b64Content, @"content",
+                nil]];
+        }
+    }
+    return files;
+}
+
 void cmdExecute(NSArray* args) {
     NSString* publicKey, *secretKey;
     UNGetApiKeysCLI(&publicKey, &secretKey);
     NSString* sourceFile = nil;
     NSMutableDictionary* envVars = [NSMutableDictionary dictionary];
     NSMutableArray* inputFiles = [NSMutableArray array];
+    NSMutableArray* inputFilesPath = [NSMutableArray array];
     BOOL artifacts = NO;
     NSString* outputDir = @".";
     NSString* network = nil;
@@ -2442,8 +2483,18 @@ void cmdExecute(NSArray* args) {
                 if ([parts count] >= 2) {
                     [envVars setObject:[[parts subarrayWithRange:NSMakeRange(1, [parts count] - 1)] componentsJoinedByString:@"="] forKey:[parts objectAtIndex:0]];
                 }
-            } else if ([arg isEqualToString:@"-f"] && i + 1 < [args count]) {
+            } else if ([arg isEqualToString:@"-f"] || [arg isEqualToString:@"--file"]) {
+                if (i + 1 >= [args count]) {
+                    fprintf(stderr, "%sError: %s requires a file path%s\n", [RED UTF8String], [arg UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
                 [inputFiles addObject:[args objectAtIndex:++i]];
+            } else if ([arg isEqualToString:@"-F"] || [arg isEqualToString:@"--file-path"]) {
+                if (i + 1 >= [args count]) {
+                    fprintf(stderr, "%sError: %s requires a file path%s\n", [RED UTF8String], [arg UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                [inputFilesPath addObject:[args objectAtIndex:++i]];
             } else if ([arg isEqualToString:@"-a"] || [arg isEqualToString:@"--artifacts"]) {
                 artifacts = YES;
             } else if ([arg isEqualToString:@"-o"] || [arg isEqualToString:@"--output"] || [arg isEqualToString:@"--output-dir"]) {
@@ -2500,26 +2551,8 @@ void cmdExecute(NSArray* args) {
         [payload setObject:envVars forKey:@"env"];
     }
 
-    if ([inputFiles count] > 0) {
-        NSMutableArray* files = [NSMutableArray array];
-        {
-            NSEnumerator* filepathEnum = [inputFiles objectEnumerator];
-            NSString* filepath;
-            while ((filepath = [filepathEnum nextObject]) != nil) {
-                if (![fm fileExistsAtPath:filepath]) {
-                    fprintf(stderr, "%sError: Input file not found: %s%s\n",
-                            [RED UTF8String], [filepath UTF8String], [RESET UTF8String]);
-                    exit(1);
-                }
-                NSData* content = [NSData dataWithContentsOfFile:filepath];
-                NSString* b64Content = [content base64EncodedStringWithOptions:0];
-                [files addObject:[NSDictionary dictionaryWithObjectsAndKeys:
-                    [filepath lastPathComponent], @"filename",
-                    b64Content, @"content",
-                    nil]];
-            }
-        }
-        [payload setObject:files forKey:@"input_files"];
+    if ([inputFiles count] > 0 || [inputFilesPath count] > 0) {
+        [payload setObject:UNBuildInputFilesCLI(inputFiles, inputFilesPath) forKey:@"input_files"];
     }
 
     if (artifacts) [payload setObject:[NSNumber numberWithBool:YES] forKey:@"return_artifact"];
@@ -2647,6 +2680,7 @@ void cmdSession(NSArray* args) {
     NSString* network = nil;
     int vcpu = 0;
     NSMutableArray* inputFiles = [NSMutableArray array];
+    NSMutableArray* inputFilesPath = [NSMutableArray array];
 
     {
         NSUInteger i;
@@ -2721,8 +2755,18 @@ void cmdSession(NSArray* args) {
                 tmux = YES;
             } else if ([arg isEqualToString:@"--screen"]) {
                 screen = YES;
-            } else if ([arg isEqualToString:@"-f"] && i + 1 < [args count]) {
+            } else if ([arg isEqualToString:@"-f"] || [arg isEqualToString:@"--file"]) {
+                if (i + 1 >= [args count]) {
+                    fprintf(stderr, "%sError: %s requires a file path%s\n", [RED UTF8String], [arg UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
                 [inputFiles addObject:[args objectAtIndex:++i]];
+            } else if ([arg isEqualToString:@"-F"] || [arg isEqualToString:@"--file-path"]) {
+                if (i + 1 >= [args count]) {
+                    fprintf(stderr, "%sError: %s requires a file path%s\n", [RED UTF8String], [arg UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                [inputFilesPath addObject:[args objectAtIndex:++i]];
             } else if (([arg isEqualToString:@"-n"] || [arg isEqualToString:@"--network"]) && i + 1 < [args count]) {
                 network = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"-v"] || [arg isEqualToString:@"--vcpu"]) {
@@ -2926,27 +2970,8 @@ void cmdSession(NSArray* args) {
         [payload setObject:@"screen" forKey:@"multiplexer"];
     }
 
-    if ([inputFiles count] > 0) {
-        NSFileManager* fm = [NSFileManager defaultManager];
-        NSMutableArray* files = [NSMutableArray array];
-        {
-            NSEnumerator* filepathEnum = [inputFiles objectEnumerator];
-            NSString* filepath;
-            while ((filepath = [filepathEnum nextObject]) != nil) {
-                if (![fm fileExistsAtPath:filepath]) {
-                    fprintf(stderr, "%sError: Input file not found: %s%s\n",
-                            [RED UTF8String], [filepath UTF8String], [RESET UTF8String]);
-                    exit(1);
-                }
-                NSData* content = [NSData dataWithContentsOfFile:filepath];
-                NSString* b64Content = [content base64EncodedStringWithOptions:0];
-                [files addObject:[NSDictionary dictionaryWithObjectsAndKeys:
-                    [filepath lastPathComponent], @"filename",
-                    b64Content, @"content",
-                    nil]];
-            }
-        }
-        [payload setObject:files forKey:@"input_files"];
+    if ([inputFiles count] > 0 || [inputFilesPath count] > 0) {
+        [payload setObject:UNBuildInputFilesCLI(inputFiles, inputFilesPath) forKey:@"input_files"];
     }
 
     printf("%sCreating session...%s\n", [YELLOW UTF8String], [RESET UTF8String]);
@@ -3001,6 +3026,7 @@ void cmdService(NSArray* args) {
     NSString* setUnfreezeOnDemandId = nil;
     BOOL setUnfreezeOnDemandEnabled = NO;
     NSMutableArray* inputFiles = [NSMutableArray array];
+    NSMutableArray* inputFilesPath = [NSMutableArray array];
     NSMutableArray* envVars = [NSMutableArray array];
     NSString* envFile = nil;
 
@@ -3126,8 +3152,18 @@ void cmdService(NSArray* args) {
                 bootstrap = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--bootstrap-file"] && i + 1 < [args count]) {
                 bootstrapFile = [args objectAtIndex:++i];
-            } else if ([arg isEqualToString:@"-f"] && i + 1 < [args count]) {
+            } else if ([arg isEqualToString:@"-f"] || [arg isEqualToString:@"--file"]) {
+                if (i + 1 >= [args count]) {
+                    fprintf(stderr, "%sError: %s requires a file path%s\n", [RED UTF8String], [arg UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
                 [inputFiles addObject:[args objectAtIndex:++i]];
+            } else if ([arg isEqualToString:@"-F"] || [arg isEqualToString:@"--file-path"]) {
+                if (i + 1 >= [args count]) {
+                    fprintf(stderr, "%sError: %s requires a file path%s\n", [RED UTF8String], [arg UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                [inputFilesPath addObject:[args objectAtIndex:++i]];
             } else if (([arg isEqualToString:@"-e"] || [arg isEqualToString:@"--env"]) && i + 1 < [args count]) {
                 [envVars addObject:[args objectAtIndex:++i]];
             } else if ([arg isEqualToString:@"--env-file"] && i + 1 < [args count]) {
@@ -3319,27 +3355,8 @@ void cmdService(NSArray* args) {
             }
             [payload setObject:content forKey:@"bootstrap_content"];
         }
-        if ([inputFiles count] > 0) {
-            NSFileManager* fm = [NSFileManager defaultManager];
-            NSMutableArray* files = [NSMutableArray array];
-            {
-                NSEnumerator* filepathEnum = [inputFiles objectEnumerator];
-                NSString* filepath;
-                while ((filepath = [filepathEnum nextObject]) != nil) {
-                    if (![fm fileExistsAtPath:filepath]) {
-                        fprintf(stderr, "%sError: Input file not found: %s%s\n",
-                                [RED UTF8String], [filepath UTF8String], [RESET UTF8String]);
-                        exit(1);
-                    }
-                    NSData* content = [NSData dataWithContentsOfFile:filepath];
-                    NSString* b64Content = [content base64EncodedStringWithOptions:0];
-                    [files addObject:[NSDictionary dictionaryWithObjectsAndKeys:
-                        [filepath lastPathComponent], @"filename",
-                        b64Content, @"content",
-                        nil]];
-                }
-            }
-            [payload setObject:files forKey:@"input_files"];
+        if ([inputFiles count] > 0 || [inputFilesPath count] > 0) {
+            [payload setObject:UNBuildInputFilesCLI(inputFiles, inputFilesPath) forKey:@"input_files"];
         }
         apiRequestCLI(endpoint, @"POST", payload, publicKey, secretKey);
         printf("%sService redeployed: %s%s\n", [GREEN UTF8String], [redeployId UTF8String], [RESET UTF8String]);
@@ -3555,27 +3572,8 @@ void cmdService(NSArray* args) {
             }
         }
 
-        if ([inputFiles count] > 0) {
-            NSFileManager* fm = [NSFileManager defaultManager];
-            NSMutableArray* files = [NSMutableArray array];
-            {
-                NSEnumerator* filepathEnum = [inputFiles objectEnumerator];
-                NSString* filepath;
-                while ((filepath = [filepathEnum nextObject]) != nil) {
-                    if (![fm fileExistsAtPath:filepath]) {
-                        fprintf(stderr, "%sError: Input file not found: %s%s\n",
-                                [RED UTF8String], [filepath UTF8String], [RESET UTF8String]);
-                        exit(1);
-                    }
-                    NSData* content = [NSData dataWithContentsOfFile:filepath];
-                    NSString* b64Content = [content base64EncodedStringWithOptions:0];
-                    [files addObject:[NSDictionary dictionaryWithObjectsAndKeys:
-                        [filepath lastPathComponent], @"filename",
-                        b64Content, @"content",
-                        nil]];
-                }
-            }
-            [payload setObject:files forKey:@"input_files"];
+        if ([inputFiles count] > 0 || [inputFilesPath count] > 0) {
+            [payload setObject:UNBuildInputFilesCLI(inputFiles, inputFilesPath) forKey:@"input_files"];
         }
 
         if (network) [payload setObject:network forKey:@"network_mode"];

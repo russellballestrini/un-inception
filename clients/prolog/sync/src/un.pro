@@ -552,8 +552,12 @@ execute_async(Language, Code) :-
 execute_async_source(Language, Filename) :-
     get_secret_key(SecretKey),
     un_env(['UN_LANG'=Language, 'UN_FILE'=Filename]),
+    (   nb_current(exec_input_files, ExecFiles) -> true ; ExecFiles = [] ),
+    build_file_args(ExecFiles, FileArgs),
+    format(atom(FilesLine), 'INPUT_FILES=""; ~w', [FileArgs]),
     atomic_list_concat([
-    'BODY=$(jq -Rs \'{language: env.UN_LANG, code: ., ttl: 300} + (if env.UN_OS != "" then {os: env.UN_OS} else {} end) + (if (env.UN_NETWORK // "") != "" then {network_mode: env.UN_NETWORK} else {} end)\' < "$UN_FILE") || exit 1',
+    FilesLine,
+    'BODY=$(jq -Rs --arg f "[$INPUT_FILES]" \'{language: env.UN_LANG, code: ., ttl: 300} + (if env.UN_OS != "" then {os: env.UN_OS} else {} end) + (if (env.UN_NETWORK // "") != "" then {network_mode: env.UN_NETWORK} else {} end) + (if $f != "[]" then {input_files: ($f | fromjson)} else {} end)\' < "$UN_FILE") || exit 1',
     'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/execute/async:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE")',
     'curl -s -X POST "$UN_API/execute/async" -H "Content-Type: application/json" --un-auth --un-body "$BODY"'
     ], '\n', Cmd),
@@ -589,9 +593,13 @@ execute_sync_source(Language, Filename) :-
     % Get API keys
     get_secret_key(SecretKey),
     un_env(['UN_LANG'=Language, 'UN_FILE'=Filename]),
+    (   nb_current(exec_input_files, ExecFiles) -> true ; ExecFiles = [] ),
+    build_file_args(ExecFiles, FileArgs),
+    format(atom(FilesLine), 'INPUT_FILES=""; ~w', [FileArgs]),
     atomic_list_concat([
     'RF=$(mktemp) || exit 1; trap \'rm -f "$RF"\' EXIT',
-    'BODY=$(jq -Rs \'{language: env.UN_LANG, code: .} + (if env.UN_OS != "" then {os: env.UN_OS} else {} end) + (if (env.UN_NETWORK // "") != "" then {network_mode: env.UN_NETWORK} else {} end) + (if env.UN_ARTIFACTS == "1" then {return_artifact: true} else {} end)\' < "$UN_FILE") || exit 1',
+    FilesLine,
+    'BODY=$(jq -Rs --arg f "[$INPUT_FILES]" \'{language: env.UN_LANG, code: .} + (if env.UN_OS != "" then {os: env.UN_OS} else {} end) + (if (env.UN_NETWORK // "") != "" then {network_mode: env.UN_NETWORK} else {} end) + (if env.UN_ARTIFACTS == "1" then {return_artifact: true} else {} end) + (if $f != "[]" then {input_files: ($f | fromjson)} else {} end)\' < "$UN_FILE") || exit 1',
     'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/execute:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE")',
     'curl -s -X POST "$UN_API/execute" -H "Content-Type: application/json" --un-auth --un-body "$BODY" -o "$RF"',
     'RESP=$(cat "$RF")',
@@ -659,8 +667,45 @@ parse_exec_flags([F|T], R) :-
     atom(F), atom_concat('--output=', D, F), !,
     set_out_dir(D),
     parse_exec_flags(T, R).
+parse_exec_flags([Flag], _) :-
+    memberchk(Flag, ['-f', '--file']), !,
+    write(user_error, 'Error: -f/--file requires a path\n'),
+    halt(1).
+parse_exec_flags([Flag, FilePath|T], R) :-
+    memberchk(Flag, ['-f', '--file']), !,
+    add_exec_input_file(FilePath, basename),
+    parse_exec_flags(T, R).
+parse_exec_flags([Arg|T], R) :-
+    atom(Arg), atom_concat('--file=', FVal, Arg), !,
+    add_exec_input_file(FVal, basename),
+    parse_exec_flags(T, R).
+parse_exec_flags([Flag], _) :-
+    memberchk(Flag, ['-F', '--file-path']), !,
+    write(user_error, 'Error: -F/--file-path requires a path\n'),
+    halt(1).
+parse_exec_flags([Flag, FilePath|T], R) :-
+    memberchk(Flag, ['-F', '--file-path']), !,
+    add_exec_input_file(FilePath, preserve),
+    parse_exec_flags(T, R).
+parse_exec_flags([Arg|T], R) :-
+    atom(Arg), atom_concat('--file-path=', FVal, Arg), !,
+    add_exec_input_file(FVal, preserve),
+    parse_exec_flags(T, R).
 parse_exec_flags([A|T], [A|R]) :-
     parse_exec_flags(T, R).
+
+add_exec_input_file(FilePath, Mode) :-
+    (   FilePath == ''
+    ->  write(user_error, 'Error: input file flag requires a path\n'),
+        halt(1)
+    ;   exists_file(FilePath)
+    ->  (   nb_current(exec_input_files, Cur) -> true ; Cur = [] ),
+        (   Mode == preserve -> Entry = path(FilePath) ; Entry = FilePath ),
+        append(Cur, [Entry], Next),
+        nb_setval(exec_input_files, Next)
+    ;   format(user_error, 'Error: File not found: ~w~n', [FilePath]),
+        halt(1)
+    ).
 
 set_out_dir(D) :-
     (   D == ''
@@ -798,6 +843,9 @@ build_file_args(Files, Args) :-
     maplist(build_single_file_arg, Files, ArgList),
     atomic_list_concat(ArgList, ' ', Args).
 
+build_single_file_arg(path(FilePath), Arg) :- !,
+    sh_quote(FilePath, QPath),
+    format(atom(Arg), 'ONE=$(set -o pipefail; base64 -- ~w | tr -d \'\\r\\n\' | jq -Rsc --arg n ~w \'{filename: $n, content: .}\') || exit 1; INPUT_FILES="${INPUT_FILES:+$INPUT_FILES,}$ONE";', [QPath, QPath]).
 build_single_file_arg(FilePath, Arg) :-
     file_base_name(FilePath, Basename),
     sh_quote(FilePath, QPath),
@@ -1609,9 +1657,26 @@ parse_session_args([Flag, VcpuAtom|Rest], Shell, Files, ShellOut, InputFiles) :-
     memberchk(Flag, ['-v', '--vcpu']), !,
     set_vcpu_env(VcpuAtom),
     parse_session_args(Rest, Shell, Files, ShellOut, InputFiles).
-parse_session_args(['-f', FilePath|Rest], Shell, Files, ShellOut, InputFiles) :- !,
+parse_session_args([Flag], _, _, _, _) :-
+    memberchk(Flag, ['-f', '--file']), !,
+    write(user_error, 'Error: -f/--file requires a path\n'),
+    halt(1).
+parse_session_args([Flag, FilePath|Rest], Shell, Files, ShellOut, InputFiles) :-
+    memberchk(Flag, ['-f', '--file']), !,
     (   exists_file(FilePath)
     ->  append(Files, [FilePath], NewFiles),
+        parse_session_args(Rest, Shell, NewFiles, ShellOut, InputFiles)
+    ;   format(user_error, 'Error: File not found: ~w~n', [FilePath]),
+        halt(1)
+    ).
+parse_session_args([Flag], _, _, _, _) :-
+    memberchk(Flag, ['-F', '--file-path']), !,
+    write(user_error, 'Error: -F/--file-path requires a path\n'),
+    halt(1).
+parse_session_args([Flag, FilePath|Rest], Shell, Files, ShellOut, InputFiles) :-
+    memberchk(Flag, ['-F', '--file-path']), !,
+    (   exists_file(FilePath)
+    ->  append(Files, [path(FilePath)], NewFiles),
         parse_session_args(Rest, Shell, NewFiles, ShellOut, InputFiles)
     ;   format(user_error, 'Error: File not found: ~w~n', [FilePath]),
         halt(1)
@@ -1685,6 +1750,18 @@ parse_redeploy_opts([Flag], _, _, _, _, _, _) :-
     memberchk(Flag, ['-f', '--file']), !,
     write(user_error, 'Error: -f/--file requires a path\n'),
     halt(1).
+parse_redeploy_opts([Flag, FilePath|Rest], Bootstrap, BootstrapFile, InputFiles, BootstrapOut, BootstrapFileOut, InputFilesOut) :-
+    memberchk(Flag, ['-F', '--file-path']), !,
+    (   exists_file(FilePath)
+    ->  append(InputFiles, [path(FilePath)], NewInputFiles),
+        parse_redeploy_opts(Rest, Bootstrap, BootstrapFile, NewInputFiles, BootstrapOut, BootstrapFileOut, InputFilesOut)
+    ;   format(user_error, 'Error: File not found: ~w~n', [FilePath]),
+        halt(1)
+    ).
+parse_redeploy_opts([Flag], _, _, _, _, _, _) :-
+    memberchk(Flag, ['-F', '--file-path']), !,
+    write(user_error, 'Error: -F/--file-path requires a path\n'),
+    halt(1).
 parse_redeploy_opts([Arg|Rest], Bootstrap, BootstrapFile, InputFiles, BootstrapOut, BootstrapFileOut, InputFilesOut) :-
     (   atom(Arg), atom_concat('--bootstrap=', BVal, Arg)
     ->  parse_redeploy_opts(Rest, BVal, BootstrapFile, InputFiles, BootstrapOut, BootstrapFileOut, InputFilesOut)
@@ -1695,6 +1772,13 @@ parse_redeploy_opts([Arg|Rest], Bootstrap, BootstrapFile, InputFiles, BootstrapO
         ->  append(InputFiles, [FVal], NewInputFiles),
             parse_redeploy_opts(Rest, Bootstrap, BootstrapFile, NewInputFiles, BootstrapOut, BootstrapFileOut, InputFilesOut)
         ;   format(user_error, 'Error: File not found: ~w~n', [FVal]),
+            halt(1)
+        )
+    ;   atom(Arg), atom_concat('--file-path=', FPVal, Arg)
+    ->  (   exists_file(FPVal)
+        ->  append(InputFiles, [path(FPVal)], NewInputFiles),
+            parse_redeploy_opts(Rest, Bootstrap, BootstrapFile, NewInputFiles, BootstrapOut, BootstrapFileOut, InputFilesOut)
+        ;   format(user_error, 'Error: File not found: ~w~n', [FPVal]),
             halt(1)
         )
     ;   parse_redeploy_opts(Rest, Bootstrap, BootstrapFile, InputFiles, BootstrapOut, BootstrapFileOut, InputFilesOut)
@@ -1805,10 +1889,26 @@ parse_service_args([Flag, EnvVal|Rest], Name, Ports, Bootstrap, BootstrapFile, S
     parse_service_args(Rest, Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, NewEnvs, EnvFile, Action, InputFilesOut).
 parse_service_args(['--env-file', EnvFileVal|Rest], Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, _, Action, InputFilesOut) :-
     parse_service_args(Rest, Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFileVal, Action, InputFilesOut).
+parse_service_args([Flag], _, _, _, _, _, _, _, _, _, _) :-
+    memberchk(Flag, ['-f', '--file']), !,
+    write(user_error, 'Error: -f/--file requires a path\n'),
+    halt(1).
 parse_service_args([Flag, FilePath|Rest], Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut) :-
     memberchk(Flag, ['-f', '--file']), !,
     (   exists_file(FilePath)
     ->  append(InputFiles, [FilePath], NewInputFiles),
+        parse_service_args(Rest, Name, Ports, Bootstrap, BootstrapFile, ServiceType, NewInputFiles, Envs, EnvFile, Action, InputFilesOut)
+    ;   format(user_error, 'Error: File not found: ~w~n', [FilePath]),
+        halt(1)
+    ).
+parse_service_args([Flag], _, _, _, _, _, _, _, _, _, _) :-
+    memberchk(Flag, ['-F', '--file-path']), !,
+    write(user_error, 'Error: -F/--file-path requires a path\n'),
+    halt(1).
+parse_service_args([Flag, FilePath|Rest], Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut) :-
+    memberchk(Flag, ['-F', '--file-path']), !,
+    (   exists_file(FilePath)
+    ->  append(InputFiles, [path(FilePath)], NewInputFiles),
         parse_service_args(Rest, Name, Ports, Bootstrap, BootstrapFile, ServiceType, NewInputFiles, Envs, EnvFile, Action, InputFilesOut)
     ;   format(user_error, 'Error: File not found: ~w~n', [FilePath]),
         halt(1)
@@ -1942,6 +2042,7 @@ strip_account_flag([A|T], [A|R], Acc) :-
 main(Argv) :-
     % Initialize account_index global to -1 (not set)
     nb_setval(account_index, -1),
+    nb_setval(exec_input_files, []),
     api_base(ApiBase),
     setenv('UN_API', ApiBase),
 

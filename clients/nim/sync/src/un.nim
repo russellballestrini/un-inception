@@ -155,14 +155,17 @@ proc base64EncodeFile(filename: string): string =
     stderr.writeLine("Error: cannot read file: " & filename)
     result = ""
 
-proc buildInputFilesJson(files: seq[string]): string =
-  if files.len == 0:
+proc buildInputFilesJson(files: seq[string], filesPath: seq[string] = @[]): string =
+  if files.len == 0 and filesPath.len == 0:
     return ""
   var entries: seq[string] = @[]
   for f in files:
     let basename = extractFilename(f)
     let content = base64EncodeFile(f)
     entries.add(fmt"""{{"filename":"{escapeJson(basename)}","content":"{content}"}}""")
+  for f in filesPath:
+    let content = base64EncodeFile(f)
+    entries.add(fmt"""{{"filename":"{escapeJson(f)}","content":"{content}"}}""")
   result = fmt""","input_files":[{entries.join(",")}]"""
 
 # SHA-256 / HMAC-SHA256 computed in-process (FIPS 180-4, RFC 2104). Never shell
@@ -1027,7 +1030,7 @@ proc cancelJob*(jobId, publicKey, secretKey: string): JsonNode =
     return %*{"cancelled": true}
   return parseJson(response)
 
-proc cmdExecute(sourceFile: string, envs: seq[string], artifacts: bool, outDir: string, network: string, vcpu: int, publicKey: string, secretKey: string) =
+proc cmdExecute(sourceFile: string, envs: seq[string], artifacts: bool, outDir: string, network: string, vcpu: int, publicKey: string, secretKey: string, inputFiles: seq[string] = @[], inputFilesPath: seq[string] = @[]) =
   let lang = detectLanguage(sourceFile)
   if lang == "":
     stderr.writeLine(RED & "Error: Cannot detect language" & RESET)
@@ -1051,6 +1054,7 @@ proc cmdExecute(sourceFile: string, envs: seq[string], artifacts: bool, outDir: 
   if network != "": json.add(fmt""","network_mode":"{escapeJson(network)}"""")
   if vcpu > 0: json.add(fmt""","vcpu":{vcpu}""")
   if targetOs != "": json.add(fmt""","os":"{escapeJson(targetOs)}"""")
+  json.add(buildInputFilesJson(inputFiles, inputFilesPath))
   json.add("}")
 
   let authHeaders = buildAuthHeaders("POST", "/execute", json, publicKey, secretKey)
@@ -1075,7 +1079,7 @@ proc cmdExecute(sourceFile: string, envs: seq[string], artifacts: bool, outDir: 
     stderr.writeLine(RED & "Error: " & $artifactFailures & " artifact(s) could not be saved" & RESET)
     quit(1)
 
-proc cmdSession(list: bool, kill, info, freeze, unfreeze, boost, unboost, execute, command, shell, network: string, vcpu: int, tmux, screen: bool, inputFiles: seq[string], publicKey: string, secretKey: string) =
+proc cmdSession(list: bool, kill, info, freeze, unfreeze, boost, unboost, execute, command, shell, network: string, vcpu: int, tmux, screen: bool, inputFiles: seq[string], publicKey: string, secretKey: string, inputFilesPath: seq[string] = @[]) =
   if list:
     let authHeaders = buildAuthHeaders("GET", "/sessions", "", publicKey, secretKey)
     let cmd = fmt"""curl -s -X GET {apiUrl("/sessions")} {authHeaders}"""
@@ -1157,7 +1161,7 @@ proc cmdSession(list: bool, kill, info, freeze, unfreeze, boost, unboost, execut
   if targetOs != "": json.add(fmt""","os":"{escapeJson(targetOs)}"""")
   if tmux: json.add(""","multiplexer":"tmux"""")
   elif screen: json.add(""","multiplexer":"screen"""")
-  json.add(buildInputFilesJson(inputFiles))
+  json.add(buildInputFilesJson(inputFiles, inputFilesPath))
   json.add("}")
 
   echo YELLOW & "Creating session..." & RESET
@@ -1178,7 +1182,7 @@ proc setServiceUnfreezeOnDemand(serviceId: string, enabled: bool, publicKey: str
     return false
   return true
 
-proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list: bool, info, logs, tail, sleep, wake, destroy, resize: string, resizeVcpu: int, execute, command, dumpBootstrap, dumpFile, network: string, vcpu: int, unfreezeOnDemand: bool, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy: string, inputFiles: seq[string], svcEnvs: seq[string], svcEnvFile, envAction, envTarget: string, publicKey: string, secretKey: string, domains = "") =
+proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list: bool, info, logs, tail, sleep, wake, destroy, resize: string, resizeVcpu: int, execute, command, dumpBootstrap, dumpFile, network: string, vcpu: int, unfreezeOnDemand: bool, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy: string, inputFiles: seq[string], svcEnvs: seq[string], svcEnvFile, envAction, envTarget: string, publicKey: string, secretKey: string, domains = "", inputFilesPath: seq[string] = @[]) =
   # Handle env subcommand
   if envAction != "":
     cmdServiceEnv(envAction, envTarget, svcEnvs, svcEnvFile, publicKey, secretKey)
@@ -1296,7 +1300,7 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
       else:
         stderr.writeLine(RED & "Error: Bootstrap file not found: " & bootstrapFile & RESET)
         quit(1)
-    let inputFilesJson = buildInputFilesJson(inputFiles)
+    let inputFilesJson = buildInputFilesJson(inputFiles, inputFilesPath)
     if inputFilesJson.len > 0:
       if hasContent:
         json.add(inputFilesJson)
@@ -1378,7 +1382,7 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
     if vcpu > 0: json.add(fmt""","vcpu":{vcpu}""")
     if targetOs != "": json.add(fmt""","os":"{escapeJson(targetOs)}"""")
     if unfreezeOnDemand: json.add(""","unfreeze_on_demand":true""")
-    json.add(buildInputFilesJson(inputFiles))
+    json.add(buildInputFilesJson(inputFiles, inputFilesPath))
     json.add("}")
 
     echo YELLOW & "Creating service..." & RESET
@@ -2677,6 +2681,7 @@ proc main() =
     var vcpu = 0
     var tmux, screen = false
     var inputFiles: seq[string] = @[]
+    var inputFilesPath: seq[string] = @[]
     var i = 1
     while i < args.len:
       case args[i]
@@ -2700,10 +2705,17 @@ proc main() =
       of "-k":
         let val = requireArg(args, i, args[i])
         if secretKey == "": publicKey = val
-      of "-f":
+      of "-f", "--file":
         let file = requireArg(args, i, args[i])
         if fileExists(file):
           inputFiles.add(file)
+        else:
+          stderr.writeLine("Error: File not found: " & file)
+          quit(1)
+      of "-F", "--file-path":
+        let file = requireArg(args, i, args[i])
+        if fileExists(file):
+          inputFilesPath.add(file)
         else:
           stderr.writeLine("Error: File not found: " & file)
           quit(1)
@@ -2712,7 +2724,7 @@ proc main() =
     if snapshotId != "":
       cmdSnapshot(false, "", snapshotId, "", "", "", "", "", "", "", snapshotName, "", "", hot, publicKey, secretKey)
       return
-    cmdSession(list, kill, info, freeze, unfreeze, boost, unboost, execute, command, shell, network, vcpu, tmux, screen, inputFiles, publicKey, secretKey)
+    cmdSession(list, kill, info, freeze, unfreeze, boost, unboost, execute, command, shell, network, vcpu, tmux, screen, inputFiles, publicKey, secretKey, inputFilesPath)
     return
 
   if args[0] == "service":
@@ -2727,6 +2739,7 @@ proc main() =
     var unfreezeOnDemand = false
     var setUnfreezeOnDemand, setUnfreezeOnDemandEnabled = ""
     var inputFiles: seq[string] = @[]
+    var inputFilesPath: seq[string] = @[]
     var svcEnvs: seq[string] = @[]
     var svcEnvFile = ""
     var envAction, envTarget = ""
@@ -2793,10 +2806,17 @@ proc main() =
           quit(1)
         setUnfreezeOnDemand = requireArg(args, i, flag)
         setUnfreezeOnDemandEnabled = requireArg(args, i, flag)
-      of "-f":
+      of "-f", "--file":
         let file = requireArg(args, i, args[i])
         if fileExists(file):
           inputFiles.add(file)
+        else:
+          stderr.writeLine("Error: File not found: " & file)
+          quit(1)
+      of "-F", "--file-path":
+        let file = requireArg(args, i, args[i])
+        if fileExists(file):
+          inputFilesPath.add(file)
         else:
           stderr.writeLine("Error: File not found: " & file)
           quit(1)
@@ -2805,11 +2825,13 @@ proc main() =
     if snapshotId != "":
       cmdSnapshot(false, "", "", snapshotId, "", "", "", "", "", "", snapshotName, "", "", hot, publicKey, secretKey)
       return
-    cmdService(name, ports, bootstrap, bootstrapFile, serviceType, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, network, vcpu, unfreezeOnDemand, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains = domains)
+    cmdService(name, ports, bootstrap, bootstrapFile, serviceType, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, network, vcpu, unfreezeOnDemand, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains = domains, inputFilesPath = inputFilesPath)
     return
 
   # Execute mode
   var envs: seq[string] = @[]
+  var inputFiles: seq[string] = @[]
+  var inputFilesPath: seq[string] = @[]
   var artifacts = false
   var outDir = ""
   var network, sourceFile = ""
@@ -2818,6 +2840,20 @@ proc main() =
   while i < args.len:
     case args[i]
     of "-e", "--env": envs.add(requireArg(args, i, args[i]))
+    of "-f", "--file":
+      let file = requireArg(args, i, args[i])
+      if fileExists(file):
+        inputFiles.add(file)
+      else:
+        stderr.writeLine("Error: File not found: " & file)
+        quit(1)
+    of "-F", "--file-path":
+      let file = requireArg(args, i, args[i])
+      if fileExists(file):
+        inputFilesPath.add(file)
+      else:
+        stderr.writeLine("Error: File not found: " & file)
+        quit(1)
     of "-a", "--artifacts": artifacts = true
     of "-o", "--output":
       if i + 1 >= args.len:
@@ -2845,7 +2881,7 @@ proc main() =
     stderr.writeLine(RED & "Error: No source file specified" & RESET)
     quit(1)
 
-  cmdExecute(sourceFile, envs, artifacts, outDir, network, vcpu, publicKey, secretKey)
+  cmdExecute(sourceFile, envs, artifacts, outDir, network, vcpu, publicKey, secretKey, inputFiles, inputFilesPath)
 
 when isMainModule:
   main()

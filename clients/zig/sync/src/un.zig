@@ -1966,7 +1966,12 @@ fn serviceEnvSet(allocator: std.mem.Allocator, service_id: []const u8, content: 
     return try execCurlPut(allocator, path, content, public_key, secret_key);
 }
 
-fn buildInputFilesJson(allocator: std.mem.Allocator, files: std.ArrayList([]const u8)) ![]u8 {
+const InputFileArg = struct {
+    path: []const u8,
+    preserve_path: bool,
+};
+
+fn buildInputFilesJson(allocator: std.mem.Allocator, files: std.ArrayList(InputFileArg)) ![]u8 {
     if (files.items.len == 0) {
         return try allocator.dupe(u8, "");
     }
@@ -1976,22 +1981,23 @@ fn buildInputFilesJson(allocator: std.mem.Allocator, files: std.ArrayList([]cons
 
     try list.appendSlice(",\"input_files\":[");
 
-    for (files.items, 0..) |file, i| {
+    for (files.items, 0..) |item, i| {
         if (i > 0) try list.append(',');
 
-        // Get basename
-        var basename: []const u8 = file;
-        if (mem.lastIndexOfScalar(u8, file, '/')) |idx| {
-            basename = file[idx + 1 ..];
+        var filename: []const u8 = item.path;
+        if (!item.preserve_path) {
+            if (mem.lastIndexOfScalar(u8, item.path, '/')) |idx| {
+                filename = item.path[idx + 1 ..];
+            }
         }
 
         // Base64 encode file content
-        const content = try base64EncodeFile(allocator, file);
+        const content = try base64EncodeFile(allocator, item.path);
         defer allocator.free(content);
 
-        const basename_esc = try jsonEscapeAlloc(allocator, basename);
-        defer allocator.free(basename_esc);
-        const entry = try std.fmt.allocPrint(allocator, "{{\"filename\":\"{s}\",\"content\":\"{s}\"}}", .{ basename_esc, content });
+        const filename_esc = try jsonEscapeAlloc(allocator, filename);
+        defer allocator.free(filename_esc);
+        const entry = try std.fmt.allocPrint(allocator, "{{\"filename\":\"{s}\",\"content\":\"{s}\"}}", .{ filename_esc, content });
         defer allocator.free(entry);
 
         try list.appendSlice(entry);
@@ -2793,7 +2799,7 @@ pub fn main() !u8 {
         var session_network: ?[]const u8 = null;
         var session_tmux = false;
         var session_screen = false;
-        var input_files = std.ArrayList([]const u8).init(allocator);
+        var input_files = std.ArrayList(InputFileArg).init(allocator);
         defer input_files.deinit();
         var i: usize = 2;
         while (i < args.len) : (i += 1) {
@@ -2865,7 +2871,12 @@ pub fn main() !u8 {
                     allocator.free(public_key);
                     public_key = try allocator.dupe(u8, args[i]);
                 }
-            } else if (mem.eql(u8, args[i], "-f") and i + 1 < args.len) {
+            } else if (mem.eql(u8, args[i], "-f") or mem.eql(u8, args[i], "--file") or mem.eql(u8, args[i], "-F") or mem.eql(u8, args[i], "--file-path")) {
+                const preserve_path = mem.eql(u8, args[i], "-F") or mem.eql(u8, args[i], "--file-path");
+                if (i + 1 >= args.len) {
+                    std.debug.print("{s}Error: {s} requires a file path{s}\n", .{ RED, args[i], RESET });
+                    return 1;
+                }
                 i += 1;
                 const file = args[i];
                 // Check if file exists
@@ -2873,7 +2884,7 @@ pub fn main() !u8 {
                     std.debug.print("Error: File not found: {s}\n", .{file});
                     return 1;
                 };
-                try input_files.append(file);
+                try input_files.append(InputFileArg{ .path = file, .preserve_path = preserve_path });
             }
         }
 
@@ -2993,7 +3004,7 @@ pub fn main() !u8 {
         var unfreeze_on_demand = false;
         var set_unfreeze_on_demand_id: ?[]const u8 = null;
         var set_unfreeze_on_demand_enabled: ?[]const u8 = null;
-        var input_files = std.ArrayList([]const u8).init(allocator);
+        var input_files = std.ArrayList(InputFileArg).init(allocator);
         defer input_files.deinit();
         var svc_envs = std.ArrayList([]const u8).init(allocator);
         defer svc_envs.deinit();
@@ -3129,7 +3140,12 @@ pub fn main() !u8 {
                     allocator.free(public_key);
                     public_key = try allocator.dupe(u8, args[i]);
                 }
-            } else if (mem.eql(u8, args[i], "-f") and i + 1 < args.len) {
+            } else if (mem.eql(u8, args[i], "-f") or mem.eql(u8, args[i], "--file") or mem.eql(u8, args[i], "-F") or mem.eql(u8, args[i], "--file-path")) {
+                const preserve_path = mem.eql(u8, args[i], "-F") or mem.eql(u8, args[i], "--file-path");
+                if (i + 1 >= args.len) {
+                    std.debug.print("{s}Error: {s} requires a file path{s}\n", .{ RED, args[i], RESET });
+                    return 1;
+                }
                 i += 1;
                 const file = args[i];
                 // Check if file exists
@@ -3137,7 +3153,7 @@ pub fn main() !u8 {
                     std.debug.print("Error: File not found: {s}\n", .{file});
                     return 1;
                 };
-                try input_files.append(file);
+                try input_files.append(InputFileArg{ .path = file, .preserve_path = preserve_path });
             }
         }
 
@@ -4103,7 +4119,7 @@ pub fn main() !u8 {
     var source_file: ?[]const u8 = null;
     var exec_envs = std.ArrayList([]const u8).init(allocator);
     defer exec_envs.deinit();
-    var exec_files = std.ArrayList([]const u8).init(allocator);
+    var exec_files = std.ArrayList(InputFileArg).init(allocator);
     defer exec_files.deinit();
     var network_mode: ?[]const u8 = null;
     var exec_vcpu: ?u32 = null;
@@ -4117,7 +4133,8 @@ pub fn main() !u8 {
             const takes_value = mem.eql(u8, arg, "--account") or mem.eql(u8, arg, "-p") or
                 mem.eql(u8, arg, "-k") or mem.eql(u8, arg, "-e") or mem.eql(u8, arg, "--env") or
                 mem.eql(u8, arg, "-n") or mem.eql(u8, arg, "--network") or mem.eql(u8, arg, "-v") or mem.eql(u8, arg, "--vcpu") or
-                mem.eql(u8, arg, "-o") or mem.eql(u8, arg, "--output") or mem.eql(u8, arg, "-f");
+                mem.eql(u8, arg, "-o") or mem.eql(u8, arg, "--output") or mem.eql(u8, arg, "-f") or mem.eql(u8, arg, "--file") or
+                mem.eql(u8, arg, "-F") or mem.eql(u8, arg, "--file-path");
             if (takes_value) {
                 if (exec_i + 1 >= args.len) {
                     stderr.print("{s}Error: {s} requires a value{s}\n", .{ RED, arg, RESET }) catch {};
@@ -4144,12 +4161,13 @@ pub fn main() !u8 {
                 } else if (mem.eql(u8, arg, "-o") or mem.eql(u8, arg, "--output")) {
                     artifact_dir = val;
                     return_artifact = true;
-                } else if (mem.eql(u8, arg, "-f")) {
+                } else if (mem.eql(u8, arg, "-f") or mem.eql(u8, arg, "--file") or mem.eql(u8, arg, "-F") or mem.eql(u8, arg, "--file-path")) {
+                    const preserve_path = mem.eql(u8, arg, "-F") or mem.eql(u8, arg, "--file-path");
                     fs.cwd().access(val, .{}) catch {
                         stderr.print("{s}Error: File not found: {s}{s}\n", .{ RED, val, RESET }) catch {};
                         return 1;
                     };
-                    try exec_files.append(val);
+                    try exec_files.append(InputFileArg{ .path = val, .preserve_path = preserve_path });
                 }
                 // --account / -p / -k were consumed by our credential pre-scan
             } else if (mem.eql(u8, arg, "-a") or mem.eql(u8, arg, "--artifacts")) {

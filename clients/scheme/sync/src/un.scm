@@ -152,14 +152,16 @@
     (string-trim-both result)))
 
 (define (build-input-files-json files)
-  "Build input_files JSON array from list of filenames"
+  "Build input_files JSON array from list of filenames or (filepath . preserve-path) pairs"
   (if (null? files)
       ""
-      (let ((entries (map (lambda (f)
-                            (let* ((basename (basename f))
+      (let ((entries (map (lambda (entry)
+                            (let* ((f (if (pair? entry) (car entry) entry))
+                                   (preserve-path (if (pair? entry) (cdr entry) #f))
+                                   (fname (if preserve-path f (basename f)))
                                    (content (base64-encode-file f)))
                               (format #f "{\"filename\":\"~a\",\"content\":\"~a\"}"
-                                      (escape-json basename) content)))
+                                      (escape-json fname) content)))
                           files)))
         (format #f ",\"input_files\":[~a]" (string-join entries ",")))))
 
@@ -1226,10 +1228,12 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
 ;; Shared by file and inline (un.scm -s LANG 'CODE', CLI_SPEC.md -s/--shell).
 ;; WANT-ARTIFACTS sends "return_artifact":true; OUT-DIR is where artifacts land.
 ;; HTTP 202 with a job_id is polled via GET /jobs/:id until terminal.
-(define* (execute-code api-key language code #:optional want-artifacts out-dir)
+(define* (execute-code api-key language code #:optional want-artifacts out-dir input-files)
   (let* ((want (or want-artifacts (and out-dir #t)))
-         (json (format #f "{\"language\":\"~a\",\"code\":\"~a\"~a~a~a}"
+         (files-json (build-input-files-json (or input-files '())))
+         (json (format #f "{\"language\":\"~a\",\"code\":\"~a\"~a~a~a~a}"
                        (escape-json language) (escape-json code)
+                       files-json
                        (if want ",\"return_artifact\":true" "")
                        (os-json)
                        (network-json)))
@@ -1275,37 +1279,56 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
            (exit 1)))))))
 
 (define (execute-main args)
-  "Execute entry: strip -a/--artifacts and -o/--output DIR (-o implies -a),
-   then run -s LANG 'CODE' inline or a source file."
-  (let loop ((in args) (out '()) (want #f) (out-dir #f))
+  "Execute entry: strip -a/--artifacts, -o/--output DIR (-o implies -a),
+   -f/--file FILE, and -F/--file-path FILE, then run -s LANG 'CODE' inline or a source file."
+  (let loop ((in args) (out '()) (want #f) (out-dir #f) (input-files '()))
     (cond
       ((null? in)
-       (let ((rest (reverse out)))
+       (let ((rest (reverse out))
+             (files (reverse input-files)))
          (cond
            ((and (pair? rest) (member (car rest) '("-s" "--shell")) (> (length rest) 2))
-            (execute-code (get-api-key) (cadr rest) (caddr rest) want out-dir))
+            (execute-code (get-api-key) (cadr rest) (caddr rest) want out-dir files))
            ((pair? rest)
-            (execute-cmd (car rest) want out-dir))
+            (execute-cmd (car rest) want out-dir files))
            (else
             (display "Error: Source file required\n" (current-error-port))
             (exit 2)))))
       ;; -s LANG CODE: take both values verbatim so CODE is never parsed as a flag
       ((and (member (car in) '("-s" "--shell")) (pair? (cdr in)) (pair? (cddr in)))
-       (loop (cdddr in) (cons (caddr in) (cons (cadr in) (cons (car in) out))) want out-dir))
+       (loop (cdddr in) (cons (caddr in) (cons (cadr in) (cons (car in) out))) want out-dir input-files))
       ((member (car in) '("-a" "--artifacts"))
-       (loop (cdr in) out #t out-dir))
+       (loop (cdr in) out #t out-dir input-files))
       ((member (car in) '("-o" "--output"))
        (when (or (null? (cdr in)) (= (string-length (cadr in)) 0))
          (format (current-error-port) "Error: ~a requires a directory\n" (car in))
          (exit 2))
-       (loop (cddr in) out #t (cadr in)))
+       (loop (cddr in) out #t (cadr in) input-files))
       ((string-prefix? "--output=" (car in))
        (let ((d (substring (car in) 9)))
          (when (= (string-length d) 0)
            (display "Error: --output requires a directory\n" (current-error-port))
            (exit 2))
-         (loop (cdr in) out #t d)))
-      (else (loop (cdr in) (cons (car in) out) want out-dir)))))
+         (loop (cdr in) out #t d input-files)))
+      ((member (car in) '("-f" "--file"))
+       (when (or (null? (cdr in)) (= (string-length (cadr in)) 0))
+         (format (current-error-port) "Error: ~a requires a value\n" (car in))
+         (exit 2))
+       (let ((f (cadr in)))
+         (unless (file-exists? f)
+           (format (current-error-port) "Error: File not found: ~a\n" f)
+           (exit 1))
+         (loop (cddr in) out want out-dir (cons (cons f #f) input-files))))
+      ((member (car in) '("-F" "--file-path"))
+       (when (or (null? (cdr in)) (= (string-length (cadr in)) 0))
+         (format (current-error-port) "Error: ~a requires a value\n" (car in))
+         (exit 2))
+       (let ((f (cadr in)))
+         (unless (file-exists? f)
+           (format (current-error-port) "Error: File not found: ~a\n" f)
+           (exit 1))
+         (loop (cddr in) out want out-dir (cons (cons f #t) input-files))))
+      (else (loop (cdr in) (cons (car in) out) want out-dir input-files)))))
 
 (define (parse-vcpu-arg raw)
   "Validate a --vcpu value (integer 1..8) and return it as an exact integer, or exit 1."
@@ -2234,18 +2257,34 @@ Any other filter is rejected with an error."
         (exit 1)))))
 
 (define (parse-input-files args)
-  "Parse -f flags from args and return list of filenames"
+  "Parse -f/--file and -F/--file-path flags from args and return list of (filepath . preserve-path) pairs"
   (let loop ((args args) (files '()))
     (if (null? args)
         (reverse files)
-        (if (and (equal? (car args) "-f") (pair? (cdr args)))
-            (let ((file (cadr args)))
-              (if (file-exists? file)
-                  (loop (cddr args) (cons file files))
-                  (begin
-                    (format (current-error-port) "Error: File not found: ~a\n" file)
-                    (exit 1))))
-            (loop (cdr args) files)))))
+        (let ((opt (car args)))
+          (cond
+            ((or (equal? opt "-f") (equal? opt "--file"))
+             (when (null? (cdr args))
+               (format (current-error-port) "~aError: ~a requires a value~a\n" red opt reset)
+               (exit 1))
+             (let ((file (cadr args)))
+               (if (file-exists? file)
+                   (loop (cddr args) (cons (cons file #f) files))
+                   (begin
+                     (format (current-error-port) "Error: File not found: ~a\n" file)
+                     (exit 1)))))
+            ((or (equal? opt "-F") (equal? opt "--file-path"))
+             (when (null? (cdr args))
+               (format (current-error-port) "~aError: ~a requires a value~a\n" red opt reset)
+               (exit 1))
+             (let ((file (cadr args)))
+               (if (file-exists? file)
+                   (loop (cddr args) (cons (cons file #t) files))
+                   (begin
+                     (format (current-error-port) "Error: File not found: ~a\n" file)
+                     (exit 1)))))
+            (else
+             (loop (cdr args) files)))))))
 
 ;; ============================================================================
 ;; un key --rotate [--otp CODE]: rotate this key's secret (sudo OTP).
@@ -2755,8 +2794,8 @@ Any other filter is rejected with an error."
                      ((equal? (car args) "--screen")
                       (set! multiplexer "screen")
                       (loop (cdr args)))
-                     ((and (equal? (car args) "-f") (pair? (cdr args)))
-                      (loop (cddr args)))  ; skip -f and its value, already parsed
+                     ((and (member (car args) '("-f" "--file" "-F" "--file-path")) (pair? (cdr args)))
+                      (loop (cddr args)))  ; skip file flags and values, already parsed
                      ((and (string? (car args)) (> (string-length (car args)) 0) (char=? (string-ref (car args) 0) #\-))
                       (format (current-error-port) "~aUnknown option: ~a~a\n" red (car args) reset)
                       (format (current-error-port) "Usage: un.scm session [options]\n")
@@ -2921,7 +2960,7 @@ Any other filter is rejected with an error."
                     ((and (pair? (cdr args)) (equal? (car args) "--bootstrap-file"))
                      (set! bootstrap-file (cadr args))
                      (loop (cddr args)))
-                    ((and (equal? (car args) "-f") (pair? (cdr args)))
+                    ((and (member (car args) '("-f" "--file" "-F" "--file-path")) (pair? (cdr args)))
                      (loop (cddr args)))
                     (else (loop (cdr args))))))
               (when (or (not redeploy-id) (and (> (string-length redeploy-id) 0) (char=? (string-ref redeploy-id 0) #\-)))
@@ -2979,8 +3018,8 @@ Any other filter is rejected with an error."
                     ((equal? (car args) "--unfreeze-on-demand")
                      (set! unfreeze-on-demand-flag #t)
                      (loop (cdr args)))
-                    ((and (equal? (car args) "-f") (pair? (cdr args)))
-                     (loop (cddr args))) ; skip -f, already parsed
+                    ((and (member (car args) '("-f" "--file" "-F" "--file-path")) (pair? (cdr args)))
+                     (loop (cddr args))) ; skip file flags, already parsed
                     (else (loop (cdr args))))))
               (service-cmd "create" #f name ports bootstrap bootstrap-file type input-files (reverse env-vars) env-file vcpu unfreeze-on-demand-flag)))
            (else

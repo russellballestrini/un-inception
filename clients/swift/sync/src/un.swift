@@ -2246,10 +2246,32 @@ class CLIArgs {
                 if i < args.count { env.append(args[i]) }
             case "-f", "--file":
                 i += 1
-                if i < args.count { files.append(args[i]) }
+                guard i < args.count else {
+                    fputs("Error: \(arg) requires a file path\n", stderr)
+                    exit(1)
+                }
+                files.append(args[i])
+            case _ where arg.hasPrefix("--file="):
+                let val = String(arg.dropFirst("--file=".count))
+                guard !val.isEmpty else {
+                    fputs("Error: --file requires a file path\n", stderr)
+                    exit(1)
+                }
+                files.append(val)
             case "-F", "--file-path":
                 i += 1
-                if i < args.count { filesPath.append(args[i]) }
+                guard i < args.count else {
+                    fputs("Error: \(arg) requires a file path\n", stderr)
+                    exit(1)
+                }
+                filesPath.append(args[i])
+            case _ where arg.hasPrefix("--file-path="):
+                let val = String(arg.dropFirst("--file-path=".count))
+                guard !val.isEmpty else {
+                    fputs("Error: --file-path requires a file path\n", stderr)
+                    exit(1)
+                }
+                filesPath.append(val)
             case "-a", "--artifacts":
                 artifacts = true
             case "-o", "--output":
@@ -2543,8 +2565,8 @@ class CLIArgs {
 }
 
 /// Encode local file paths as API `input_files` entries (`[{"filename": ..., "content": ...}]`).
-func encodeInputFiles(_ paths: [String]) throws -> [[String: String]]? {
-    guard !paths.isEmpty else { return nil }
+func encodeInputFiles(_ paths: [String], preservePaths: [String] = []) throws -> [[String: String]]? {
+    guard !paths.isEmpty || !preservePaths.isEmpty else { return nil }
     var encoded: [[String: String]] = []
     for path in paths {
         let url = URL(fileURLWithPath: path)
@@ -2554,6 +2576,17 @@ func encodeInputFiles(_ paths: [String]) throws -> [[String: String]]? {
         let data = try Data(contentsOf: url)
         encoded.append([
             "filename": url.lastPathComponent,
+            "content": data.base64EncodedString()
+        ])
+    }
+    for path in preservePaths {
+        let url = URL(fileURLWithPath: path)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw UnsandboxError.fileNotFound("File not found: \(path)")
+        }
+        let data = try Data(contentsOf: url)
+        encoded.append([
+            "filename": path,
             "content": data.base64EncodedString()
         ])
     }
@@ -2615,11 +2648,14 @@ func handleExecuteCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
         }
     }
 
+    let inputFiles = try encodeInputFiles(args.files, preservePaths: args.filesPath)
+
     // Execute code
     let result = try executeCodeWithOptions(
         language: language,
         code: code,
         env: envDict,
+        files: inputFiles,
         networkMode: args.networkMode,
         vcpu: args.vcpu,
         artifacts: args.artifacts || args.output != nil,
@@ -2692,7 +2728,7 @@ func handleSessionCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
         if args.tmux { multiplexer = "tmux" }
         else if args.screen { multiplexer = "screen" }
 
-        let inputFiles = try encodeInputFiles(args.files)
+        let inputFiles = try encodeInputFiles(args.files, preservePaths: args.filesPath)
         let result = try createSession(
             networkMode: args.networkMode,
             shell: args.shell,
@@ -2749,7 +2785,7 @@ func handleServiceCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
         if let bootstrapFile = args.bootstrapFile {
             bootstrapContent = try String(contentsOfFile: bootstrapFile, encoding: .utf8)
         }
-        let inputFiles = try encodeInputFiles(args.files)
+        let inputFiles = try encodeInputFiles(args.files, preservePaths: args.filesPath)
         _ = try redeployService(redeployId, bootstrap: args.bootstrap, bootstrapContent: bootstrapContent, inputFiles: inputFiles, publicKey: pk, secretKey: sk)
         print("Service \(redeployId) redeployed")
     } else if let (serviceId, command) = args.execute {
@@ -2826,7 +2862,7 @@ func handleServiceCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
             customDomains = domains.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }
         }
 
-        let inputFiles = try encodeInputFiles(args.files)
+        let inputFiles = try encodeInputFiles(args.files, preservePaths: args.filesPath)
         let result = try createService(
             name: name,
             ports: ports,
