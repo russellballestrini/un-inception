@@ -858,6 +858,87 @@
         (when (and url (not (str/blank? url))) (println (str "URL: " url)))
         (when (and status (not (str/blank? status))) (println (str "Status: " status)))))))
 
+(defn validate-max-unattended! [raw]
+  (let [s (str/trim (str raw))]
+    (if (re-matches #"[0-9]+" s)
+      (let [n (try (Integer/parseInt s) (catch Exception _ -1))]
+        (if (and (>= n 1) (<= n 100))
+          n
+          (do
+            (binding [*out* *err*]
+              (println (str red "Error: --max-unattended requires an integer 1-100, got: " raw reset)))
+            (System/exit 1))))
+      (do
+        (binding [*out* *err*]
+          (println (str red "Error: --max-unattended requires an integer 1-100, got: " raw reset)))
+        (System/exit 1)))))
+
+(defn service-cron-get
+  "Get service cron configuration (GET /services/:id/cron)."
+  [service-id]
+  (let [valid-id (validate-resource-id! service-id)
+        api-key (get-api-key)]
+    (curl-get api-key (str "/services/" valid-id "/cron"))))
+
+(defn service-cron-set
+  "Set service cron entry (PUT /services/:id/cron)."
+  ([service-id schedule command] (service-cron-set service-id schedule command nil))
+  ([service-id schedule command max-unattended]
+   (let [valid-id (validate-resource-id! service-id)
+         _ (when (str/blank? (str schedule))
+             (binding [*out* *err*]
+               (println (str red "Error: --cron-set schedule must not be empty" reset)))
+             (System/exit 1))
+         _ (when (str/blank? (str command))
+             (binding [*out* *err*]
+               (println (str red "Error: --cron-set command must not be empty" reset)))
+             (System/exit 1))
+         max-part (when (some? max-unattended)
+                    (str ",\"max_unattended\":" (validate-max-unattended! max-unattended)))
+         json (str "{\"entries\":[{\"schedule\":\"" (escape-json (str schedule))
+                   "\",\"command\":\"" (escape-json (str command)) "\"}]" (or max-part "") "}")
+         api-key (get-api-key)]
+     (curl-put api-key (str "/services/" valid-id "/cron") json))))
+
+(defn service-cron-sync
+  "Sync service crontab (PUT /services/:id/cron)."
+  ([service-id] (service-cron-sync service-id nil))
+  ([service-id max-unattended]
+   (let [valid-id (validate-resource-id! service-id)
+         max-part (when (some? max-unattended)
+                    (str ",\"max_unattended\":" (validate-max-unattended! max-unattended)))
+         json (str "{\"sync_crontab\":true" (or max-part "") "}")
+         api-key (get-api-key)]
+     (curl-put api-key (str "/services/" valid-id "/cron") json))))
+
+(defn service-cron-clear
+  "Clear service cron configuration (DELETE /services/:id/cron)."
+  [service-id]
+  (let [valid-id (validate-resource-id! service-id)
+        api-key (get-api-key)]
+    (curl-delete api-key (str "/services/" valid-id "/cron"))))
+
+(defn cli-service-cron [mode service-id schedule command max-unattended as-json]
+  (case mode
+    :get (let [response (service-cron-get service-id)]
+           (if as-json
+             (println response)
+             (if (re-find #"\"entries\"\s*:\s*\[\s*\]" response)
+               (println (str "No cron entries configured for service: " service-id))
+               (println response))))
+    :set (let [response (service-cron-set service-id schedule command max-unattended)]
+           (if as-json
+             (println response)
+             (println (str green "Cron schedule updated: " service-id reset))))
+    :sync (let [response (service-cron-sync service-id max-unattended)]
+            (if as-json
+              (println response)
+              (println (str green "Crontab synced: " service-id reset))))
+    :clear (let [response (service-cron-clear service-id)]
+             (if as-json
+               (println response)
+               (println (str green "Cron schedule cleared: " service-id reset))))))
+
 (def max-env-content-size 65536)
 
 (defn read-env-file [path]
@@ -1295,6 +1376,11 @@
 (def ^:private service-fork-id (atom nil))
 (def ^:private service-fork-no-start (atom false))
 (def ^:private service-fork-json (atom false))
+(def ^:private service-cron-mode (atom nil))
+(def ^:private service-cron-id (atom nil))
+(def ^:private service-cron-schedule (atom nil))
+(def ^:private service-cron-command (atom nil))
+(def ^:private service-max-unattended (atom nil))
 
 (declare service-lock service-unlock)
 
@@ -2496,6 +2582,11 @@
   (reset! service-fork-id nil)
   (reset! service-fork-no-start false)
   (reset! service-fork-json false)
+  (reset! service-cron-mode nil)
+  (reset! service-cron-id nil)
+  (reset! service-cron-schedule nil)
+  (reset! service-cron-command nil)
+  (reset! service-max-unattended nil)
   (loop [args args
          file nil
          env-vars []
@@ -2539,6 +2630,16 @@
                        (println (str red "Error: --no-start applies to --fork" reset)))
                      (System/exit 1))
 
+                   (and (some? @service-max-unattended)
+                        (not (or (= @service-cron-mode :set) (= @service-cron-mode :sync))))
+                   (do
+                     (binding [*out* *err*]
+                       (println (str red "Error: --max-unattended applies only to --cron-set or --cron-sync" reset)))
+                     (System/exit 1))
+
+                   @service-cron-mode
+                   (cli-service-cron @service-cron-mode @service-cron-id @service-cron-schedule @service-cron-command @service-max-unattended @service-fork-json)
+
                    @service-fork-id
                    (cli-service-fork @service-fork-id service-name service-ports vcpu network @service-fork-no-start @service-fork-json)
 
@@ -2553,7 +2654,7 @@
                        (println "  --os OS        Target OS: linux (default) or freebsd (execute, session, service)")
                        (println "       un.clj languages [--json]")
                        (println "       un.clj session [options]  (--list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID)")
-                       (println "       un.clj service [options]  (--list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID, --show-freeze-page ID, --no-show-freeze-page ID, --auto-unfreeze ID, --no-auto-unfreeze ID, --add-domain ID --domains D, --remove-domain ID --domains D, --set-domains ID --domains D, --fork ID [--name N] [--ports P] [-v N] [-n MODE] [--no-start] [--json], --dump-bootstrap ID [FILE], --dump-file FILE)")
+                       (println "       un.clj service [options]  (--list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID, --show-freeze-page ID, --no-show-freeze-page ID, --auto-unfreeze ID, --no-auto-unfreeze ID, --add-domain ID --domains D, --remove-domain ID --domains D, --set-domains ID --domains D, --fork ID [--name N] [--ports P] [-v N] [-n MODE] [--no-start] [--json], --cron ID [--json], --cron-set ID SCHEDULE COMMAND [--max-unattended N] [--json], --cron-sync ID [--max-unattended N] [--json], --cron-clear ID [--json], --dump-bootstrap ID [FILE], --dump-file FILE)")
                        (println "       un.clj service env <action> <service_id>")
                        (println "       un.clj image [options]")
                        (println "       un.clj key [options]")
@@ -2941,7 +3042,98 @@
             (println (str red "Error: --fork requires a service ID" reset)))
           (System/exit 1))
         (do
+          (when (or @service-fork-id @service-cron-mode)
+            (binding [*out* *err*]
+              (println (str red "Error: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified" reset)))
+            (System/exit 1))
           (reset! service-fork-id (second args))
+          (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+                 service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)))
+
+      (and (= mode :service) (= (first args) "--cron"))
+      (if (or (< (count args) 2) (str/blank? (second args)) (.startsWith ^String (second args) "-"))
+        (do
+          (binding [*out* *err*]
+            (println (str red "Error: --cron requires a service ID" reset)))
+          (System/exit 1))
+        (do
+          (when (or @service-fork-id @service-cron-mode)
+            (binding [*out* *err*]
+              (println (str red "Error: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified" reset)))
+            (System/exit 1))
+          (reset! service-cron-mode :get)
+          (reset! service-cron-id (second args))
+          (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+                 service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)))
+
+      (and (= mode :service) (= (first args) "--cron-set"))
+      (if (or (< (count args) 4) (str/blank? (second args)) (.startsWith ^String (second args) "-"))
+        (do
+          (binding [*out* *err*]
+            (println (str red "Error: --cron-set requires <service_id> <schedule> <command>" reset)))
+          (System/exit 1))
+        (let [cid (second args)
+              sched (nth args 2)
+              cmd (nth args 3)]
+          (when (or @service-fork-id @service-cron-mode)
+            (binding [*out* *err*]
+              (println (str red "Error: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified" reset)))
+            (System/exit 1))
+          (when (str/blank? sched)
+            (binding [*out* *err*]
+              (println (str red "Error: --cron-set schedule must not be empty" reset)))
+            (System/exit 1))
+          (when (str/blank? cmd)
+            (binding [*out* *err*]
+              (println (str red "Error: --cron-set command must not be empty" reset)))
+            (System/exit 1))
+          (reset! service-cron-mode :set)
+          (reset! service-cron-id cid)
+          (reset! service-cron-schedule sched)
+          (reset! service-cron-command cmd)
+          (recur (drop 4 args) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+                 service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)))
+
+      (and (= mode :service) (= (first args) "--cron-sync"))
+      (if (or (< (count args) 2) (str/blank? (second args)) (.startsWith ^String (second args) "-"))
+        (do
+          (binding [*out* *err*]
+            (println (str red "Error: --cron-sync requires a service ID" reset)))
+          (System/exit 1))
+        (do
+          (when (or @service-fork-id @service-cron-mode)
+            (binding [*out* *err*]
+              (println (str red "Error: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified" reset)))
+            (System/exit 1))
+          (reset! service-cron-mode :sync)
+          (reset! service-cron-id (second args))
+          (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+                 service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)))
+
+      (and (= mode :service) (= (first args) "--cron-clear"))
+      (if (or (< (count args) 2) (str/blank? (second args)) (.startsWith ^String (second args) "-"))
+        (do
+          (binding [*out* *err*]
+            (println (str red "Error: --cron-clear requires a service ID" reset)))
+          (System/exit 1))
+        (do
+          (when (or @service-fork-id @service-cron-mode)
+            (binding [*out* *err*]
+              (println (str red "Error: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified" reset)))
+            (System/exit 1))
+          (reset! service-cron-mode :clear)
+          (reset! service-cron-id (second args))
+          (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+                 service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)))
+
+      (and (= mode :service) (= (first args) "--max-unattended"))
+      (if (< (count args) 2)
+        (do
+          (binding [*out* *err*]
+            (println (str red "Error: --max-unattended requires an integer 1-100" reset)))
+          (System/exit 1))
+        (do
+          (reset! service-max-unattended (validate-max-unattended! (second args)))
           (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
                  service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)))
 

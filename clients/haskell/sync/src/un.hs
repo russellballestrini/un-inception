@@ -213,20 +213,24 @@ portsCsv raw
 -- ".." sequence, and any char outside [A-Za-z0-9._-] (so no '/', '\\', '?',
 -- '#', '%', whitespace or control chars). Throws an IOError (userError) on
 -- invalid input, forced before any request is signed or sent.
-validateResourceId :: String -> String
-validateResourceId rid
-  | null rid = bad "must not be empty"
-  | length rid > 256 = bad "must be at most 256 characters"
-  | hasDotDot rid = bad "must not contain '..'"
-  | not (all isIdChar rid) = bad "may only contain [A-Za-z0-9._-]"
-  | otherwise = rid
+checkResourceId :: String -> Either String String
+checkResourceId rid
+  | null rid = Left $ "Error: invalid resource ID " ++ show rid ++ ": must not be empty"
+  | length rid > 256 = Left $ "Error: invalid resource ID " ++ show rid ++ ": must be at most 256 characters"
+  | hasDotDot rid = Left $ "Error: invalid resource ID " ++ show rid ++ ": must not contain '..'"
+  | not (all isIdChar rid) = Left $ "Error: invalid resource ID " ++ show rid ++ ": may only contain [A-Za-z0-9._-]"
+  | otherwise = Right rid
   where
-    bad why = throw (userError ("invalid resource ID " ++ show rid ++ ": " ++ why))
     isIdChar c = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
                  || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
     hasDotDot ('.' : '.' : _) = True
     hasDotDot (_ : xs) = hasDotDot xs
     hasDotDot [] = False
+
+validateResourceId :: String -> String
+validateResourceId rid = case checkResourceId rid of
+  Right valid -> valid
+  Left err -> throw (userError err)
 
 -- Escape JSON string
 escapeJSON :: String -> String
@@ -297,6 +301,7 @@ data ServiceOpts = ServiceOpts
   , svcUnfreezeOnDemand :: Bool
   , svcNoStart :: Bool
   , svcJson :: Bool
+  , svcMaxUnattended :: Maybe Int
   }
 
 data ServiceAction = ServiceList | ServiceInfo String | ServiceLogs String | ServiceTail String
@@ -311,6 +316,10 @@ data ServiceAction = ServiceList | ServiceInfo String | ServiceLogs String | Ser
                    | ServiceRemoveDomain String
                    | ServiceSetDomains String
                    | ServiceFork String
+                   | ServiceCronGet String
+                   | ServiceCronSet String String String
+                   | ServiceCronSync String
+                   | ServiceCronClear String
 
 data SnapshotOpts = SnapshotOpts
   { snapAction :: SnapshotAction
@@ -490,9 +499,26 @@ parseService args = case parseServiceArgs args defaultServiceOpts of
     hPutStrLn stderr $ red ++ msg ++ reset
     exitFailure
   where
-    defaultServiceOpts = ServiceOpts ServiceCreate Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] Nothing Nothing False [] Nothing Nothing Nothing False False False
+    defaultServiceOpts = ServiceOpts ServiceCreate Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] Nothing Nothing False [] Nothing Nothing Nothing False False False Nothing
+    isForkOrCronAction act = case act of
+      ServiceFork _ -> True
+      ServiceCronGet _ -> True
+      ServiceCronSet _ _ _ -> True
+      ServiceCronSync _ -> True
+      ServiceCronClear _ -> True
+      _ -> False
+    isCronWriteAction act = case act of
+      ServiceCronSet _ _ _ -> True
+      ServiceCronSync _ -> True
+      _ -> False
+    trimWs = reverse . dropWhile (`elem` " \t\r\n") . reverse . dropWhile (`elem` " \t\r\n")
     parseServiceArgs :: [String] -> ServiceOpts -> Either String ServiceOpts
-    parseServiceArgs [] opts = case svcAction opts of
+    parseServiceArgs [] opts
+      | isJust (svcMaxUnattended opts) && not (isCronWriteAction (svcAction opts)) =
+          Left "Error: --max-unattended applies only to --cron-set or --cron-sync"
+      | svcNoStart opts && case svcAction opts of ServiceFork _ -> False; _ -> True =
+          Left "Error: --no-start applies to --fork"
+      | otherwise = case svcAction opts of
       ServiceFork _ ->
         case svcNetwork opts of
           Just n | not (null n) && n /= "zerotrust" && n /= "semitrusted" ->
@@ -502,7 +528,6 @@ parseService args = case parseServiceArgs args defaultServiceOpts of
               Left err -> Left err
               Right _ -> Right opts
             Nothing -> Right opts
-      _ | svcNoStart opts -> Left "Error: --no-start applies to --fork"
       ServiceAddDomain _ | svcDomains opts == Nothing -> Left "Error: --domains required with --add-domain"
       ServiceRemoveDomain _ | svcDomains opts == Nothing -> Left "Error: --domains required with --remove-domain"
       ServiceSetDomains _ | svcDomains opts == Nothing -> Left "Error: --domains required with --set-domains"
@@ -556,8 +581,55 @@ parseService args = case parseServiceArgs args defaultServiceOpts of
       | not (null id) && not ("-" `isPrefixOf` id) = parseServiceArgs rest opts { svcAction = ServiceSetDomains id }
     parseServiceArgs ("--set-domains":_) _ = Left "Error: --set-domains requires a service ID"
     parseServiceArgs ("--fork":id:rest) opts
-      | not (null id) && not ("-" `isPrefixOf` id) = parseServiceArgs rest opts { svcAction = ServiceFork id }
+      | not (null id) && not ("-" `isPrefixOf` id) =
+          if isForkOrCronAction (svcAction opts)
+            then Left "Error: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified"
+            else case checkResourceId id of
+              Left err -> Left err
+              Right validId -> parseServiceArgs rest opts { svcAction = ServiceFork validId }
     parseServiceArgs ("--fork":_) _ = Left "Error: --fork requires a service ID"
+    parseServiceArgs ("--cron":id:rest) opts
+      | not (null id) && not ("-" `isPrefixOf` id) =
+          if isForkOrCronAction (svcAction opts)
+            then Left "Error: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified"
+            else case checkResourceId id of
+              Left err -> Left err
+              Right validId -> parseServiceArgs rest opts { svcAction = ServiceCronGet validId }
+    parseServiceArgs ("--cron":_) _ = Left "Error: --cron requires a service ID"
+    parseServiceArgs ("--cron-set":id:sched:cmd:rest) opts
+      | not (null id) && not ("-" `isPrefixOf` id) =
+          if isForkOrCronAction (svcAction opts)
+            then Left "Error: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified"
+            else if null (trimWs sched)
+              then Left "Error: --cron-set schedule must not be empty"
+              else if null (trimWs cmd)
+                then Left "Error: --cron-set command must not be empty"
+                else case checkResourceId id of
+                  Left err -> Left err
+                  Right validId -> parseServiceArgs rest opts { svcAction = ServiceCronSet validId sched cmd }
+    parseServiceArgs ("--cron-set":_) _ = Left "Error: --cron-set requires <service_id> <schedule> <command>"
+    parseServiceArgs ("--cron-sync":id:rest) opts
+      | not (null id) && not ("-" `isPrefixOf` id) =
+          if isForkOrCronAction (svcAction opts)
+            then Left "Error: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified"
+            else case checkResourceId id of
+              Left err -> Left err
+              Right validId -> parseServiceArgs rest opts { svcAction = ServiceCronSync validId }
+    parseServiceArgs ("--cron-sync":_) _ = Left "Error: --cron-sync requires a service ID"
+    parseServiceArgs ("--cron-clear":id:rest) opts
+      | not (null id) && not ("-" `isPrefixOf` id) =
+          if isForkOrCronAction (svcAction opts)
+            then Left "Error: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified"
+            else case checkResourceId id of
+              Left err -> Left err
+              Right validId -> parseServiceArgs rest opts { svcAction = ServiceCronClear validId }
+    parseServiceArgs ("--cron-clear":_) _ = Left "Error: --cron-clear requires a service ID"
+    parseServiceArgs ("--max-unattended":v:rest) opts
+      | not (null v) && all isDigit v = case reads v :: [(Int, String)] of
+          [(n, "")] | n >= 1 && n <= 100 -> parseServiceArgs rest opts { svcMaxUnattended = Just n }
+          _ -> Left $ "Error: --max-unattended requires an integer 1-100, got: " ++ v
+      | otherwise = Left $ "Error: --max-unattended requires an integer 1-100, got: " ++ v
+    parseServiceArgs ("--max-unattended":[]) _ = Left "Error: --max-unattended requires an integer 1-100"
     parseServiceArgs ("--no-start":rest) opts = parseServiceArgs rest opts { svcNoStart = True }
     parseServiceArgs ("--json":rest) opts = parseServiceArgs rest opts { svcJson = True }
     parseServiceArgs ("--execute":id:"--command":cmd:rest) opts = parseServiceArgs rest opts { svcAction = ServiceExecute id cmd }
@@ -1004,6 +1076,77 @@ serviceFork serviceId mName mPorts mVcpu mNetwork mStart = do
   apiKey <- getApiKey
   (_, stdout, _) <- curlPost apiKey (apiBase ++ "/services/" ++ sid ++ "/fork") json
   return stdout
+
+-- | Validate max_unattended parameter (1..100)
+validateMaxUnattended :: Maybe Int -> IO (Maybe String)
+validateMaxUnattended Nothing = return Nothing
+validateMaxUnattended (Just n)
+  | n >= 1 && n <= 100 = return $ Just ("\"max_unattended\":" ++ show n)
+  | otherwise = ioError (userError $ "invalid max_unattended " ++ show n ++ " (expected integer 1-100)")
+
+-- | Get service cron configuration (GET /services/:id/cron)
+serviceCronGet :: String -> IO String
+serviceCronGet serviceId = do
+  let sid = validateResourceId serviceId
+  length sid `seq` return ()
+  apiKey <- getApiKey
+  (_, stdout, _) <- curlGet apiKey (apiBase ++ "/services/" ++ sid ++ "/cron")
+  return stdout
+
+-- | Set service cron entry (PUT /services/:id/cron)
+serviceCronSet :: String -> String -> String -> Maybe Int -> IO String
+serviceCronSet serviceId schedule command mMaxUnattended = do
+  let sid = validateResourceId serviceId
+  length sid `seq` return ()
+  let trimWs = reverse . dropWhile (`elem` " \t\r\n") . reverse . dropWhile (`elem` " \t\r\n")
+  when (null (trimWs schedule)) $ ioError (userError "cron schedule must not be empty")
+  when (null (trimWs command)) $ ioError (userError "cron command must not be empty")
+  maxPart <- validateMaxUnattended mMaxUnattended
+  let entryJson = "{\"schedule\":\"" ++ escapeJSON schedule ++ "\",\"command\":\"" ++ escapeJSON command ++ "\"}"
+  let entriesPart = "\"entries\":[" ++ entryJson ++ "]"
+  let json = "{" ++ intercalate "," (entriesPart : catMaybes [maxPart]) ++ "}"
+  apiKey <- getApiKey
+  (_, stdout, _) <- curlPutJson apiKey (apiBase ++ "/services/" ++ sid ++ "/cron") json
+  return stdout
+
+-- | Sync service crontab (PUT /services/:id/cron)
+serviceCronSync :: String -> Maybe Int -> IO String
+serviceCronSync serviceId mMaxUnattended = do
+  let sid = validateResourceId serviceId
+  length sid `seq` return ()
+  maxPart <- validateMaxUnattended mMaxUnattended
+  let syncPart = "\"sync_crontab\":true"
+  let json = "{" ++ intercalate "," (syncPart : catMaybes [maxPart]) ++ "}"
+  apiKey <- getApiKey
+  (_, stdout, _) <- curlPutJson apiKey (apiBase ++ "/services/" ++ sid ++ "/cron") json
+  return stdout
+
+-- | Clear service cron configuration (DELETE /services/:id/cron)
+serviceCronClear :: String -> IO String
+serviceCronClear serviceId = do
+  let sid = validateResourceId serviceId
+  length sid `seq` return ()
+  apiKey <- getApiKey
+  (_, stdout, _) <- curlDelete apiKey (apiBase ++ "/services/" ++ sid ++ "/cron")
+  return stdout
+
+-- | Print concise human-readable summary of cron response JSON
+printCronSummary :: String -> String -> IO ()
+printCronSummary header resp = do
+  unless (null header) $ putStrLn $ green ++ header ++ reset
+  case parseLogJson resp of
+    Just obj -> do
+      case jsonObjField "max_unattended" obj of
+        Just (LJNum n) -> putStrLn $ "Max unattended: " ++ n
+        _ -> return ()
+      case jsonObjField "entries" obj of
+        Just (LJArr []) -> putStrLn "No cron entries configured"
+        Just (LJArr xs) -> forM_ xs $ \e -> do
+          let sched = maybe "" id (jsonObjStr "schedule" e)
+              cmd = maybe "" id (jsonObjStr "command" e)
+          putStrLn $ "  " ++ sched ++ "  " ++ cmd
+        _ -> when (null header) $ putStrLn resp
+    Nothing -> when (null header && not (null resp)) $ putStrLn resp
 
 -- | Redeploy a service
 serviceRedeploy :: String -> Maybe String -> IO Bool
@@ -1560,6 +1703,11 @@ printHelp = do
   putStrLn "  --no-auto-unfreeze ID      Disable auto-unfreeze on HTTP request"
   putStrLn "  --fork ID                  Fork service (optional: --name, --ports, -v/--vcpu, -n/--network, --no-start, --json)"
   putStrLn "  --no-start                 Create forked service without starting it (with --fork)"
+  putStrLn "  --cron ID                  Show service cron schedule (optional: --json)"
+  putStrLn "  --cron-set ID SCHED CMD    Set service cron entry (optional: --max-unattended N, --json)"
+  putStrLn "  --cron-sync ID             Sync crontab from service (optional: --max-unattended N, --json)"
+  putStrLn "  --cron-clear ID            Clear service cron schedule (optional: --json)"
+  putStrLn "  --max-unattended N         Max consecutive unattended cron wakes 1-100 (with --cron-set or --cron-sync)"
   putStrLn "  --json                     Output raw JSON response"
   putStrLn "  --dump-bootstrap ID [FILE]  Dump bootstrap script"
   putStrLn "  --dump-file FILE     Save dumped bootstrap script to FILE (with --dump-bootstrap)"
@@ -2083,6 +2231,39 @@ serviceCommand opts = do
           case extractJsonString resp "status" of
             Just s -> putStrLn $ "Status: " ++ s
             Nothing -> return ()
+    ServiceCronGet sid -> do
+      let safeSid = validateResourceId sid
+      length safeSid `seq` return ()
+      (_, resp, _) <- curlGet apiKey ((apiBase ++ "/services/") ++ safeSid ++ "/cron")
+      if svcJson opts
+        then putStrLn resp
+        else printCronSummary "" resp
+    ServiceCronSet sid sched cmd -> do
+      let safeSid = validateResourceId sid
+      length safeSid `seq` return ()
+      let entryJson = "{\"schedule\":\"" ++ escapeJSON sched ++ "\",\"command\":\"" ++ escapeJSON cmd ++ "\"}"
+      let maxPart = fmap (\n -> "\"max_unattended\":" ++ show n) (svcMaxUnattended opts)
+      let json = "{" ++ intercalate "," (("\"entries\":[" ++ entryJson ++ "]") : catMaybes [maxPart]) ++ "}"
+      (_, resp, _) <- curlPutJson apiKey ((apiBase ++ "/services/") ++ safeSid ++ "/cron") json
+      if svcJson opts
+        then putStrLn resp
+        else printCronSummary ("Cron schedule updated: " ++ sid) resp
+    ServiceCronSync sid -> do
+      let safeSid = validateResourceId sid
+      length safeSid `seq` return ()
+      let maxPart = fmap (\n -> "\"max_unattended\":" ++ show n) (svcMaxUnattended opts)
+      let json = "{" ++ intercalate "," ("\"sync_crontab\":true" : catMaybes [maxPart]) ++ "}"
+      (_, resp, _) <- curlPutJson apiKey ((apiBase ++ "/services/") ++ safeSid ++ "/cron") json
+      if svcJson opts
+        then putStrLn resp
+        else printCronSummary ("Crontab synced: " ++ sid) resp
+    ServiceCronClear sid -> do
+      let safeSid = validateResourceId sid
+      length safeSid `seq` return ()
+      (_, resp, _) <- curlDelete apiKey ((apiBase ++ "/services/") ++ safeSid ++ "/cron")
+      if svcJson opts
+        then putStrLn resp
+        else putStrLn $ green ++ "Cron schedule cleared: " ++ sid ++ reset
     ServiceEnv action maybeTarget -> do
       case action of
         "status" -> case maybeTarget of

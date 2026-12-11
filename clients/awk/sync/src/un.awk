@@ -3384,6 +3384,165 @@ function service_fork(id, name, ports, vcpu, network, start, as_json    , sid, e
     if (out_ms != "") print "Fork time: " out_ms " ms"
 }
 
+function valid_max_unattended(val    , s, n) {
+    s = val
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+    if (s !~ /^[0-9]+$/ || s + 0 < 1 || s + 0 > 100) {
+        print RED "Error: --max-unattended requires an integer 1-100, got: " val RESET > "/dev/stderr"
+        exit 2
+    }
+    n = s + 0
+    return n
+}
+
+function service_cron_get(id, as_json    , sid, endpoint, timestamp, signature, sig_input, cmd, line, response) {
+    sid = path_id(id)
+    endpoint = "/services/" sid "/cron"
+
+    get_api_keys()
+    timestamp = systime()
+    signature = ""
+    if (GLOBAL_SECRET_KEY != "") {
+        sig_input = timestamp ":GET:" endpoint ":"
+        signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
+    }
+
+    cmd = CURL " -s -X GET " shq(API_BASE endpoint) " " auth_k(timestamp, signature)
+    response = ""
+    while ((cmd | getline line) > 0) {
+        if (response != "") response = response "\n"
+        response = response line
+    }
+    close(cmd)
+    http_check()
+
+    if (as_json) {
+        print response
+        return
+    }
+    if (response ~ /"entries"[[:space:]]*:[[:space:]]*\[[[:space:]]*\]/) {
+        print "No cron entries configured for service: " id
+    } else {
+        print response
+    }
+}
+
+function service_cron_set(id, schedule, command, max_unattended, as_json    , sid, endpoint, s_chk, c_chk, max_part, json, tmp, timestamp, signature, sig_input, cmd, line, response) {
+    sid = path_id(id)
+    s_chk = schedule
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", s_chk)
+    if (s_chk == "") {
+        print RED "Error: --cron-set schedule must not be empty" RESET > "/dev/stderr"
+        exit 2
+    }
+    c_chk = command
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", c_chk)
+    if (c_chk == "") {
+        print RED "Error: --cron-set command must not be empty" RESET > "/dev/stderr"
+        exit 2
+    }
+    max_part = ""
+    if (max_unattended != "") {
+        max_part = ",\"max_unattended\":" valid_max_unattended(max_unattended)
+    }
+    endpoint = "/services/" sid "/cron"
+    json = "{\"entries\":[{\"schedule\":\"" escape_json(schedule) "\",\"command\":\"" escape_json(command) "\"}]" max_part "}"
+
+    get_api_keys()
+    tmp = body_file(json)
+    timestamp = systime()
+    signature = ""
+    if (GLOBAL_SECRET_KEY != "") {
+        sig_input = timestamp ":PUT:" endpoint ":" json
+        signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
+    }
+
+    cmd = CURL " -s -X PUT " shq(API_BASE endpoint) " " \
+          "-H 'Content-Type: application/json' " \
+          auth_k(timestamp, signature) \
+          "--data-binary @" shq(tmp)
+    response = ""
+    while ((cmd | getline line) > 0) {
+        if (response != "") response = response "\n"
+        response = response line
+    }
+    close(cmd)
+    body_rm(tmp)
+    http_check()
+
+    if (as_json) {
+        print response
+        return
+    }
+    print GREEN "Cron schedule updated: " id RESET
+}
+
+function service_cron_sync(id, max_unattended, as_json    , sid, endpoint, max_part, json, tmp, timestamp, signature, sig_input, cmd, line, response) {
+    sid = path_id(id)
+    max_part = ""
+    if (max_unattended != "") {
+        max_part = ",\"max_unattended\":" valid_max_unattended(max_unattended)
+    }
+    endpoint = "/services/" sid "/cron"
+    json = "{\"sync_crontab\":true" max_part "}"
+
+    get_api_keys()
+    tmp = body_file(json)
+    timestamp = systime()
+    signature = ""
+    if (GLOBAL_SECRET_KEY != "") {
+        sig_input = timestamp ":PUT:" endpoint ":" json
+        signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
+    }
+
+    cmd = CURL " -s -X PUT " shq(API_BASE endpoint) " " \
+          "-H 'Content-Type: application/json' " \
+          auth_k(timestamp, signature) \
+          "--data-binary @" shq(tmp)
+    response = ""
+    while ((cmd | getline line) > 0) {
+        if (response != "") response = response "\n"
+        response = response line
+    }
+    close(cmd)
+    body_rm(tmp)
+    http_check()
+
+    if (as_json) {
+        print response
+        return
+    }
+    print GREEN "Crontab synced: " id RESET
+}
+
+function service_cron_clear(id, as_json    , sid, endpoint, timestamp, signature, sig_input, cmd, line, response) {
+    sid = path_id(id)
+    endpoint = "/services/" sid "/cron"
+
+    get_api_keys()
+    timestamp = systime()
+    signature = ""
+    if (GLOBAL_SECRET_KEY != "") {
+        sig_input = timestamp ":DELETE:" endpoint ":"
+        signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
+    }
+
+    cmd = CURL " -s -X DELETE " shq(API_BASE endpoint) " " auth_k(timestamp, signature)
+    response = ""
+    while ((cmd | getline line) > 0) {
+        if (response != "") response = response "\n"
+        response = response line
+    }
+    close(cmd)
+    http_check()
+
+    if (as_json) {
+        print response
+        return
+    }
+    print GREEN "Cron schedule cleared: " id RESET
+}
+
 function service_restore(snapshot_id    , endpoint, json, tmp, timestamp, signature, sig_input, sig_cmd, line, response) {
     # --restore takes snapshot ID directly, calls /snapshots/:id/restore
     get_api_keys()
@@ -3565,6 +3724,10 @@ function show_help() {
     print "       awk -f un.awk service --dump-bootstrap ID [--dump-file FILE]"
     print "       awk -f un.awk service --snapshot SERVICE_ID [--snapshot-name NAME] [--hot]"
     print "       awk -f un.awk service --fork SERVICE_ID [--name NAME] [--ports PORTS] [-v N] [-n MODE] [--no-start] [--json]"
+    print "       awk -f un.awk service --cron SERVICE_ID [--json]"
+    print "       awk -f un.awk service --cron-set SERVICE_ID SCHEDULE COMMAND [--max-unattended N] [--json]"
+    print "       awk -f un.awk service --cron-sync SERVICE_ID [--max-unattended N] [--json]"
+    print "       awk -f un.awk service --cron-clear SERVICE_ID [--json]"
     print "       awk -f un.awk service --restore SNAPSHOT_ID"
     print "       awk -f un.awk service env status ID"
     print "       awk -f un.awk service env set ID [-e KEY=VAL]... [--env-file FILE]"
@@ -3626,7 +3789,12 @@ function show_help() {
     print "  --hot                  Take snapshot without freezing (live snapshot)"
     print "  --fork SERVICE_ID      Fork service into a new service"
     print "  --no-start             Create forked service without starting it (with --fork)"
-    print "  --json                 Output raw JSON response (with --fork)"
+    print "  --cron SERVICE_ID      Show service cron schedule (optional: --json)"
+    print "  --cron-set ID SCHED CMD  Set service cron entry (optional: --max-unattended N, --json)"
+    print "  --cron-sync ID         Sync crontab from service (optional: --max-unattended N, --json)"
+    print "  --cron-clear ID        Clear service cron schedule (optional: --json)"
+    print "  --max-unattended N     Max consecutive unattended cron wakes 1-100 (with --cron-set or --cron-sync)"
+    print "  --json                 Output raw JSON response (with --fork, --cron*)"
     print ""
     print "Vault options (service env):"
     print "  status ID          Check vault status"
@@ -4087,16 +4255,103 @@ END {
     }
 
     if (ARGV[1] == "service") {
-        # Check --fork / --no-start before any other dispatch (including --name)
+        # Check --fork / --cron* / --no-start / --max-unattended before any other dispatch (including --name)
         _has_fork = 0
+        _has_cron_op = 0
         _has_no_start = 0
-        for (_fi = 2; _fi < ARGC; _fi++) {
-            if (ARGV[_fi] == "--fork") _has_fork = 1
-            else if (ARGV[_fi] == "--no-start") _has_no_start = 1
+        _has_max_unatt = 0
+        _excl_count = 0
+        _fi = 2
+        while (_fi < ARGC) {
+            if (ARGV[_fi] == "--fork") { _has_fork = 1; _excl_count++; _fi += 2 }
+            else if (ARGV[_fi] == "--cron") { _has_cron_op = 1; _excl_count++; _fi += 2 }
+            else if (ARGV[_fi] == "--cron-set") { _has_cron_op = 1; _excl_count++; _fi += 4 }
+            else if (ARGV[_fi] == "--cron-sync") { _has_cron_op = 1; _excl_count++; _fi += 2 }
+            else if (ARGV[_fi] == "--cron-clear") { _has_cron_op = 1; _excl_count++; _fi += 2 }
+            else if (ARGV[_fi] == "--no-start") { _has_no_start = 1; _fi++ }
+            else if (ARGV[_fi] == "--max-unattended") { _has_max_unatt = 1; _fi += 2 }
+            else { _fi++ }
+        }
+        if (_excl_count > 1) {
+            print RED "Error: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified" RESET > "/dev/stderr"
+            exit 2
         }
         if (_has_no_start && !_has_fork) {
             print RED "Error: --no-start applies to --fork" RESET > "/dev/stderr"
             exit 2
+        }
+        if (_has_max_unatt && !_has_cron_op) {
+            print RED "Error: --max-unattended applies only to --cron-set or --cron-sync" RESET > "/dev/stderr"
+            exit 2
+        }
+        if (_has_cron_op) {
+            cron_mode = ""
+            cron_id = ""
+            cron_sched = ""
+            cron_cmd = ""
+            cron_max_unatt = ""
+            cron_max_set = 0
+            cron_json = 0
+            i = 2
+            while (i < ARGC) {
+                if (ARGV[i] == "--cron") {
+                    if (i + 1 >= ARGC || ARGV[i + 1] == "" || substr(ARGV[i + 1], 1, 1) == "-") {
+                        print RED "Error: --cron requires a service ID" RESET > "/dev/stderr"
+                        exit 2
+                    }
+                    cron_mode = "get"
+                    cron_id = ARGV[i + 1]
+                    i += 2
+                } else if (ARGV[i] == "--cron-set") {
+                    if (i + 3 >= ARGC || ARGV[i + 1] == "" || substr(ARGV[i + 1], 1, 1) == "-") {
+                        print RED "Error: --cron-set requires <service_id> <schedule> <command>" RESET > "/dev/stderr"
+                        exit 2
+                    }
+                    cron_mode = "set"
+                    cron_id = ARGV[i + 1]
+                    cron_sched = ARGV[i + 2]
+                    cron_cmd = ARGV[i + 3]
+                    i += 4
+                } else if (ARGV[i] == "--cron-sync") {
+                    if (i + 1 >= ARGC || ARGV[i + 1] == "" || substr(ARGV[i + 1], 1, 1) == "-") {
+                        print RED "Error: --cron-sync requires a service ID" RESET > "/dev/stderr"
+                        exit 2
+                    }
+                    cron_mode = "sync"
+                    cron_id = ARGV[i + 1]
+                    i += 2
+                } else if (ARGV[i] == "--cron-clear") {
+                    if (i + 1 >= ARGC || ARGV[i + 1] == "" || substr(ARGV[i + 1], 1, 1) == "-") {
+                        print RED "Error: --cron-clear requires a service ID" RESET > "/dev/stderr"
+                        exit 2
+                    }
+                    cron_mode = "clear"
+                    cron_id = ARGV[i + 1]
+                    i += 2
+                } else if (ARGV[i] == "--max-unattended") {
+                    if (i + 1 >= ARGC || ARGV[i + 1] == "") {
+                        print RED "Error: --max-unattended requires an integer 1-100" RESET > "/dev/stderr"
+                        exit 2
+                    }
+                    cron_max_unatt = valid_max_unattended(ARGV[i + 1]) ""
+                    cron_max_set = 1
+                    i += 2
+                } else if (ARGV[i] == "--json") {
+                    cron_json = 1
+                    i++
+                } else {
+                    i++
+                }
+            }
+            if (cron_max_set && cron_mode != "set" && cron_mode != "sync") {
+                print RED "Error: --max-unattended applies only to --cron-set or --cron-sync" RESET > "/dev/stderr"
+                exit 2
+            }
+            if (cron_mode == "get") service_cron_get(cron_id, cron_json)
+            else if (cron_mode == "set") service_cron_set(cron_id, cron_sched, cron_cmd, cron_max_unatt, cron_json)
+            else if (cron_mode == "sync") service_cron_sync(cron_id, cron_max_unatt, cron_json)
+            else if (cron_mode == "clear") service_cron_clear(cron_id, cron_json)
+            exit 0
         }
         if (_has_fork) {
             fork_id = ""
@@ -4490,7 +4745,7 @@ END {
                 }
             }
         } else {
-            print "Usage: awk -f un.awk service --list|--create|--destroy ID|--logs ID|--tail ID|--execute ID CMD|--show-freeze-page ID|--no-show-freeze-page ID|--auto-unfreeze ID|--no-auto-unfreeze ID|--set-unfreeze-on-demand ID true|false|--fork ID [--name NAME] [--ports P] [-v N] [-n MODE] [--no-start] [--json]"
+            print "Usage: awk -f un.awk service --list|--create|--destroy ID|--logs ID|--tail ID|--execute ID CMD|--show-freeze-page ID|--no-show-freeze-page ID|--auto-unfreeze ID|--no-auto-unfreeze ID|--set-unfreeze-on-demand ID true|false|--fork ID [--name NAME] [--ports P] [-v N] [-n MODE] [--no-start] [--json]|--cron ID [--json]|--cron-set ID SCHEDULE COMMAND [--max-unattended N] [--json]|--cron-sync ID [--max-unattended N] [--json]|--cron-clear ID [--json]"
         }
         exit 0
     }

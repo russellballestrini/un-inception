@@ -284,6 +284,13 @@ data class Args(
     var serviceResize: String? = null,
     var serviceFork: String? = null,
     var serviceNoStart: Boolean = false,
+    var serviceCron: String? = null,
+    var serviceCronSet: String? = null,
+    var serviceCronSchedule: String? = null,
+    var serviceCronCommand: String? = null,
+    var serviceCronSync: String? = null,
+    var serviceCronClear: String? = null,
+    var serviceMaxUnattended: String? = null,
     var serviceUnfreezeOnDemand: String? = null,
     var serviceUnfreezeOnDemandValue: Boolean? = null,
     var serviceCreateUnfreezeOnDemand: Boolean = false,
@@ -610,10 +617,106 @@ fun cmdSession(args: Args) {
     println("${YELLOW}(Interactive sessions require WebSocket - use un2 for full support)${RESET}")
 }
 
+fun printServiceCronResult(heading: String, result: Map<String, Any>, asJson: Boolean) {
+    if (asJson) {
+        println(toJson(result))
+        return
+    }
+    println("${GREEN}${heading}${RESET}")
+    val sid = firstId(result, "service_id", "id")
+    if (sid != null) println("Service ID: $sid")
+    val entriesObj = result["entries"]
+    if (entriesObj is List<*>) {
+        if (entriesObj.isEmpty()) {
+            println("Entries: (none)")
+        } else {
+            println("Entries (${entriesObj.size}):")
+            for (item in entriesObj) {
+                if (item is Map<*, *>) {
+                    val sched = item["schedule"]?.toString() ?: ""
+                    val cmd = item["command"]?.toString() ?: ""
+                    println("  $sched  $cmd")
+                } else {
+                    println("  $item")
+                }
+            }
+        }
+    }
+    if (result["next_run"] != null) println("Next run: ${result["next_run"]}")
+    if (result["unattended_runs"] != null) println("Unattended runs: ${result["unattended_runs"]}")
+    if (result["max_unattended"] != null) println("Max unattended: ${result["max_unattended"]}")
+    if (result["paused"] != null) println("Paused: ${result["paused"]}")
+    if (result["status"] != null) println("Status: ${result["status"]}")
+    if (result["message"] != null) println("Message: ${result["message"]}")
+}
+
 fun cmdService(args: Args) {
+    var forkCronCount = 0
+    if (args.serviceFork != null) forkCronCount++
+    if (args.serviceCron != null) forkCronCount++
+    if (args.serviceCronSet != null) forkCronCount++
+    if (args.serviceCronSync != null) forkCronCount++
+    if (args.serviceCronClear != null) forkCronCount++
+    if (forkCronCount > 1) {
+        System.err.println("${RED}Error: --fork, --cron, --cron-set, --cron-sync, and --cron-clear are mutually exclusive${RESET}")
+        exitProcess(1)
+    }
+
+    var parsedMaxUnattended: Int? = null
+    if (args.serviceMaxUnattended != null) {
+        if (args.serviceCronSet == null && args.serviceCronSync == null) {
+            System.err.println("${RED}Error: --max-unattended applies only to --cron-set or --cron-sync${RESET}")
+            exitProcess(1)
+        }
+        val trimmedMax = args.serviceMaxUnattended!!.trim()
+        val parsed = if (trimmedMax.isNotEmpty() && trimmedMax.all { it in '0'..'9' }) trimmedMax.toIntOrNull() else null
+        if (parsed == null || parsed !in 1..100) {
+            System.err.println("${RED}Error: --max-unattended must be an integer between 1 and 100${RESET}")
+            exitProcess(1)
+        }
+        parsedMaxUnattended = parsed
+    }
+
     if (args.serviceNoStart && args.serviceFork == null) {
         System.err.println("${RED}Error: --no-start applies to --fork${RESET}")
         exitProcess(1)
+    }
+
+    if (args.serviceCron != null || args.serviceCronSet != null || args.serviceCronSync != null || args.serviceCronClear != null) {
+        val targetId = args.serviceCron ?: args.serviceCronSet ?: args.serviceCronSync ?: args.serviceCronClear!!
+        try {
+            pathSeg(targetId)
+            if (args.serviceCronSet != null) {
+                if (args.serviceCronSchedule.isNullOrBlank() || args.serviceCronCommand.isNullOrBlank()) {
+                    throw IllegalArgumentException("Schedule and command are required")
+                }
+            }
+        } catch (e: IllegalArgumentException) {
+            System.err.println("${RED}Error: ${e.message}${RESET}")
+            exitProcess(1)
+        }
+        val (publicKey, secretKey) = getApiKeys(args.apiKey, args.accountIndex)
+        if (args.serviceCron != null) {
+            val result = serviceCronGet(args.serviceCron!!, publicKey, secretKey)
+            printServiceCronResult("Service cron", result, args.jsonOutput)
+        } else if (args.serviceCronSet != null) {
+            val result = serviceCronSet(
+                args.serviceCronSet!!,
+                args.serviceCronSchedule!!,
+                args.serviceCronCommand!!,
+                parsedMaxUnattended,
+                publicKey,
+                secretKey
+            )
+            printServiceCronResult("Service cron updated", result, args.jsonOutput)
+        } else if (args.serviceCronSync != null) {
+            val result = serviceCronSync(args.serviceCronSync!!, parsedMaxUnattended, publicKey, secretKey)
+            printServiceCronResult("Service cron synced", result, args.jsonOutput)
+        } else {
+            val result = serviceCronClear(args.serviceCronClear!!, publicKey, secretKey)
+            printServiceCronResult("Service cron cleared", result, args.jsonOutput)
+        }
+        return
     }
 
     if (args.serviceFork != null) {
@@ -2446,6 +2549,44 @@ fun parseArgs(args: Array<String>): Args {
                 result.serviceFork = args[++i]
             }
             "--no-start" -> result.serviceNoStart = true
+            "--cron" -> {
+                if (i + 1 >= args.size || args[i + 1].isEmpty() || args[i + 1].startsWith("-")) {
+                    System.err.println("${RED}Error: --cron requires a service ID${RESET}")
+                    exitProcess(1)
+                }
+                result.serviceCron = args[++i]
+            }
+            "--cron-set" -> {
+                if (i + 3 >= args.size || args[i + 1].isEmpty() || args[i + 1].startsWith("-")) {
+                    System.err.println("${RED}Error: --cron-set requires ID, SCHEDULE, and COMMAND${RESET}")
+                    exitProcess(1)
+                }
+                result.serviceCronSet = args[i + 1]
+                result.serviceCronSchedule = args[i + 2]
+                result.serviceCronCommand = args[i + 3]
+                i += 3
+            }
+            "--cron-sync" -> {
+                if (i + 1 >= args.size || args[i + 1].isEmpty() || args[i + 1].startsWith("-")) {
+                    System.err.println("${RED}Error: --cron-sync requires a service ID${RESET}")
+                    exitProcess(1)
+                }
+                result.serviceCronSync = args[++i]
+            }
+            "--cron-clear" -> {
+                if (i + 1 >= args.size || args[i + 1].isEmpty() || args[i + 1].startsWith("-")) {
+                    System.err.println("${RED}Error: --cron-clear requires a service ID${RESET}")
+                    exitProcess(1)
+                }
+                result.serviceCronClear = args[++i]
+            }
+            "--max-unattended" -> {
+                if (i + 1 >= args.size || args[i + 1].isEmpty()) {
+                    System.err.println("${RED}Error: --max-unattended requires an integer between 1 and 100${RESET}")
+                    exitProcess(1)
+                }
+                result.serviceMaxUnattended = args[++i]
+            }
             "--add-domain" -> result.serviceAddDomain = requireArg(flag)
             "--remove-domain" -> result.serviceRemoveDomain = requireArg(flag)
             "--set-domains" -> result.serviceSetDomains = requireArg(flag)
@@ -2620,6 +2761,34 @@ fun parseArgs(args: Array<String>): Args {
                         exitProcess(1)
                     }
                     result.serviceFork = v
+                } else if (flag.startsWith("--cron=")) {
+                    val v = flag.substring("--cron=".length)
+                    if (v.isEmpty()) {
+                        System.err.println("${RED}Error: --cron requires a service ID${RESET}")
+                        exitProcess(1)
+                    }
+                    result.serviceCron = v
+                } else if (flag.startsWith("--cron-sync=")) {
+                    val v = flag.substring("--cron-sync=".length)
+                    if (v.isEmpty()) {
+                        System.err.println("${RED}Error: --cron-sync requires a service ID${RESET}")
+                        exitProcess(1)
+                    }
+                    result.serviceCronSync = v
+                } else if (flag.startsWith("--cron-clear=")) {
+                    val v = flag.substring("--cron-clear=".length)
+                    if (v.isEmpty()) {
+                        System.err.println("${RED}Error: --cron-clear requires a service ID${RESET}")
+                        exitProcess(1)
+                    }
+                    result.serviceCronClear = v
+                } else if (flag.startsWith("--max-unattended=")) {
+                    val v = flag.substring("--max-unattended=".length)
+                    if (v.isEmpty()) {
+                        System.err.println("${RED}Error: --max-unattended requires an integer between 1 and 100${RESET}")
+                        exitProcess(1)
+                    }
+                    result.serviceMaxUnattended = v
                 } else if (flag.startsWith("--name=")) {
                     val v = flag.substring("--name=".length)
                     when (result.command) {
@@ -3123,6 +3292,73 @@ fun serviceFork(
     return apiRequest("/services/$sid/fork", "POST", payload, pk, sk)
 }
 
+fun validateMaxUnattended(maxUnattended: Int?): Int? {
+    if (maxUnattended == null) return null
+    if (maxUnattended !in 1..100) {
+        throw IllegalArgumentException("max_unattended must be an integer between 1 and 100")
+    }
+    return maxUnattended
+}
+
+fun serviceCronGet(
+    serviceId: String,
+    publicKey: String? = null,
+    secretKey: String? = null
+): Map<String, Any> {
+    val sid = pathSeg(serviceId)
+    val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
+    return apiRequest("/services/$sid/cron", "GET", null, pk, sk)
+}
+
+fun serviceCronSet(
+    serviceId: String,
+    schedule: String,
+    command: String,
+    maxUnattended: Int? = null,
+    publicKey: String? = null,
+    secretKey: String? = null
+): Map<String, Any> {
+    val sid = pathSeg(serviceId)
+    if (schedule.isBlank() || command.isBlank()) {
+        throw IllegalArgumentException("Schedule and command are required")
+    }
+    val validatedMax = validateMaxUnattended(maxUnattended)
+    val payload = mutableMapOf<String, Any>(
+        "entries" to listOf(mapOf("schedule" to schedule, "command" to command))
+    )
+    if (validatedMax != null) {
+        payload["max_unattended"] = validatedMax
+    }
+    val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
+    return apiRequest("/services/$sid/cron", "PUT", payload, pk, sk)
+}
+
+fun serviceCronSync(
+    serviceId: String,
+    maxUnattended: Int? = null,
+    publicKey: String? = null,
+    secretKey: String? = null
+): Map<String, Any> {
+    val sid = pathSeg(serviceId)
+    val validatedMax = validateMaxUnattended(maxUnattended)
+    val payload = mutableMapOf<String, Any>("sync_crontab" to true)
+    if (validatedMax != null) {
+        payload["max_unattended"] = validatedMax
+    }
+    val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
+    return apiRequest("/services/$sid/cron", "PUT", payload, pk, sk)
+}
+
+fun serviceCronClear(
+    serviceId: String,
+    publicKey: String? = null,
+    secretKey: String? = null
+): Map<String, Any> {
+    val sid = pathSeg(serviceId)
+    val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
+    return apiRequest("/services/$sid/cron", "DELETE", null, pk, sk)
+}
+
 fun updateServiceDomains(serviceId: String, domains: List<String>, action: String = "custom_domains", publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val key = if (action.isEmpty()) "custom_domains" else action
     if (key != "custom_domains" && key != "add" && key != "remove") {
@@ -3619,7 +3855,12 @@ Service options:
   --resize ID       Resize service (requires --vcpu N)
   --fork ID         Fork service into a new service
   --no-start        Create fork without starting it (with --fork)
-  --json            Output raw JSON (with --fork)
+  --cron ID         Get service cron configuration and recent runs
+  --cron-set ID SCHEDULE COMMAND  Set service cron entry
+  --cron-sync ID    Sync cron entries from /etc/crontabs/root
+  --cron-clear ID   Clear all cron entries for service
+  --max-unattended N  Max unattended cron runs 1-100 (with --cron-set/--cron-sync)
+  --json            Output raw JSON (with --fork/--cron*)
   --add-domain ID   Add custom domains (requires --domains)
   --remove-domain ID  Remove custom domains (requires --domains)
   --set-domains ID  Replace all custom domains (requires --domains)

@@ -2745,11 +2745,23 @@ public class UnsandboxAsync {
         return data;
     }
 
+    /** Validate max_unattended is null or an integer in 1..100. */
+    private static Integer validateMaxUnattended(Integer maxUnattended) {
+        if (maxUnattended == null) {
+            return null;
+        }
+        if (maxUnattended < 1 || maxUnattended > 100) {
+            throw new IllegalArgumentException("max_unattended must be an integer between 1 and 100");
+        }
+        return maxUnattended;
+    }
+
     /** Body for PUT /services/{id}/cron: one entry (+ max_unattended when non-null). */
     private static Map<String, Object> serviceCronSetBody(String schedule, String command, Integer maxUnattended) {
-        if (schedule == null || schedule.isEmpty() || command == null || command.isEmpty()) {
+        if (schedule == null || schedule.trim().isEmpty() || command == null || command.trim().isEmpty()) {
             throw new IllegalArgumentException("Schedule and command are required");
         }
+        Integer validatedMax = validateMaxUnattended(maxUnattended);
         Map<String, Object> entry = new LinkedHashMap<>();
         entry.put("schedule", schedule);
         entry.put("command", command);
@@ -2757,15 +2769,20 @@ public class UnsandboxAsync {
         entries.add(entry);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("entries", entries);
-        if (maxUnattended != null) data.put("max_unattended", maxUnattended);
+        if (validatedMax != null) {
+            data.put("max_unattended", validatedMax);
+        }
         return data;
     }
 
     /** Body for PUT /services/{id}/cron that re-reads /etc/crontabs/root in the service. */
     private static Map<String, Object> serviceCronSyncBody(Integer maxUnattended) {
+        Integer validatedMax = validateMaxUnattended(maxUnattended);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("sync_crontab", true);
-        if (maxUnattended != null) data.put("max_unattended", maxUnattended);
+        if (validatedMax != null) {
+            data.put("max_unattended", validatedMax);
+        }
         return data;
     }
 
@@ -2902,9 +2919,9 @@ public class UnsandboxAsync {
         String serviceId, Integer maxUnattended, String publicKey, String secretKey
     ) {
         String sid = validatePathSegment(serviceId, "serviceId");
+        Map<String, Object> body = serviceCronSyncBody(maxUnattended);
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("PUT", "/services/" + sid + "/cron", creds[0], creds[1],
-            serviceCronSyncBody(maxUnattended));
+        return makeRequest("PUT", "/services/" + sid + "/cron", creds[0], creds[1], body);
     }
 
     /** Remove all cron entries from a service (DELETE /services/{id}/cron). */
@@ -4392,7 +4409,12 @@ public class UnsandboxAsync {
         System.out.println("  --resize ID           Resize (with -v/--vcpu N, 1-8)");
         System.out.println("  --fork ID             Fork service into a new service");
         System.out.println("  --no-start            Create fork without starting it (with --fork)");
-        System.out.println("  --json                Output raw JSON (with --fork)");
+        System.out.println("  --cron ID             Get service cron configuration and recent runs");
+        System.out.println("  --cron-set ID SCHEDULE COMMAND  Set service cron entry");
+        System.out.println("  --cron-sync ID        Sync cron entries from /etc/crontabs/root");
+        System.out.println("  --cron-clear ID       Clear all cron entries for service");
+        System.out.println("  --max-unattended N    Max unattended cron runs 1-100 (with --cron-set/--cron-sync)");
+        System.out.println("  --json                Output raw JSON (with --fork/--cron*)");
         System.out.println("  --add-domain ID       Add domains (requires --domains)");
         System.out.println("  --remove-domain ID    Remove domains (requires --domains)");
         System.out.println("  --set-domains ID      Replace all domains (requires --domains)");
@@ -4976,6 +4998,13 @@ public class UnsandboxAsync {
         boolean list = false;
         String forkId = null;
         boolean noStart = false;
+        String cronId = null;
+        String cronSetId = null;
+        String cronSetSchedule = null;
+        String cronSetCommand = null;
+        String cronSyncId = null;
+        String cronClearId = null;
+        String maxUnattendedArg = null;
         boolean jsonOutput = false;
         String networkArg = null;
         String name = null;
@@ -5321,6 +5350,71 @@ public class UnsandboxAsync {
             } else if (arg.equals("--no-start")) {
                 noStart = true;
                 i++;
+            } else if (arg.equals("--cron")) {
+                if (i + 1 >= args.size() || args.get(i + 1).isEmpty() || args.get(i + 1).startsWith("-")) {
+                    System.err.println("Error: --cron requires a service ID");
+                    System.exit(2);
+                }
+                cronId = args.get(++i);
+                i++;
+            } else if (arg.startsWith("--cron=")) {
+                cronId = arg.substring("--cron=".length());
+                if (cronId.isEmpty()) {
+                    System.err.println("Error: --cron requires a service ID");
+                    System.exit(2);
+                }
+                i++;
+            } else if (arg.equals("--cron-set")) {
+                if (i + 3 >= args.size() || args.get(i + 1).isEmpty() || args.get(i + 1).startsWith("-")) {
+                    System.err.println("Error: --cron-set requires ID, SCHEDULE, and COMMAND");
+                    System.exit(2);
+                }
+                cronSetId = args.get(++i);
+                cronSetSchedule = args.get(++i);
+                cronSetCommand = args.get(++i);
+                i++;
+            } else if (arg.equals("--cron-sync")) {
+                if (i + 1 >= args.size() || args.get(i + 1).isEmpty() || args.get(i + 1).startsWith("-")) {
+                    System.err.println("Error: --cron-sync requires a service ID");
+                    System.exit(2);
+                }
+                cronSyncId = args.get(++i);
+                i++;
+            } else if (arg.startsWith("--cron-sync=")) {
+                cronSyncId = arg.substring("--cron-sync=".length());
+                if (cronSyncId.isEmpty()) {
+                    System.err.println("Error: --cron-sync requires a service ID");
+                    System.exit(2);
+                }
+                i++;
+            } else if (arg.equals("--cron-clear")) {
+                if (i + 1 >= args.size() || args.get(i + 1).isEmpty() || args.get(i + 1).startsWith("-")) {
+                    System.err.println("Error: --cron-clear requires a service ID");
+                    System.exit(2);
+                }
+                cronClearId = args.get(++i);
+                i++;
+            } else if (arg.startsWith("--cron-clear=")) {
+                cronClearId = arg.substring("--cron-clear=".length());
+                if (cronClearId.isEmpty()) {
+                    System.err.println("Error: --cron-clear requires a service ID");
+                    System.exit(2);
+                }
+                i++;
+            } else if (arg.equals("--max-unattended")) {
+                if (i + 1 >= args.size() || args.get(i + 1).isEmpty()) {
+                    System.err.println("Error: --max-unattended requires an integer between 1 and 100");
+                    System.exit(2);
+                }
+                maxUnattendedArg = args.get(++i);
+                i++;
+            } else if (arg.startsWith("--max-unattended=")) {
+                maxUnattendedArg = arg.substring("--max-unattended=".length());
+                if (maxUnattendedArg.isEmpty()) {
+                    System.err.println("Error: --max-unattended requires an integer between 1 and 100");
+                    System.exit(2);
+                }
+                i++;
             } else if (arg.equals("--json")) {
                 jsonOutput = true;
                 i++;
@@ -5352,9 +5446,87 @@ public class UnsandboxAsync {
             }
         }
 
+        int forkCronCount = 0;
+        if (forkId != null) forkCronCount++;
+        if (cronId != null) forkCronCount++;
+        if (cronSetId != null) forkCronCount++;
+        if (cronSyncId != null) forkCronCount++;
+        if (cronClearId != null) forkCronCount++;
+        if (forkCronCount > 1) {
+            System.err.println("Error: --fork, --cron, --cron-set, --cron-sync, and --cron-clear are mutually exclusive");
+            System.exit(2);
+        }
+
+        Integer maxUnattended = null;
+        if (maxUnattendedArg != null) {
+            if (cronSetId == null && cronSyncId == null) {
+                System.err.println("Error: --max-unattended applies only to --cron-set or --cron-sync");
+                System.exit(2);
+            }
+            String trimmedMax = maxUnattendedArg.trim();
+            if (!trimmedMax.matches("[0-9]+")) {
+                System.err.println("Error: --max-unattended must be an integer between 1 and 100");
+                System.exit(2);
+            }
+            int parsedMax;
+            try {
+                parsedMax = Integer.parseInt(trimmedMax);
+            } catch (NumberFormatException e) {
+                parsedMax = 0;
+            }
+            if (parsedMax < 1 || parsedMax > 100) {
+                System.err.println("Error: --max-unattended must be an integer between 1 and 100");
+                System.exit(2);
+            }
+            maxUnattended = parsedMax;
+        }
+
         if (noStart && forkId == null) {
             System.err.println("Error: --no-start applies to --fork");
             System.exit(2);
+        }
+
+        if (cronId != null || cronSetId != null || cronSyncId != null || cronClearId != null) {
+            String targetCronId = cronId != null ? cronId
+                : (cronSetId != null ? cronSetId : (cronSyncId != null ? cronSyncId : cronClearId));
+            try {
+                validatePathSegment(targetCronId, "serviceId");
+                if (cronSetId != null) {
+                    serviceCronSetBody(cronSetSchedule, cronSetCommand, maxUnattended);
+                } else if (cronSyncId != null) {
+                    serviceCronSyncBody(maxUnattended);
+                }
+            } catch (IllegalArgumentException e) {
+                System.err.println("Error: " + e.getMessage());
+                System.exit(2);
+            }
+            if (publicKey == null || publicKey.isEmpty() || secretKey == null || secretKey.isEmpty()) {
+                String[] creds = resolveCredentials(publicKey, secretKey, accountIndex);
+                publicKey = creds[0];
+                secretKey = creds[1];
+            }
+            Map<String, Object> result;
+            String heading;
+            if (cronId != null) {
+                result = serviceCronGet(cronId, publicKey, secretKey).get();
+                heading = "Service cron:";
+            } else if (cronSetId != null) {
+                result = serviceCronSet(cronSetId, cronSetSchedule, cronSetCommand, maxUnattended, publicKey, secretKey).get();
+                heading = "Service cron updated:";
+            } else if (cronSyncId != null) {
+                result = serviceCronSync(cronSyncId, maxUnattended, publicKey, secretKey).get();
+                heading = "Service cron synced:";
+            } else {
+                result = serviceCronClear(cronClearId, publicKey, secretKey).get();
+                heading = "Service cron cleared:";
+            }
+            if (jsonOutput) {
+                System.out.println(mapToJson(result));
+            } else {
+                System.out.println(heading);
+                printMap(result);
+            }
+            return;
         }
 
         if (forkId != null) {

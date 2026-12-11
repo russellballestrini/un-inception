@@ -1262,6 +1262,170 @@ pub fn serviceFork(allocator: std.mem.Allocator, service_id: []const u8, name: ?
     return try makeApiRequest(allocator, "POST", path, body, public_key, secret_key);
 }
 
+fn validateMaxUnattendedZig(max_unattended: ?i32) !void {
+    if (max_unattended) |n| {
+        if (n < 1 or n > 100) return error.InvalidMaxUnattended;
+    }
+}
+
+fn buildCronSetBody(allocator: std.mem.Allocator, schedule: []const u8, command: []const u8, max_unattended: ?i32) ![]u8 {
+    if (schedule.len == 0 or command.len == 0) return error.InvalidCronInput;
+    try validateMaxUnattendedZig(max_unattended);
+    var body = std.ArrayList(u8).init(allocator);
+    errdefer body.deinit();
+    try body.appendSlice("{\"entries\":[{");
+    try appendJsonField(&body, false, "schedule", schedule);
+    try appendJsonField(&body, true, "command", command);
+    try body.appendSlice("}]");
+    if (max_unattended) |n| {
+        try body.writer().print(",\"max_unattended\":{d}", .{n});
+    }
+    try body.append('}');
+    return try body.toOwnedSlice();
+}
+
+fn buildCronSyncBody(allocator: std.mem.Allocator, max_unattended: ?i32) ![]u8 {
+    try validateMaxUnattendedZig(max_unattended);
+    var body = std.ArrayList(u8).init(allocator);
+    errdefer body.deinit();
+    try body.appendSlice("{\"sync_crontab\":true");
+    if (max_unattended) |n| {
+        try body.writer().print(",\"max_unattended\":{d}", .{n});
+    }
+    try body.append('}');
+    return try body.toOwnedSlice();
+}
+
+pub fn serviceCronGet(allocator: std.mem.Allocator, service_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(service_id)) return error.InvalidPathId;
+    const path = try std.fmt.allocPrint(allocator, "/services/{s}/cron", .{service_id});
+    defer allocator.free(path);
+    return try makeApiRequest(allocator, "GET", path, "", public_key, secret_key);
+}
+
+pub fn serviceCronSet(allocator: std.mem.Allocator, service_id: []const u8, schedule: []const u8, command: []const u8, max_unattended: ?i32, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(service_id)) return error.InvalidPathId;
+    const body = try buildCronSetBody(allocator, schedule, command, max_unattended);
+    defer allocator.free(body);
+    const path = try std.fmt.allocPrint(allocator, "/services/{s}/cron", .{service_id});
+    defer allocator.free(path);
+    return try makeApiRequest(allocator, "PUT", path, body, public_key, secret_key);
+}
+
+pub fn serviceCronSync(allocator: std.mem.Allocator, service_id: []const u8, max_unattended: ?i32, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(service_id)) return error.InvalidPathId;
+    const body = try buildCronSyncBody(allocator, max_unattended);
+    defer allocator.free(body);
+    const path = try std.fmt.allocPrint(allocator, "/services/{s}/cron", .{service_id});
+    defer allocator.free(path);
+    return try makeApiRequest(allocator, "PUT", path, body, public_key, secret_key);
+}
+
+pub fn serviceCronClear(allocator: std.mem.Allocator, service_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(service_id)) return error.InvalidPathId;
+    const path = try std.fmt.allocPrint(allocator, "/services/{s}/cron", .{service_id});
+    defer allocator.free(path);
+    return try makeApiRequest(allocator, "DELETE", path, "", public_key, secret_key);
+}
+
+fn printServiceCronState(allocator: std.mem.Allocator, resp: []const u8, service_id: []const u8, updated: bool) void {
+    const stdout = std.io.getStdOut().writer();
+    if (updated) stdout.print("{s}Cron updated{s}\n", .{ GREEN, RESET }) catch {};
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp, .{}) catch {
+        stdout.print("Cron for {s}\n", .{service_id}) catch {};
+        return;
+    };
+    defer parsed.deinit();
+    var c = parsed.value;
+    var has_nested = false;
+    if (parsed.value == .object) {
+        if (parsed.value.object.get("cron")) |nested| {
+            if (nested == .object) {
+                c = nested;
+                has_nested = true;
+            }
+        }
+    }
+    if (updated and !has_nested) {
+        if (c != .object or c.object.get("entries") == null) return;
+    }
+    stdout.print("Cron for {s}\n", .{service_id}) catch {};
+    if (c != .object) return;
+    if (c.object.get("paused")) |pv| {
+        if (pv == .bool) {
+            if (pv.bool) {
+                const why = jsonStr(c, "pause_reason") orelse jsonStr(c, "paused_reason");
+                if (why) |w| {
+                    if (w.len > 0) stdout.print("  Paused: yes ({s})\n", .{w}) catch {} else stdout.print("  Paused: yes\n", .{}) catch {};
+                } else {
+                    stdout.print("  Paused: yes\n", .{}) catch {};
+                }
+            } else {
+                stdout.print("  Paused: no\n", .{}) catch {};
+            }
+        }
+    }
+    const runs_v = c.object.get("unattended_runs");
+    const max_v = c.object.get("max_unattended");
+    const has_runs = runs_v != null and runs_v.? != .null;
+    const has_max = max_v != null and max_v.? != .null;
+    if (has_runs or has_max) {
+        stdout.print("  Unattended runs: ", .{}) catch {};
+        if (has_runs and runs_v.? == .integer) stdout.print("{d}", .{runs_v.?.integer}) catch {} else stdout.print("0", .{}) catch {};
+        stdout.print("/", .{}) catch {};
+        if (has_max and max_v.? == .integer) stdout.print("{d}\n", .{max_v.?.integer}) catch {} else stdout.print("N/A\n", .{}) catch {};
+    }
+    const next_run = jsonStr(c, "next_run_at") orelse jsonStr(c, "next_run");
+    stdout.print("  Next run: {s}\n", .{if (next_run != null and next_run.?.len > 0) next_run.? else "N/A"}) catch {};
+    if (c.object.get("entries")) |ev| {
+        if (ev == .array and ev.array.items.len > 0) {
+            stdout.print("  Entries:\n", .{}) catch {};
+            for (ev.array.items) |item| {
+                if (item != .object) continue;
+                const sched = jsonStr(item, "schedule") orelse "?";
+                const cmd_s = jsonStr(item, "command") orelse "";
+                const enext = jsonStr(item, "next_run_at");
+                if (enext) |en| {
+                    if (en.len > 0) {
+                        stdout.print("    {s}  {s}   (next {s})\n", .{ sched, cmd_s, en }) catch {};
+                        continue;
+                    }
+                }
+                stdout.print("    {s}  {s}\n", .{ sched, cmd_s }) catch {};
+            }
+        } else {
+            stdout.print("  Entries: none\n", .{}) catch {};
+        }
+    } else {
+        stdout.print("  Entries: none\n", .{}) catch {};
+    }
+    const rec = c.object.get("recent_runs") orelse c.object.get("runs");
+    if (rec) |rv| {
+        if (rv == .array and rv.array.items.len > 0) {
+            stdout.print("  Recent runs:\n", .{}) catch {};
+            for (rv.array.items) |item| {
+                if (item != .object) continue;
+                const at = jsonStr(item, "started_at") orelse jsonStr(item, "ran_at") orelse jsonStr(item, "at") orelse "?";
+                stdout.print("    {s}", .{at}) catch {};
+                if (jsonStr(item, "status")) |st| {
+                    if (st.len > 0) stdout.print("  {s}", .{st}) catch {};
+                }
+                if (item.object.get("exit_code")) |ex| {
+                    if (ex == .integer) stdout.print("  exit {d}", .{ex.integer}) catch {};
+                }
+                const dur = item.object.get("duration_ms") orelse item.object.get("ms");
+                if (dur) |dv| {
+                    if (dv == .integer) stdout.print("  {d}ms", .{dv.integer}) catch {};
+                }
+                if (jsonStr(item, "command")) |cmd_s| {
+                    if (cmd_s.len > 0) stdout.print("  {s}", .{cmd_s}) catch {};
+                }
+                stdout.print("\n", .{}) catch {};
+            }
+        }
+    }
+}
+
 pub fn serviceLogs(allocator: std.mem.Allocator, service_id: []const u8, all: bool, public_key: []const u8, secret_key: []const u8) ![]const u8 {
     if (!validPathId(service_id)) return error.InvalidPathId;
     const path = if (all)
@@ -2827,6 +2991,10 @@ pub fn main() !u8 {
         std.debug.print("  service --show-freeze-page ID           Show freeze page when frozen (default)\n", .{});
         std.debug.print("  service --no-show-freeze-page ID        Return JSON error when frozen\n", .{});
         std.debug.print("  service --fork ID [--name N] [--ports P] [-v N] [-n MODE] [--no-start] [--json]  Fork a service\n", .{});
+        std.debug.print("  service --cron ID [--json]               Show cron entries and run state\n", .{});
+        std.debug.print("  service --cron-set ID \"SCHED\" \"CMD\" [--max-unattended N] [--json]  Set cron entry\n", .{});
+        std.debug.print("  service --cron-sync ID [--max-unattended N] [--json]               Sync /etc/crontabs/root\n", .{});
+        std.debug.print("  service --cron-clear ID [--json]         Remove all cron entries\n", .{});
         std.debug.print("\nSnapshot commands:\n", .{});
         std.debug.print("  snapshot --list           List all snapshots\n", .{});
         std.debug.print("  snapshot --info ID        Get snapshot details\n", .{});
@@ -3099,6 +3267,13 @@ pub fn main() !u8 {
         var show_freeze_page_enabled = true;
         var fork_id: ?[]const u8 = null;
         var no_start = false;
+        var cron_id: ?[]const u8 = null;
+        var cron_set_id: ?[]const u8 = null;
+        var cron_schedule: ?[]const u8 = null;
+        var cron_command: ?[]const u8 = null;
+        var cron_sync_id: ?[]const u8 = null;
+        var cron_clear_id: ?[]const u8 = null;
+        var max_unattended: ?i32 = null;
         var service_json = false;
         var input_files = std.ArrayList(InputFileArg).init(allocator);
         defer input_files.deinit();
@@ -3164,6 +3339,76 @@ pub fn main() !u8 {
                 fork_id = val;
             } else if (mem.eql(u8, args[i], "--no-start")) {
                 no_start = true;
+            } else if (mem.eql(u8, args[i], "--cron")) {
+                if (i + 1 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-') {
+                    std.debug.print("{s}Error: --cron requires a service ID{s}\n", .{ RED, RESET });
+                    return 1;
+                }
+                i += 1;
+                cron_id = args[i];
+            } else if (mem.startsWith(u8, args[i], "--cron=")) {
+                const val = args[i]["--cron=".len..];
+                if (val.len == 0) {
+                    std.debug.print("{s}Error: --cron requires a service ID{s}\n", .{ RED, RESET });
+                    return 1;
+                }
+                cron_id = val;
+            } else if (mem.eql(u8, args[i], "--cron-set")) {
+                if (i + 3 >= args.len) {
+                    std.debug.print("{s}Error: usage: un service --cron-set ID \"SCHEDULE\" \"COMMAND\" [--max-unattended N]{s}\n", .{ RED, RESET });
+                    return 1;
+                }
+                cron_set_id = args[i + 1];
+                cron_schedule = args[i + 2];
+                cron_command = args[i + 3];
+                i += 3;
+            } else if (mem.eql(u8, args[i], "--cron-sync")) {
+                if (i + 1 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-') {
+                    std.debug.print("{s}Error: --cron-sync requires a service ID{s}\n", .{ RED, RESET });
+                    return 1;
+                }
+                i += 1;
+                cron_sync_id = args[i];
+            } else if (mem.startsWith(u8, args[i], "--cron-sync=")) {
+                const val = args[i]["--cron-sync=".len..];
+                if (val.len == 0) {
+                    std.debug.print("{s}Error: --cron-sync requires a service ID{s}\n", .{ RED, RESET });
+                    return 1;
+                }
+                cron_sync_id = val;
+            } else if (mem.eql(u8, args[i], "--cron-clear")) {
+                if (i + 1 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-') {
+                    std.debug.print("{s}Error: --cron-clear requires a service ID{s}\n", .{ RED, RESET });
+                    return 1;
+                }
+                i += 1;
+                cron_clear_id = args[i];
+            } else if (mem.startsWith(u8, args[i], "--cron-clear=")) {
+                const val = args[i]["--cron-clear=".len..];
+                if (val.len == 0) {
+                    std.debug.print("{s}Error: --cron-clear requires a service ID{s}\n", .{ RED, RESET });
+                    return 1;
+                }
+                cron_clear_id = val;
+            } else if (mem.eql(u8, args[i], "--max-unattended") or mem.startsWith(u8, args[i], "--max-unattended=")) {
+                const raw_mu = if (mem.eql(u8, args[i], "--max-unattended")) blk: {
+                    if (i + 1 >= args.len) {
+                        std.debug.print("{s}Error: --max-unattended must be an integer between 1 and 100 (got ''){s}\n", .{ RED, RESET });
+                        return 1;
+                    }
+                    i += 1;
+                    break :blk args[i];
+                } else args[i]["--max-unattended=".len..];
+                var all_digits = raw_mu.len > 0;
+                for (raw_mu) |ch| {
+                    if (ch < '0' or ch > '9') all_digits = false;
+                }
+                const n: i32 = if (all_digits) (std.fmt.parseInt(i32, raw_mu, 10) catch 0) else 0;
+                if (n < 1 or n > 100) {
+                    std.debug.print("{s}Error: --max-unattended must be an integer between 1 and 100 (got '{s}'){s}\n", .{ RED, raw_mu, RESET });
+                    return 1;
+                }
+                max_unattended = n;
             } else if (mem.eql(u8, args[i], "--json")) {
                 service_json = true;
             } else if (mem.eql(u8, args[i], "--type") and i + 1 < args.len) {
@@ -3363,6 +3608,20 @@ pub fn main() !u8 {
             }
         }
 
+        var fork_cron_actions: usize = 0;
+        if (fork_id != null) fork_cron_actions += 1;
+        if (cron_id != null) fork_cron_actions += 1;
+        if (cron_set_id != null) fork_cron_actions += 1;
+        if (cron_sync_id != null) fork_cron_actions += 1;
+        if (cron_clear_id != null) fork_cron_actions += 1;
+        if (fork_cron_actions > 1) {
+            std.debug.print("{s}Error: use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear{s}\n", .{ RED, RESET });
+            return 1;
+        }
+        if (max_unattended != null and cron_set_id == null and cron_sync_id == null) {
+            std.debug.print("{s}Error: --max-unattended applies to --cron-set or --cron-sync{s}\n", .{ RED, RESET });
+            return 1;
+        }
         if (no_start and fork_id == null) {
             std.debug.print("{s}Error: --no-start applies to --fork{s}\n", .{ RED, RESET });
             return 1;
@@ -3420,6 +3679,82 @@ pub fn main() !u8 {
                 }
             } else |_| {
                 stdout.print("Forked from: {s}\n", .{fid}) catch {};
+            }
+            return 0;
+        }
+        if (cron_id) |cid| {
+            if (!cliRequirePathId(cid)) return 1;
+            const path = try std.fmt.allocPrint(allocator, "/services/{s}/cron", .{cid});
+            defer allocator.free(path);
+            const resp = (try cliFetch(allocator, "GET", path, "", public_key, secret_key)) orelse return 1;
+            defer allocator.free(resp);
+            if (service_json) {
+                std.io.getStdOut().writer().print("{s}\n", .{resp}) catch {};
+            } else {
+                printServiceCronState(allocator, resp, cid, false);
+            }
+            return 0;
+        }
+        if (cron_set_id) |cid| {
+            if (!cliRequirePathId(cid)) return 1;
+            const sched = cron_schedule orelse "";
+            const cmd_s = cron_command orelse "";
+            if (sched.len == 0 or cmd_s.len == 0) {
+                std.debug.print("{s}Error: --cron-set needs a non-empty schedule and command{s}\n", .{ RED, RESET });
+                return 1;
+            }
+            const body = buildCronSetBody(allocator, sched, cmd_s, max_unattended) catch |err| {
+                switch (err) {
+                    error.InvalidCronInput => std.debug.print("{s}Error: --cron-set needs a non-empty schedule and command{s}\n", .{ RED, RESET }),
+                    error.InvalidMaxUnattended => std.debug.print("{s}Error: max_unattended must be between 1 and 100{s}\n", .{ RED, RESET }),
+                    else => return err,
+                }
+                return 1;
+            };
+            defer allocator.free(body);
+            const path = try std.fmt.allocPrint(allocator, "/services/{s}/cron", .{cid});
+            defer allocator.free(path);
+            const resp = (try cliFetch(allocator, "PUT", path, body, public_key, secret_key)) orelse return 1;
+            defer allocator.free(resp);
+            if (service_json) {
+                std.io.getStdOut().writer().print("{s}\n", .{resp}) catch {};
+            } else {
+                printServiceCronState(allocator, resp, cid, true);
+            }
+            return 0;
+        }
+        if (cron_sync_id) |cid| {
+            if (!cliRequirePathId(cid)) return 1;
+            const body = buildCronSyncBody(allocator, max_unattended) catch |err| {
+                switch (err) {
+                    error.InvalidMaxUnattended => std.debug.print("{s}Error: max_unattended must be between 1 and 100{s}\n", .{ RED, RESET }),
+                    else => return err,
+                }
+                return 1;
+            };
+            defer allocator.free(body);
+            const path = try std.fmt.allocPrint(allocator, "/services/{s}/cron", .{cid});
+            defer allocator.free(path);
+            const resp = (try cliFetch(allocator, "PUT", path, body, public_key, secret_key)) orelse return 1;
+            defer allocator.free(resp);
+            if (service_json) {
+                std.io.getStdOut().writer().print("{s}\n", .{resp}) catch {};
+            } else {
+                printServiceCronState(allocator, resp, cid, true);
+            }
+            return 0;
+        }
+        if (cron_clear_id) |cid| {
+            if (!cliRequirePathId(cid)) return 1;
+            const path = try std.fmt.allocPrint(allocator, "/services/{s}/cron", .{cid});
+            defer allocator.free(path);
+            const resp = (try cliFetch(allocator, "DELETE", path, "", public_key, secret_key)) orelse return 1;
+            defer allocator.free(resp);
+            const stdout = std.io.getStdOut().writer();
+            if (service_json) {
+                stdout.print("{s}\n", .{if (resp.len > 0) resp else "{}"}) catch {};
+            } else {
+                stdout.print("{s}Cron cleared for {s}{s}\n", .{ GREEN, cid, RESET }) catch {};
             }
             return 0;
         }

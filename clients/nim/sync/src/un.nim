@@ -1314,6 +1314,195 @@ proc cmdServiceFork(serviceId, name, ports: string, portsSet: bool, vcpu: int,
   except CatchableError:
     echo "Forked from: " & serviceId
 
+proc parseMaxUnattendedNim(raw: string): int =
+  if raw.len == 0:
+    stderr.writeLine(RED & "Error: --max-unattended must be an integer between 1 and 100 (got '')" & RESET)
+    quit(1)
+  for ch in raw:
+    if ch < '0' or ch > '9':
+      stderr.writeLine(RED & "Error: --max-unattended must be an integer between 1 and 100 (got '" & raw & "')" & RESET)
+      quit(1)
+  var v = 0
+  try:
+    v = parseInt(raw)
+  except CatchableError:
+    stderr.writeLine(RED & "Error: --max-unattended must be an integer between 1 and 100 (got '" & raw & "')" & RESET)
+    quit(1)
+  if v < 1 or v > 100:
+    stderr.writeLine(RED & "Error: --max-unattended must be an integer between 1 and 100 (got '" & raw & "')" & RESET)
+    quit(1)
+  return v
+
+proc validateMaxUnattendedNim(maxUnattended: int) =
+  if maxUnattended >= 0 and (maxUnattended < 1 or maxUnattended > 100):
+    stderr.writeLine(RED & "Error: max_unattended must be between 1 and 100 (got " & $maxUnattended & ")" & RESET)
+    quit(1)
+
+proc buildCronSetBody(schedule, command: string, maxUnattended = -1): string =
+  if schedule == "" or command == "":
+    stderr.writeLine(RED & "Error: --cron-set needs a non-empty schedule and command" & RESET)
+    quit(1)
+  validateMaxUnattendedNim(maxUnattended)
+  var body = "{\"entries\":[{\"schedule\":\"" & escapeJson(schedule) & "\",\"command\":\"" & escapeJson(command) & "\"}]"
+  if maxUnattended >= 1:
+    body &= ",\"max_unattended\":" & $maxUnattended
+  body &= "}"
+  return body
+
+proc buildCronSyncBody(maxUnattended = -1): string =
+  validateMaxUnattendedNim(maxUnattended)
+  var body = "{\"sync_crontab\":true"
+  if maxUnattended >= 1:
+    body &= ",\"max_unattended\":" & $maxUnattended
+  body &= "}"
+  return body
+
+proc serviceCronGet*(serviceId: string, publicKey = "", secretKey = ""): string =
+  let sid = pathId(serviceId)
+  let path = fmt"/services/{sid}/cron"
+  let authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey)
+  let cmd = fmt"""curl -s -X GET {apiUrl(path)} {authHeaders}"""
+  return execCurl(cmd)
+
+proc serviceCronSet*(serviceId, schedule, command: string, maxUnattended = -1,
+                     publicKey = "", secretKey = ""): string =
+  let sid = pathId(serviceId)
+  let body = buildCronSetBody(schedule, command, maxUnattended)
+  let path = fmt"/services/{sid}/cron"
+  let authHeaders = buildAuthHeaders("PUT", path, body, publicKey, secretKey)
+  let cmd = fmt"""curl -s -X PUT {apiUrl(path)} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
+  return execCurlBody(cmd, body)
+
+proc serviceCronSync*(serviceId: string, maxUnattended = -1,
+                      publicKey = "", secretKey = ""): string =
+  let sid = pathId(serviceId)
+  let body = buildCronSyncBody(maxUnattended)
+  let path = fmt"/services/{sid}/cron"
+  let authHeaders = buildAuthHeaders("PUT", path, body, publicKey, secretKey)
+  let cmd = fmt"""curl -s -X PUT {apiUrl(path)} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
+  return execCurlBody(cmd, body)
+
+proc serviceCronClear*(serviceId: string, publicKey = "", secretKey = ""): string =
+  let sid = pathId(serviceId)
+  let path = fmt"/services/{sid}/cron"
+  let authHeaders = buildAuthHeaders("DELETE", path, "", publicKey, secretKey)
+  let cmd = fmt"""curl -s -X DELETE {apiUrl(path)} {authHeaders}"""
+  return execCurl(cmd)
+
+proc printServiceCronState(resp, serviceId: string, updated: bool) =
+  if updated:
+    echo GREEN & "Cron updated" & RESET
+  try:
+    let root = parseJson(resp)
+    var hasNested = false
+    var c = root
+    if root.kind == JObject and root.hasKey("cron") and root["cron"].kind == JObject:
+      c = root["cron"]
+      hasNested = true
+    if updated and not hasNested and (c.kind != JObject or not c.hasKey("entries")):
+      return
+    echo "Cron for " & serviceId
+    if c.kind != JObject:
+      return
+    if c.hasKey("paused") and c["paused"].kind == JBool:
+      if c["paused"].getBool():
+        var why = ""
+        if c.hasKey("pause_reason") and c["pause_reason"].kind == JString:
+          why = c["pause_reason"].getStr()
+        elif c.hasKey("paused_reason") and c["paused_reason"].kind == JString:
+          why = c["paused_reason"].getStr()
+        if why != "":
+          echo "  Paused: yes (" & why & ")"
+        else:
+          echo "  Paused: yes"
+      else:
+        echo "  Paused: no"
+    let hasRuns = c.hasKey("unattended_runs") and c["unattended_runs"].kind != JNull
+    let hasMax = c.hasKey("max_unattended") and c["max_unattended"].kind != JNull
+    if hasRuns or hasMax:
+      let rStr = if hasRuns: $c["unattended_runs"] else: "0"
+      let mStr = if hasMax: $c["max_unattended"] else: "N/A"
+      echo "  Unattended runs: " & rStr & "/" & mStr
+    var nextRun = ""
+    if c.hasKey("next_run_at") and c["next_run_at"].kind == JString:
+      nextRun = c["next_run_at"].getStr()
+    elif c.hasKey("next_run") and c["next_run"].kind == JString:
+      nextRun = c["next_run"].getStr()
+    echo "  Next run: " & (if nextRun != "": nextRun else: "N/A")
+    if c.hasKey("entries") and c["entries"].kind == JArray and c["entries"].len > 0:
+      echo "  Entries:"
+      for e in c["entries"]:
+        if e.kind != JObject: continue
+        let sched = if e.hasKey("schedule") and e["schedule"].kind == JString and e["schedule"].getStr() != "": e["schedule"].getStr() else: "?"
+        let cmdS = if e.hasKey("command") and e["command"].kind == JString: e["command"].getStr() else: ""
+        var enext = ""
+        if e.hasKey("next_run_at") and e["next_run_at"].kind == JString:
+          enext = e["next_run_at"].getStr()
+        if enext != "":
+          echo "    " & sched & "  " & cmdS & "   (next " & enext & ")"
+        else:
+          echo "    " & sched & "  " & cmdS
+    else:
+      echo "  Entries: none"
+    var recKey = ""
+    if c.hasKey("recent_runs") and c["recent_runs"].kind == JArray and c["recent_runs"].len > 0:
+      recKey = "recent_runs"
+    elif c.hasKey("runs") and c["runs"].kind == JArray and c["runs"].len > 0:
+      recKey = "runs"
+    if recKey != "":
+      echo "  Recent runs:"
+      for e in c[recKey]:
+        if e.kind != JObject: continue
+        var at = ""
+        if e.hasKey("started_at") and e["started_at"].kind == JString: at = e["started_at"].getStr()
+        elif e.hasKey("ran_at") and e["ran_at"].kind == JString: at = e["ran_at"].getStr()
+        elif e.hasKey("at") and e["at"].kind == JString: at = e["at"].getStr()
+        if at == "": at = "?"
+        var line = "    " & at
+        if e.hasKey("status") and e["status"].kind == JString and e["status"].getStr() != "":
+          line &= "  " & e["status"].getStr()
+        if e.hasKey("exit_code") and e["exit_code"].kind != JNull:
+          line &= "  exit " & $e["exit_code"]
+        if e.hasKey("duration_ms") and e["duration_ms"].kind != JNull:
+          line &= "  " & $e["duration_ms"] & "ms"
+        elif e.hasKey("ms") and e["ms"].kind != JNull:
+          line &= "  " & $e["ms"] & "ms"
+        if e.hasKey("command") and e["command"].kind == JString and e["command"].getStr() != "":
+          line &= "  " & e["command"].getStr()
+        echo line
+  except CatchableError:
+    echo "Cron for " & serviceId
+
+proc cmdServiceCronGet(serviceId: string, jsonOut: bool, publicKey, secretKey: string) =
+  let resp = serviceCronGet(serviceId, publicKey, secretKey)
+  if jsonOut:
+    echo resp
+    return
+  printServiceCronState(resp, serviceId, false)
+
+proc cmdServiceCronSet(serviceId, schedule, command: string, maxUnattended: int,
+                       jsonOut: bool, publicKey, secretKey: string) =
+  let resp = serviceCronSet(serviceId, schedule, command, maxUnattended, publicKey, secretKey)
+  if jsonOut:
+    echo resp
+    return
+  printServiceCronState(resp, serviceId, true)
+
+proc cmdServiceCronSync(serviceId: string, maxUnattended: int,
+                        jsonOut: bool, publicKey, secretKey: string) =
+  let resp = serviceCronSync(serviceId, maxUnattended, publicKey, secretKey)
+  if jsonOut:
+    echo resp
+    return
+  printServiceCronState(resp, serviceId, true)
+
+proc cmdServiceCronClear(serviceId: string, jsonOut: bool, publicKey, secretKey: string) =
+  let resp = serviceCronClear(serviceId, publicKey, secretKey)
+  if jsonOut:
+    echo (if resp != "": resp else: "{}")
+    return
+  echo GREEN & "Cron cleared for " & serviceId & RESET
+
 proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list: bool, info, logs, tail, sleep, wake, destroy, resize: string, resizeVcpu: int, execute, command, dumpBootstrap, dumpFile, network: string, vcpu: int, unfreezeOnDemand: bool, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy: string, inputFiles: seq[string], svcEnvs: seq[string], svcEnvFile, envAction, envTarget: string, publicKey: string, secretKey: string, domains = "", inputFilesPath: seq[string] = @[], addDomain = "", removeDomain = "", setDomains = "", domainsSet = false, setShowFreezePage = "", setShowFreezePageEnabled = false) =
   # Handle env subcommand
   if envAction != "":
@@ -2715,7 +2904,12 @@ proc main() =
     stderr.writeLine("  --set-unfreeze-on-demand ID true|false  Set unfreeze_on_demand for service")
     stderr.writeLine("  --fork ID                 Fork a running service into a new service")
     stderr.writeLine("  --no-start                Create the fork without starting it (with --fork)")
-    stderr.writeLine("  --json                    Output raw JSON (with --fork)")
+    stderr.writeLine("  --cron ID                 Show cron entries and run state for a service")
+    stderr.writeLine("  --cron-set ID SCHED CMD   Set a service's cron entry")
+    stderr.writeLine("  --cron-sync ID            Sync cron entries from /etc/crontabs/root")
+    stderr.writeLine("  --cron-clear ID           Remove all cron entries from a service")
+    stderr.writeLine("  --max-unattended N        Max unattended cron runs (1-100, with --cron-set/--cron-sync)")
+    stderr.writeLine("  --json                    Output raw JSON (with --fork or --cron*)")
     stderr.writeLine("  -e KEY=VALUE        Set environment variable (for vault)")
     stderr.writeLine("  --env-file FILE     Load env vars from file (for vault)")
     stderr.writeLine("")
@@ -2725,10 +2919,19 @@ proc main() =
     stderr.writeLine("  --account N         Use row N from accounts.csv (bypasses env vars)")
     quit(1)
 
-  # Pre-validate service --fork / --no-start flags before credential resolution
+  # Pre-validate service --fork / --cron* / --no-start / --max-unattended flags before credential resolution
   if args[0] == "service":
     var preFork = ""
     var preNoStart = false
+    var preCron = ""
+    var preCronSet = false
+    var preCronSetId = ""
+    var preCronSched = ""
+    var preCronCmd = ""
+    var preCronSync = ""
+    var preCronClear = ""
+    var preMaxU = -1
+    var preMaxUSet = false
     var prePorts = ""
     var prePortsSet = false
     var preNet = ""
@@ -2751,6 +2954,61 @@ proc main() =
         preFork = val
       elif a == "--no-start":
         preNoStart = true
+      elif a == "--cron":
+        if pi + 1 >= args.len or args[pi + 1].len == 0 or args[pi + 1][0] == '-':
+          stderr.writeLine(RED & "Error: --cron requires a service ID" & RESET)
+          quit(1)
+        inc pi
+        preCron = args[pi]
+      elif a.startsWith("--cron="):
+        let val = a[7 .. ^1]
+        if val.len == 0:
+          stderr.writeLine(RED & "Error: --cron requires a service ID" & RESET)
+          quit(1)
+        preCron = val
+      elif a == "--cron-set":
+        if pi + 3 >= args.len:
+          stderr.writeLine(RED & "Error: usage: un service --cron-set ID \"SCHEDULE\" \"COMMAND\" [--max-unattended N]" & RESET)
+          quit(1)
+        preCronSet = true
+        preCronSetId = args[pi + 1]
+        preCronSched = args[pi + 2]
+        preCronCmd = args[pi + 3]
+        pi += 3
+      elif a == "--cron-sync":
+        if pi + 1 >= args.len or args[pi + 1].len == 0 or args[pi + 1][0] == '-':
+          stderr.writeLine(RED & "Error: --cron-sync requires a service ID" & RESET)
+          quit(1)
+        inc pi
+        preCronSync = args[pi]
+      elif a.startsWith("--cron-sync="):
+        let val = a[12 .. ^1]
+        if val.len == 0:
+          stderr.writeLine(RED & "Error: --cron-sync requires a service ID" & RESET)
+          quit(1)
+        preCronSync = val
+      elif a == "--cron-clear":
+        if pi + 1 >= args.len or args[pi + 1].len == 0 or args[pi + 1][0] == '-':
+          stderr.writeLine(RED & "Error: --cron-clear requires a service ID" & RESET)
+          quit(1)
+        inc pi
+        preCronClear = args[pi]
+      elif a.startsWith("--cron-clear="):
+        let val = a[13 .. ^1]
+        if val.len == 0:
+          stderr.writeLine(RED & "Error: --cron-clear requires a service ID" & RESET)
+          quit(1)
+        preCronClear = val
+      elif a == "--max-unattended":
+        if pi + 1 >= args.len:
+          stderr.writeLine(RED & "Error: --max-unattended must be an integer between 1 and 100 (got '')" & RESET)
+          quit(1)
+        inc pi
+        preMaxU = parseMaxUnattendedNim(args[pi])
+        preMaxUSet = true
+      elif a.startsWith("--max-unattended="):
+        preMaxU = parseMaxUnattendedNim(a[17 .. ^1])
+        preMaxUSet = true
       elif a == "--ports":
         prePorts = requireArg(args, pi, a)
         prePortsSet = true
@@ -2779,12 +3037,34 @@ proc main() =
           quit(1)
         preVcpu = pv
       inc pi
+    var preActions = 0
+    if preFork != "": inc preActions
+    if preCron != "": inc preActions
+    if preCronSet: inc preActions
+    if preCronSync != "": inc preActions
+    if preCronClear != "": inc preActions
+    if preActions > 1:
+      stderr.writeLine(RED & "Error: use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear" & RESET)
+      quit(1)
+    if preMaxUSet and not preCronSet and preCronSync == "":
+      stderr.writeLine(RED & "Error: --max-unattended applies to --cron-set or --cron-sync" & RESET)
+      quit(1)
     if preNoStart and preFork == "":
       stderr.writeLine(RED & "Error: --no-start applies to --fork" & RESET)
       quit(1)
     if preFork != "":
       discard pathId(preFork)
       discard buildServiceForkBody("", prePorts, preVcpu, preNet, if preNoStart: 0 else: -1, prePortsSet, preNetSet)
+    if preCron != "":
+      discard pathId(preCron)
+    if preCronSet:
+      discard pathId(preCronSetId)
+      discard buildCronSetBody(preCronSched, preCronCmd, preMaxU)
+    if preCronSync != "":
+      discard pathId(preCronSync)
+      discard buildCronSyncBody(preMaxU)
+    if preCronClear != "":
+      discard pathId(preCronClear)
 
   let credsCsv = credentialsCsvPath(argPublicKey, argSecretKey, accountIndex)
   let resolved = resolveCredentials(argPublicKey, argSecretKey, accountIndex)
@@ -2992,6 +3272,15 @@ proc main() =
     var setShowFreezePageEnabled = false
     var forkId = ""
     var noStart = false
+    var cronId = ""
+    var doCronSet = false
+    var cronSetId = ""
+    var cronSchedule = ""
+    var cronCommand = ""
+    var cronSyncId = ""
+    var cronClearId = ""
+    var maxUnattended = -1
+    var maxUnattendedSet = false
     var serviceJson = false
     var portsSet = false
     var networkSet = false
@@ -3036,6 +3325,40 @@ proc main() =
         inc i
         forkId = args[i]
       of "--no-start": noStart = true
+      of "--cron":
+        if i + 1 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-':
+          stderr.writeLine(RED & "Error: --cron requires a service ID" & RESET)
+          quit(1)
+        inc i
+        cronId = args[i]
+      of "--cron-set":
+        if i + 3 >= args.len:
+          stderr.writeLine(RED & "Error: usage: un service --cron-set ID \"SCHEDULE\" \"COMMAND\" [--max-unattended N]" & RESET)
+          quit(1)
+        doCronSet = true
+        cronSetId = args[i + 1]
+        cronSchedule = args[i + 2]
+        cronCommand = args[i + 3]
+        i += 3
+      of "--cron-sync":
+        if i + 1 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-':
+          stderr.writeLine(RED & "Error: --cron-sync requires a service ID" & RESET)
+          quit(1)
+        inc i
+        cronSyncId = args[i]
+      of "--cron-clear":
+        if i + 1 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-':
+          stderr.writeLine(RED & "Error: --cron-clear requires a service ID" & RESET)
+          quit(1)
+        inc i
+        cronClearId = args[i]
+      of "--max-unattended":
+        if i + 1 >= args.len:
+          stderr.writeLine(RED & "Error: --max-unattended must be an integer between 1 and 100 (got '')" & RESET)
+          quit(1)
+        inc i
+        maxUnattended = parseMaxUnattendedNim(args[i])
+        maxUnattendedSet = true
       of "--json": serviceJson = true
       of "--domains":
         domains = requireArg(args, i, args[i])
@@ -3125,6 +3448,27 @@ proc main() =
             stderr.writeLine(RED & "Error: --fork requires a service ID" & RESET)
             quit(1)
           forkId = val
+        elif args[i].startsWith("--cron="):
+          let val = args[i][7 .. ^1]
+          if val.len == 0:
+            stderr.writeLine(RED & "Error: --cron requires a service ID" & RESET)
+            quit(1)
+          cronId = val
+        elif args[i].startsWith("--cron-sync="):
+          let val = args[i][12 .. ^1]
+          if val.len == 0:
+            stderr.writeLine(RED & "Error: --cron-sync requires a service ID" & RESET)
+            quit(1)
+          cronSyncId = val
+        elif args[i].startsWith("--cron-clear="):
+          let val = args[i][13 .. ^1]
+          if val.len == 0:
+            stderr.writeLine(RED & "Error: --cron-clear requires a service ID" & RESET)
+            quit(1)
+          cronClearId = val
+        elif args[i].startsWith("--max-unattended="):
+          maxUnattended = parseMaxUnattendedNim(args[i][17 .. ^1])
+          maxUnattendedSet = true
         elif args[i].startsWith("--ports="):
           ports = args[i][8 .. ^1]
           portsSet = true
@@ -3146,12 +3490,36 @@ proc main() =
           vcpu = pv
           resizeVcpu = pv
       inc i
+    var forkCronActions = 0
+    if forkId != "": inc forkCronActions
+    if cronId != "": inc forkCronActions
+    if doCronSet: inc forkCronActions
+    if cronSyncId != "": inc forkCronActions
+    if cronClearId != "": inc forkCronActions
+    if forkCronActions > 1:
+      stderr.writeLine(RED & "Error: use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear" & RESET)
+      quit(1)
+    if maxUnattendedSet and not doCronSet and cronSyncId == "":
+      stderr.writeLine(RED & "Error: --max-unattended applies to --cron-set or --cron-sync" & RESET)
+      quit(1)
     if noStart and forkId == "":
       stderr.writeLine(RED & "Error: --no-start applies to --fork" & RESET)
       quit(1)
     if forkId != "":
       cmdServiceFork(forkId, name, ports, portsSet, vcpu, network, networkSet,
                      if noStart: 0 else: -1, serviceJson, publicKey, secretKey)
+      return
+    if cronId != "":
+      cmdServiceCronGet(cronId, serviceJson, publicKey, secretKey)
+      return
+    if doCronSet:
+      cmdServiceCronSet(cronSetId, cronSchedule, cronCommand, maxUnattended, serviceJson, publicKey, secretKey)
+      return
+    if cronSyncId != "":
+      cmdServiceCronSync(cronSyncId, maxUnattended, serviceJson, publicKey, secretKey)
+      return
+    if cronClearId != "":
+      cmdServiceCronClear(cronClearId, serviceJson, publicKey, secretKey)
       return
     if snapshotId != "":
       cmdSnapshot(false, "", "", snapshotId, "", "", "", "", "", "", snapshotName, "", "", hot, publicKey, secretKey)

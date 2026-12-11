@@ -1209,6 +1209,185 @@ int cmdServiceFork(string serviceId, string name, string ports, bool portsSpecif
     return 0;
 }
 
+void validateMaxUnattendedD(int maxUnattended) {
+    if (maxUnattended >= 0 && (maxUnattended < 1 || maxUnattended > 100)) {
+        stderr.writefln("%sError: max_unattended must be between 1 and 100 (got %d)%s", RED, maxUnattended, RESET);
+        exit(1);
+    }
+}
+
+string buildCronSetBody(string schedule, string command, int maxUnattended) {
+    if (schedule.empty || command.empty) {
+        stderr.writefln("%sError: schedule and command are required%s", RED, RESET);
+        exit(1);
+    }
+    validateMaxUnattendedD(maxUnattended);
+    string body_ = format(`{"entries":[{"schedule":"%s","command":"%s"}]`, escapeJson(schedule), escapeJson(command));
+    if (maxUnattended >= 1) body_ ~= format(`,"max_unattended":%d`, maxUnattended);
+    body_ ~= "}";
+    return body_;
+}
+
+string buildCronSyncBody(int maxUnattended) {
+    validateMaxUnattendedD(maxUnattended);
+    string body_ = `{"sync_crontab":true`;
+    if (maxUnattended >= 1) body_ ~= format(`,"max_unattended":%d`, maxUnattended);
+    body_ ~= "}";
+    return body_;
+}
+
+string serviceCronGet(string serviceId, string publicKey, string secretKey) {
+    string path = format("/services/%s/cron", pathId(serviceId));
+    string authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey);
+    string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ path), authHeaders);
+    return execCurl(cmd);
+}
+
+string serviceCronSet(string serviceId, string schedule, string command, int maxUnattended, string publicKey, string secretKey) {
+    string path = format("/services/%s/cron", pathId(serviceId));
+    string body_ = buildCronSetBody(schedule, command, maxUnattended);
+    string authHeaders = buildAuthHeaders("PUT", path, body_, publicKey, secretKey);
+    string cmd = format(`curl -s -X PUT %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
+    return execCurl(cmd);
+}
+
+string serviceCronSync(string serviceId, int maxUnattended, string publicKey, string secretKey) {
+    string path = format("/services/%s/cron", pathId(serviceId));
+    string body_ = buildCronSyncBody(maxUnattended);
+    string authHeaders = buildAuthHeaders("PUT", path, body_, publicKey, secretKey);
+    string cmd = format(`curl -s -X PUT %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
+    return execCurl(cmd);
+}
+
+string serviceCronClear(string serviceId, string publicKey, string secretKey) {
+    string path = format("/services/%s/cron", pathId(serviceId));
+    string authHeaders = buildAuthHeaders("DELETE", path, "", publicKey, secretKey);
+    string cmd = format(`curl -s -X DELETE %s %s`, shellQuote(API_BASE ~ path), authHeaders);
+    return execCurl(cmd);
+}
+
+void printServiceCronState(string respBody, string serviceId, bool updated) {
+    if (updated) writefln("%sCron updated%s", GREEN, RESET);
+    JSONValue root;
+    try { root = parseJSON(respBody); } catch (Exception) {}
+    JSONValue c = root;
+    bool hasNested = false;
+    if (root.type == JSONType.object) {
+        auto cp = "cron" in root.object;
+        if (cp !is null && cp.type == JSONType.object) {
+            c = *cp;
+            hasNested = true;
+        }
+    }
+    if (updated && !hasNested && (c.type != JSONType.object || ("entries" in c.object) is null)) {
+        return;
+    }
+    writefln("Cron for %s", serviceId);
+    if (c.type == JSONType.object) {
+        auto pp = "paused" in c.object;
+        if (pp !is null) {
+            if (pp.type == JSONType.true_) {
+                string why = jStr(c, "pause_reason");
+                if (why.empty) why = jStr(c, "paused_reason");
+                if (!why.empty) writefln("  Paused: yes (%s)", why);
+                else writeln("  Paused: yes");
+            } else if (pp.type == JSONType.false_) {
+                writeln("  Paused: no");
+            }
+        }
+        auto rp = "unattended_runs" in c.object;
+        auto mp = "max_unattended" in c.object;
+        if ((rp !is null && rp.type != JSONType.null_) || (mp !is null && mp.type != JSONType.null_)) {
+            string rStr = (rp !is null && rp.type != JSONType.null_) ? rp.toString() : "0";
+            string mStr = (mp !is null && mp.type != JSONType.null_) ? mp.toString() : "N/A";
+            writefln("  Unattended runs: %s/%s", rStr, mStr);
+        }
+        string nextRun = jStr(c, "next_run_at");
+        if (nextRun.empty) nextRun = jStr(c, "next_run");
+        writefln("  Next run: %s", nextRun.empty ? "N/A" : nextRun);
+        auto ep = "entries" in c.object;
+        if (ep !is null && ep.type == JSONType.array && ep.array.length > 0) {
+            writeln("  Entries:");
+            foreach (e; ep.array) {
+                if (e.type != JSONType.object) continue;
+                string sched = jStr(e, "schedule");
+                if (sched.empty) sched = "?";
+                string cmdS = jStr(e, "command");
+                string enext = jStr(e, "next_run_at");
+                if (!enext.empty) writefln("    %-16s %s   (next %s)", sched, cmdS, enext);
+                else writefln("    %-16s %s", sched, cmdS);
+            }
+        } else {
+            writeln("  Entries: none");
+        }
+        auto rec = "recent_runs" in c.object;
+        if (rec is null || rec.type != JSONType.array) rec = "runs" in c.object;
+        if (rec !is null && rec.type == JSONType.array && rec.array.length > 0) {
+            writeln("  Recent runs:");
+            foreach (e; rec.array) {
+                if (e.type != JSONType.object) continue;
+                string at = jStr(e, "started_at");
+                if (at.empty) at = jStr(e, "ran_at");
+                if (at.empty) at = jStr(e, "at");
+                if (at.empty) at = "?";
+                string line = "    " ~ at;
+                string st = jStr(e, "status");
+                if (!st.empty) line ~= "  " ~ st;
+                auto ex = "exit_code" in e.object;
+                if (ex !is null && ex.type != JSONType.null_) line ~= "  exit " ~ ex.toString();
+                auto dur = "duration_ms" in e.object;
+                if (dur is null || dur.type == JSONType.null_) dur = "ms" in e.object;
+                if (dur !is null && dur.type != JSONType.null_) line ~= "  " ~ dur.toString() ~ "ms";
+                string cmdS = jStr(e, "command");
+                if (!cmdS.empty) line ~= "  " ~ cmdS;
+                writeln(line);
+            }
+        }
+    }
+}
+
+int cmdServiceCronGet(string serviceId, bool jsonOut, string publicKey, string secretKey) {
+    string path = format("/services/%s/cron", pathId(serviceId));
+    string authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey);
+    string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ path), authHeaders);
+    auto res = execCurlWithStatus(cmd);
+    if (res.status < 200 || res.status >= 300) {
+        stderr.writefln("%sError: HTTP %d: %s%s", RED, res.status, res.body, RESET);
+        return 1;
+    }
+    if (jsonOut) writeln(res.body);
+    else printServiceCronState(res.body, serviceId, false);
+    return 0;
+}
+
+int cmdServiceCronPut(string serviceId, string body_, bool jsonOut, string publicKey, string secretKey) {
+    string path = format("/services/%s/cron", pathId(serviceId));
+    string authHeaders = buildAuthHeaders("PUT", path, body_, publicKey, secretKey);
+    string cmd = format(`curl -s -X PUT %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
+    auto res = execCurlWithStatus(cmd);
+    if (res.status < 200 || res.status >= 300) {
+        stderr.writefln("%sError: HTTP %d: %s%s", RED, res.status, res.body, RESET);
+        return 1;
+    }
+    if (jsonOut) writeln(res.body);
+    else printServiceCronState(res.body, serviceId, true);
+    return 0;
+}
+
+int cmdServiceCronClear(string serviceId, bool jsonOut, string publicKey, string secretKey) {
+    string path = format("/services/%s/cron", pathId(serviceId));
+    string authHeaders = buildAuthHeaders("DELETE", path, "", publicKey, secretKey);
+    string cmd = format(`curl -s -X DELETE %s %s`, shellQuote(API_BASE ~ path), authHeaders);
+    auto res = execCurlWithStatus(cmd);
+    if (res.status < 200 || res.status >= 300) {
+        stderr.writefln("%sError: HTTP %d: %s%s", RED, res.status, res.body, RESET);
+        return 1;
+    }
+    if (jsonOut) writeln(res.body.empty ? "{}" : res.body);
+    else writefln("%sCron cleared for %s%s", GREEN, serviceId, RESET);
+    return 0;
+}
+
 string serviceLogs(string serviceId, bool all, string publicKey, string secretKey) {
     string path = format("/services/%s/logs%s", pathId(serviceId), all ? "?all=true" : "");
     string authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey);
@@ -3417,6 +3596,10 @@ int main(string[] args) {
         bool showFreezePageEnabled = true;
         string forkId;
         bool noStart = false;
+        string cronId, cronSetId, cronSchedule, cronCommand, cronSyncId, cronClearId;
+        bool doCronSet = false;
+        int maxUnattended = -1;
+        bool maxUnattendedSet = false;
         bool serviceJson = false;
         bool portsSpecified = false;
         bool networkSpecified = false;
@@ -3467,7 +3650,12 @@ int main(string[] args) {
                 writeln("  --snapshot ID                  Create snapshot of service");
                 writeln("  --fork ID                      Fork a running service into a new service");
                 writeln("  --no-start                     Create the fork without starting it (with --fork)");
-                writeln("  --json                         Output raw JSON (with --fork)");
+                writeln("  --cron ID                      Show cron entries and run state for a service");
+                writeln("  --cron-set ID \"SCHED\" \"CMD\"    Set a service's cron entry");
+                writeln("  --cron-sync ID                 Sync cron entries from /etc/crontabs/root");
+                writeln("  --cron-clear ID                Remove all cron entries from a service");
+                writeln("  --max-unattended N             Max unattended cron runs (1-100, with --cron-set/--cron-sync)");
+                writeln("  --json                         Output raw JSON (with --fork or --cron*)");
                 return 0;
             }
             else if (args[i] == "--name" && i+1 < args.length) name = args[++i];
@@ -3499,6 +3687,84 @@ int main(string[] args) {
                 forkId = val;
             }
             else if (args[i] == "--no-start") noStart = true;
+            else if (args[i] == "--cron") {
+                if (i + 1 >= args.length || args[i + 1].empty || args[i + 1].startsWith("-")) {
+                    stderr.writefln("%sError: --cron requires a service ID%s", RED, RESET);
+                    return 1;
+                }
+                cronId = args[++i];
+            }
+            else if (args[i].startsWith("--cron=")) {
+                string val = args[i][7 .. $];
+                if (val.empty) {
+                    stderr.writefln("%sError: --cron requires a service ID%s", RED, RESET);
+                    return 1;
+                }
+                cronId = val;
+            }
+            else if (args[i] == "--cron-set") {
+                if (i + 3 >= args.length) {
+                    stderr.writefln(`%sError: usage: %s service --cron-set ID "SCHEDULE" "COMMAND" [--max-unattended N]%s`, RED, args[0], RESET);
+                    return 1;
+                }
+                doCronSet = true;
+                cronSetId = args[++i];
+                cronSchedule = args[++i];
+                cronCommand = args[++i];
+            }
+            else if (args[i] == "--cron-sync") {
+                if (i + 1 >= args.length || args[i + 1].empty || args[i + 1].startsWith("-")) {
+                    stderr.writefln("%sError: --cron-sync requires a service ID%s", RED, RESET);
+                    return 1;
+                }
+                cronSyncId = args[++i];
+            }
+            else if (args[i].startsWith("--cron-sync=")) {
+                string val = args[i][12 .. $];
+                if (val.empty) {
+                    stderr.writefln("%sError: --cron-sync requires a service ID%s", RED, RESET);
+                    return 1;
+                }
+                cronSyncId = val;
+            }
+            else if (args[i] == "--cron-clear") {
+                if (i + 1 >= args.length || args[i + 1].empty || args[i + 1].startsWith("-")) {
+                    stderr.writefln("%sError: --cron-clear requires a service ID%s", RED, RESET);
+                    return 1;
+                }
+                cronClearId = args[++i];
+            }
+            else if (args[i].startsWith("--cron-clear=")) {
+                string val = args[i][13 .. $];
+                if (val.empty) {
+                    stderr.writefln("%sError: --cron-clear requires a service ID%s", RED, RESET);
+                    return 1;
+                }
+                cronClearId = val;
+            }
+            else if (args[i] == "--max-unattended" || args[i].startsWith("--max-unattended=")) {
+                string val;
+                if (args[i] == "--max-unattended") {
+                    if (i + 1 >= args.length) {
+                        stderr.writefln("%sError: --max-unattended must be an integer between 1 and 100 (got '')%s", RED, RESET);
+                        return 1;
+                    }
+                    val = args[++i];
+                } else {
+                    val = args[i][17 .. $];
+                }
+                bool ok = val.length > 0 && val.length <= 3;
+                foreach (char ch; val) {
+                    if (ch < '0' || ch > '9') { ok = false; break; }
+                }
+                int parsed = ok ? to!int(val) : -1;
+                if (!ok || parsed < 1 || parsed > 100) {
+                    stderr.writefln("%sError: --max-unattended must be an integer between 1 and 100 (got '%s')%s", RED, val, RESET);
+                    return 1;
+                }
+                maxUnattended = parsed;
+                maxUnattendedSet = true;
+            }
             else if (args[i] == "--json") serviceJson = true;
             else if (args[i] == "--domains") {
                 if (i + 1 >= args.length) {
@@ -3674,6 +3940,17 @@ int main(string[] args) {
             else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
         }
 
+        int forkCronActions = (!forkId.empty ? 1 : 0) + (!cronId.empty ? 1 : 0)
+                            + (doCronSet ? 1 : 0) + (!cronSyncId.empty ? 1 : 0)
+                            + (!cronClearId.empty ? 1 : 0);
+        if (forkCronActions > 1) {
+            stderr.writefln("%sError: use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear%s", RED, RESET);
+            return 1;
+        }
+        if (maxUnattendedSet && !doCronSet && cronSyncId.empty) {
+            stderr.writefln("%sError: --max-unattended applies to --cron-set or --cron-sync%s", RED, RESET);
+            return 1;
+        }
         if (noStart && forkId.empty) {
             stderr.writefln("%sError: --no-start applies to --fork%s", RED, RESET);
             return 1;
@@ -3681,6 +3958,32 @@ int main(string[] args) {
         if (!forkId.empty) {
             return cmdServiceFork(forkId, name, ports, portsSpecified, vcpu, network, networkSpecified,
                                   noStart ? 0 : -1, serviceJson, publicKey, secretKey);
+        }
+        if (!cronId.empty) {
+            return cmdServiceCronGet(cronId, serviceJson, publicKey, secretKey);
+        }
+        if (doCronSet) {
+            if (!validPathId(cronSetId)) {
+                stderr.writefln("%sError: invalid resource ID: %s%s", RED, curlConfigQuote(cronSetId), RESET);
+                return 1;
+            }
+            if (cronSchedule.empty || cronCommand.empty) {
+                stderr.writefln("%sError: --cron-set needs a non-empty schedule and command%s", RED, RESET);
+                return 1;
+            }
+            string body_ = buildCronSetBody(cronSchedule, cronCommand, maxUnattended);
+            return cmdServiceCronPut(cronSetId, body_, serviceJson, publicKey, secretKey);
+        }
+        if (!cronSyncId.empty) {
+            if (!validPathId(cronSyncId)) {
+                stderr.writefln("%sError: invalid resource ID: %s%s", RED, curlConfigQuote(cronSyncId), RESET);
+                return 1;
+            }
+            string body_ = buildCronSyncBody(maxUnattended);
+            return cmdServiceCronPut(cronSyncId, body_, serviceJson, publicKey, secretKey);
+        }
+        if (!cronClearId.empty) {
+            return cmdServiceCronClear(cronClearId, serviceJson, publicKey, secretKey);
         }
 
         cmdService(name, ports, bootstrap, bootstrapFile, type, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, unfreezeOnDemand, unfreezeOnDemandEnabled, createUnfreezeOnDemand, network, vcpu, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains, snapshot, snapshotName, hot, redeploy, lock, unlock, inputFilesPath, addDomain, removeDomain, setDomains, domainsSpecified, showFreezePage, showFreezePageEnabled);

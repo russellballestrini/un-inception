@@ -119,6 +119,11 @@ module unsandbox_sdk
     public :: validate_path_id
     public :: validate_strict_ports
     public :: service_fork
+    public :: service_cron_get
+    public :: service_cron_set
+    public :: service_cron_sync
+    public :: service_cron_clear
+    public :: parse_max_unattended_str
     public :: normalize_os
 
     ! API configuration
@@ -344,6 +349,10 @@ module unsandbox_sdk
         procedure :: run_async => client_run_async
         procedure :: languages => client_languages
         procedure :: service_fork => client_service_fork
+        procedure :: service_cron_get => client_service_cron_get
+        procedure :: service_cron_set => client_service_cron_set
+        procedure :: service_cron_sync => client_service_cron_sync
+        procedure :: service_cron_clear => client_service_cron_clear
     end type unsandbox_client
 
     interface
@@ -1553,6 +1562,338 @@ contains
                           public_key=self%public_key, secret_key=self%secret_key)
     end subroutine client_service_fork
 
+    logical function parse_max_unattended_str(raw, val) result(ok)
+        character(len=*), intent(in) :: raw
+        integer, intent(out) :: val
+        character(len=64) :: s
+        integer :: k, n, ch, ios
+
+        ok = .false.
+        val = 0
+        s = adjustl(raw)
+        n = len_trim(s)
+        if (n < 1 .or. n > 3) return
+        do k = 1, n
+            ch = iachar(s(k:k))
+            if (ch < iachar('0') .or. ch > iachar('9')) return
+        end do
+        read(s(1:n), *, iostat=ios) val
+        if (ios /= 0) return
+        if (val >= 1 .and. val <= 100) ok = .true.
+    end function parse_max_unattended_str
+
+    subroutine service_cron_get(service_id, status, json_out, public_key, secret_key)
+        character(len=*), intent(in) :: service_id
+        integer, intent(out) :: status
+        logical, intent(in), optional :: json_out
+        character(len=*), intent(in), optional :: public_key
+        character(len=*), intent(in), optional :: secret_key
+        character(len=8192) :: cmd
+        character(len=1024) :: pk, sk
+        integer :: cred_stat
+
+        status = 0
+        if (.not. valid_path_id(service_id)) then
+            write(0, '(A,A)') 'Error: invalid service ID: ', trim(service_id)
+            status = 1
+            return
+        end if
+
+        if (present(public_key) .and. present(secret_key)) then
+            pk = public_key
+            sk = secret_key
+        else
+            call get_credentials(pk, sk, cred_stat)
+            if (cred_stat /= 0) then
+                write(0, '(A)') 'Error: No credentials found'
+                status = 1
+                return
+            end if
+        end if
+        call export_request_env(pk)
+        call export_signing_env(sk)
+        call set_env('UN_ID', trim(service_id))
+        if (present(json_out)) then
+            if (json_out) then
+                call set_env('UN_JSON', '1')
+            else
+                call set_env('UN_JSON', '')
+            end if
+        else
+            call set_env('UN_JSON', '1')
+        end if
+
+        cmd = &
+            'TS=$(date +%s); ' // &
+            'SIG=$(printf %s "$TS:GET:/services/$UN_ID/cron:" | ' // &
+            'sh -c "$UNSB_HMAC"); ' // &
+            'R=$(UNSB_TS="$TS" UNSB_SIG="$SIG" ' // &
+            'sh -c "$UNSB_CURL" _ -X GET "$UN_API/services/$UN_ID/cron") ' // &
+            '|| exit 1; ' // &
+            'if [ "$UN_JSON" = "1" ]; then printf "%s\n" "$R"; else ' // &
+            'printf "%s\n" "$R" | jq -r ''if (.entries // [] | length) == 0 ' // &
+            'then "No cron entries configured" else ' // &
+            '(.entries[] | "  \(.schedule)  \(.command)") end'' ' // &
+            '2>/dev/null || printf "%s\n" "$R"; fi'
+        call execute_command_line(trim(cmd), wait=.true., exitstat=status)
+    end subroutine service_cron_get
+
+    subroutine service_cron_set(service_id, schedule, command, status, &
+                                max_unattended, json_out, public_key, secret_key)
+        character(len=*), intent(in) :: service_id
+        character(len=*), intent(in) :: schedule
+        character(len=*), intent(in) :: command
+        integer, intent(out) :: status
+        integer, intent(in), optional :: max_unattended
+        logical, intent(in), optional :: json_out
+        character(len=*), intent(in), optional :: public_key
+        character(len=*), intent(in), optional :: secret_key
+        character(len=8192) :: cmd
+        character(len=1024) :: pk, sk
+        character(len=16) :: mu_buf
+        integer :: cred_stat
+
+        status = 0
+        if (.not. valid_path_id(service_id)) then
+            write(0, '(A,A)') 'Error: invalid service ID: ', trim(service_id)
+            status = 1
+            return
+        end if
+        if (len_trim(schedule) == 0) then
+            write(0, '(A)') 'Error: --cron-set schedule must not be empty'
+            status = 1
+            return
+        end if
+        if (len_trim(command) == 0) then
+            write(0, '(A)') 'Error: --cron-set command must not be empty'
+            status = 1
+            return
+        end if
+        mu_buf = ''
+        if (present(max_unattended)) then
+            if (max_unattended < 1 .or. max_unattended > 100) then
+                write(0, '(A)') 'Error: --max-unattended requires an integer 1-100'
+                status = 1
+                return
+            end if
+            write(mu_buf, '(I0)') max_unattended
+        end if
+
+        if (present(public_key) .and. present(secret_key)) then
+            pk = public_key
+            sk = secret_key
+        else
+            call get_credentials(pk, sk, cred_stat)
+            if (cred_stat /= 0) then
+                write(0, '(A)') 'Error: No credentials found'
+                status = 1
+                return
+            end if
+        end if
+        call export_request_env(pk)
+        call export_signing_env(sk)
+        call set_env('UN_ID', trim(service_id))
+        call set_env('UN_SCHED', trim(schedule))
+        call set_env('UN_CMD', trim(command))
+        call set_env('UN_MAX_UNATT', trim(mu_buf))
+        if (present(json_out)) then
+            if (json_out) then
+                call set_env('UN_JSON', '1')
+            else
+                call set_env('UN_JSON', '')
+            end if
+        else
+            call set_env('UN_JSON', '1')
+        end if
+
+        cmd = &
+            'BODY=$(jq -cn --arg s "$UN_SCHED" --arg c "$UN_CMD" ' // &
+            '--arg m "$UN_MAX_UNATT" ' // &
+            '''{"entries":[{"schedule":$s,"command":$c}]} + ' // &
+            '(if $m != "" then {"max_unattended":($m|tonumber)} else {} end)'') ' // &
+            '|| exit 1; ' // &
+            'TS=$(date +%s); ' // &
+            'SIG=$(printf %s "$TS:PUT:/services/$UN_ID/cron:$BODY" | ' // &
+            'sh -c "$UNSB_HMAC"); ' // &
+            'R=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" ' // &
+            'sh -c "$UNSB_CURL" _ -X PUT "$UN_API/services/$UN_ID/cron" ' // &
+            '-H "Content-Type: application/json" ' // &
+            '--data-binary @-) || exit 1; ' // &
+            'if [ "$UN_JSON" = "1" ]; then printf "%s\n" "$R"; else ' // &
+            'printf "\033[32mCron schedule updated: %s\033[0m\n" "$UN_ID"; fi'
+        call execute_command_line(trim(cmd), wait=.true., exitstat=status)
+    end subroutine service_cron_set
+
+    subroutine service_cron_sync(service_id, status, max_unattended, &
+                                 json_out, public_key, secret_key)
+        character(len=*), intent(in) :: service_id
+        integer, intent(out) :: status
+        integer, intent(in), optional :: max_unattended
+        logical, intent(in), optional :: json_out
+        character(len=*), intent(in), optional :: public_key
+        character(len=*), intent(in), optional :: secret_key
+        character(len=8192) :: cmd
+        character(len=1024) :: pk, sk
+        character(len=16) :: mu_buf
+        integer :: cred_stat
+
+        status = 0
+        if (.not. valid_path_id(service_id)) then
+            write(0, '(A,A)') 'Error: invalid service ID: ', trim(service_id)
+            status = 1
+            return
+        end if
+        mu_buf = ''
+        if (present(max_unattended)) then
+            if (max_unattended < 1 .or. max_unattended > 100) then
+                write(0, '(A)') 'Error: --max-unattended requires an integer 1-100'
+                status = 1
+                return
+            end if
+            write(mu_buf, '(I0)') max_unattended
+        end if
+
+        if (present(public_key) .and. present(secret_key)) then
+            pk = public_key
+            sk = secret_key
+        else
+            call get_credentials(pk, sk, cred_stat)
+            if (cred_stat /= 0) then
+                write(0, '(A)') 'Error: No credentials found'
+                status = 1
+                return
+            end if
+        end if
+        call export_request_env(pk)
+        call export_signing_env(sk)
+        call set_env('UN_ID', trim(service_id))
+        call set_env('UN_MAX_UNATT', trim(mu_buf))
+        if (present(json_out)) then
+            if (json_out) then
+                call set_env('UN_JSON', '1')
+            else
+                call set_env('UN_JSON', '')
+            end if
+        else
+            call set_env('UN_JSON', '1')
+        end if
+
+        cmd = &
+            'BODY=$(jq -cn --arg m "$UN_MAX_UNATT" ' // &
+            '''{"sync_crontab":true} + ' // &
+            '(if $m != "" then {"max_unattended":($m|tonumber)} else {} end)'') ' // &
+            '|| exit 1; ' // &
+            'TS=$(date +%s); ' // &
+            'SIG=$(printf %s "$TS:PUT:/services/$UN_ID/cron:$BODY" | ' // &
+            'sh -c "$UNSB_HMAC"); ' // &
+            'R=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" ' // &
+            'sh -c "$UNSB_CURL" _ -X PUT "$UN_API/services/$UN_ID/cron" ' // &
+            '-H "Content-Type: application/json" ' // &
+            '--data-binary @-) || exit 1; ' // &
+            'if [ "$UN_JSON" = "1" ]; then printf "%s\n" "$R"; else ' // &
+            'printf "\033[32mCrontab synced: %s\033[0m\n" "$UN_ID"; fi'
+        call execute_command_line(trim(cmd), wait=.true., exitstat=status)
+    end subroutine service_cron_sync
+
+    subroutine service_cron_clear(service_id, status, json_out, public_key, secret_key)
+        character(len=*), intent(in) :: service_id
+        integer, intent(out) :: status
+        logical, intent(in), optional :: json_out
+        character(len=*), intent(in), optional :: public_key
+        character(len=*), intent(in), optional :: secret_key
+        character(len=8192) :: cmd
+        character(len=1024) :: pk, sk
+        integer :: cred_stat
+
+        status = 0
+        if (.not. valid_path_id(service_id)) then
+            write(0, '(A,A)') 'Error: invalid service ID: ', trim(service_id)
+            status = 1
+            return
+        end if
+
+        if (present(public_key) .and. present(secret_key)) then
+            pk = public_key
+            sk = secret_key
+        else
+            call get_credentials(pk, sk, cred_stat)
+            if (cred_stat /= 0) then
+                write(0, '(A)') 'Error: No credentials found'
+                status = 1
+                return
+            end if
+        end if
+        call export_request_env(pk)
+        call export_signing_env(sk)
+        call set_env('UN_ID', trim(service_id))
+        if (present(json_out)) then
+            if (json_out) then
+                call set_env('UN_JSON', '1')
+            else
+                call set_env('UN_JSON', '')
+            end if
+        else
+            call set_env('UN_JSON', '1')
+        end if
+
+        cmd = &
+            'TS=$(date +%s); ' // &
+            'SIG=$(printf %s "$TS:DELETE:/services/$UN_ID/cron:" | ' // &
+            'sh -c "$UNSB_HMAC"); ' // &
+            'R=$(UNSB_TS="$TS" UNSB_SIG="$SIG" ' // &
+            'sh -c "$UNSB_CURL" _ -X DELETE "$UN_API/services/$UN_ID/cron") ' // &
+            '|| exit 1; ' // &
+            'if [ "$UN_JSON" = "1" ]; then printf "%s\n" "$R"; else ' // &
+            'printf "\033[32mCron schedule cleared: %s\033[0m\n" "$UN_ID"; fi'
+        call execute_command_line(trim(cmd), wait=.true., exitstat=status)
+    end subroutine service_cron_clear
+
+    subroutine client_service_cron_get(self, service_id, status, json_out)
+        class(unsandbox_client), intent(in) :: self
+        character(len=*), intent(in) :: service_id
+        integer, intent(out) :: status
+        logical, intent(in), optional :: json_out
+
+        call service_cron_get(service_id, status, json_out=json_out, &
+                              public_key=self%public_key, secret_key=self%secret_key)
+    end subroutine client_service_cron_get
+
+    subroutine client_service_cron_set(self, service_id, schedule, command, &
+                                       status, max_unattended, json_out)
+        class(unsandbox_client), intent(in) :: self
+        character(len=*), intent(in) :: service_id, schedule, command
+        integer, intent(out) :: status
+        integer, intent(in), optional :: max_unattended
+        logical, intent(in), optional :: json_out
+
+        call service_cron_set(service_id, schedule, command, status, &
+                              max_unattended=max_unattended, json_out=json_out, &
+                              public_key=self%public_key, secret_key=self%secret_key)
+    end subroutine client_service_cron_set
+
+    subroutine client_service_cron_sync(self, service_id, status, &
+                                        max_unattended, json_out)
+        class(unsandbox_client), intent(in) :: self
+        character(len=*), intent(in) :: service_id
+        integer, intent(out) :: status
+        integer, intent(in), optional :: max_unattended
+        logical, intent(in), optional :: json_out
+
+        call service_cron_sync(service_id, status, max_unattended=max_unattended, &
+                               json_out=json_out, public_key=self%public_key, &
+                               secret_key=self%secret_key)
+    end subroutine client_service_cron_sync
+
+    subroutine client_service_cron_clear(self, service_id, status, json_out)
+        class(unsandbox_client), intent(in) :: self
+        character(len=*), intent(in) :: service_id
+        integer, intent(out) :: status
+        logical, intent(in), optional :: json_out
+
+        call service_cron_clear(service_id, status, json_out=json_out, &
+                                public_key=self%public_key, secret_key=self%secret_key)
+    end subroutine client_service_cron_clear
+
 end module unsandbox_sdk
 
 
@@ -1821,7 +2162,12 @@ contains
         write(*, '(A)') '  --snapshot ID   Snapshot service (--snapshot-name N, --hot = live)'
         write(*, '(A)') '  --fork ID       Fork a running service into a new service'
         write(*, '(A)') '  --no-start      Create the fork without starting it (with --fork)'
-        write(*, '(A)') '  --json          Output raw JSON (with --fork)'
+        write(*, '(A)') '  --cron ID       Show service cron schedule (optional: --json)'
+        write(*, '(A)') '  --cron-set ID SCHED CMD   Set service cron entry (--max-unattended N)'
+        write(*, '(A)') '  --cron-sync ID  Sync crontab from service (--max-unattended N)'
+        write(*, '(A)') '  --cron-clear ID Clear service cron schedule (optional: --json)'
+        write(*, '(A)') '  --max-unattended N        Max unattended cron wakes 1-100'
+        write(*, '(A)') '  --json          Output raw JSON (with --fork, --cron*)'
         write(*, '(A)') ''
         write(*, '(A)') 'Vault commands:'
         write(*, '(A)') '  service env status <id>   Check vault status'
@@ -2438,6 +2784,11 @@ contains
         character(len=16) :: vcpu_str
         character(len=1024) :: service_id   ! wide enough to catch > 256-char IDs
         character(len=1024) :: fork_id
+        character(len=1024) :: cron_id
+        character(len=256) :: cron_sched
+        character(len=2048) :: cron_cmd
+        character(len=16) :: cron_mode
+        character(len=64) :: mu_str
         character(len=1024) :: input_files, input_file_paths, public_key, secret_key
         character(len=2048) :: svc_envs, svc_env_file, env_action, env_target
         character(len=2048) :: svc_domains
@@ -2446,8 +2797,10 @@ contains
         character(len=4096) :: bootstrap
         character(len=256) :: snap_name
         integer :: i, k, ch_code, stat, ios, resize_vcpu, boot_unit
+        integer :: max_unatt, excl_count
         logical :: list_mode, hot_mode, uod_mode, domains_set
         logical :: no_start_mode, json_mode, ports_set, network_set
+        logical :: max_unatt_set
 
         list_mode = .false.
         hot_mode = .false.
@@ -2457,7 +2810,15 @@ contains
         json_mode = .false.
         ports_set = .false.
         network_set = .false.
+        max_unatt_set = .false.
+        max_unatt = 0
+        excl_count = 0
         fork_id = ''
+        cron_id = ''
+        cron_sched = ''
+        cron_cmd = ''
+        cron_mode = ''
+        mu_str = ''
         svc_domains = ''
         svc_ports = ''
         svc_network = ''
@@ -2508,6 +2869,7 @@ contains
                     write(0, '(A)') 'Error: --fork requires a service ID'
                     stop 1
                 end if
+                excl_count = excl_count + 1
                 operation = 'fork'
             else if (len_trim(arg) >= 7 .and. arg(1:7) == '--fork=') then
                 fork_id = arg(8:len_trim(arg))
@@ -2515,7 +2877,100 @@ contains
                     write(0, '(A)') 'Error: --fork requires a service ID'
                     stop 1
                 end if
+                excl_count = excl_count + 1
                 operation = 'fork'
+            else if (trim(arg) == '--cron') then
+                if (i+1 > arg_count()) then
+                    write(0, '(A)') 'Error: --cron requires a service ID'
+                    stop 1
+                end if
+                call get_arg(i+1, cron_id)
+                i = i + 1
+                if (len_trim(cron_id) == 0 .or. cron_id(1:1) == '-') then
+                    write(0, '(A)') 'Error: --cron requires a service ID'
+                    stop 1
+                end if
+                excl_count = excl_count + 1
+                cron_mode = 'get'
+                operation = 'cron'
+            else if (trim(arg) == '--cron-set') then
+                if (i+3 > arg_count()) then
+                    write(0, '(A)') &
+                        'Error: --cron-set requires <service_id> <schedule> <command>'
+                    stop 1
+                end if
+                call get_arg(i+1, cron_id)
+                call get_arg(i+2, cron_sched)
+                call get_arg(i+3, cron_cmd)
+                i = i + 3
+                if (len_trim(cron_id) == 0 .or. cron_id(1:1) == '-') then
+                    write(0, '(A)') &
+                        'Error: --cron-set requires <service_id> <schedule> <command>'
+                    stop 1
+                end if
+                if (len_trim(cron_sched) == 0) then
+                    write(0, '(A)') 'Error: --cron-set schedule must not be empty'
+                    stop 1
+                end if
+                if (len_trim(cron_cmd) == 0) then
+                    write(0, '(A)') 'Error: --cron-set command must not be empty'
+                    stop 1
+                end if
+                excl_count = excl_count + 1
+                cron_mode = 'set'
+                operation = 'cron'
+            else if (trim(arg) == '--cron-sync') then
+                if (i+1 > arg_count()) then
+                    write(0, '(A)') 'Error: --cron-sync requires a service ID'
+                    stop 1
+                end if
+                call get_arg(i+1, cron_id)
+                i = i + 1
+                if (len_trim(cron_id) == 0 .or. cron_id(1:1) == '-') then
+                    write(0, '(A)') 'Error: --cron-sync requires a service ID'
+                    stop 1
+                end if
+                excl_count = excl_count + 1
+                cron_mode = 'sync'
+                operation = 'cron'
+            else if (trim(arg) == '--cron-clear') then
+                if (i+1 > arg_count()) then
+                    write(0, '(A)') 'Error: --cron-clear requires a service ID'
+                    stop 1
+                end if
+                call get_arg(i+1, cron_id)
+                i = i + 1
+                if (len_trim(cron_id) == 0 .or. cron_id(1:1) == '-') then
+                    write(0, '(A)') 'Error: --cron-clear requires a service ID'
+                    stop 1
+                end if
+                excl_count = excl_count + 1
+                cron_mode = 'clear'
+                operation = 'cron'
+            else if (trim(arg) == '--max-unattended') then
+                if (i+1 > arg_count()) then
+                    write(0, '(A)') &
+                        'Error: --max-unattended requires an integer 1-100'
+                    stop 1
+                end if
+                call get_arg(i+1, mu_str)
+                i = i + 1
+                if (.not. parse_max_unattended_str(mu_str, max_unatt)) then
+                    write(0, '(A,A)') &
+                        'Error: --max-unattended requires an integer 1-100, got: ', &
+                        trim(mu_str)
+                    stop 1
+                end if
+                max_unatt_set = .true.
+            else if (len_trim(arg) >= 17 .and. arg(1:17) == '--max-unattended=') then
+                mu_str = arg(18:len_trim(arg))
+                if (.not. parse_max_unattended_str(mu_str, max_unatt)) then
+                    write(0, '(A,A)') &
+                        'Error: --max-unattended requires an integer 1-100, got: ', &
+                        trim(mu_str)
+                    stop 1
+                end if
+                max_unatt_set = .true.
             else if (trim(arg) == '--no-start') then
                 no_start_mode = .true.
             else if (trim(arg) == '--json') then
@@ -2842,9 +3297,26 @@ contains
             i = i + 1
         end do
 
+        if (excl_count > 1) then
+            write(0, '(A)') 'Error: only one of --fork, --cron, --cron-set, ' // &
+                '--cron-sync, --cron-clear may be specified'
+            stop 1
+        end if
+
         if (no_start_mode .and. len_trim(fork_id) == 0) then
             write(0, '(A)') 'Error: --no-start applies to --fork'
             stop 1
+        end if
+
+        if (max_unatt_set .and. trim(cron_mode) /= 'set' &
+            .and. trim(cron_mode) /= 'sync') then
+            write(0, '(A)') &
+                'Error: --max-unattended applies only to --cron-set or --cron-sync'
+            stop 1
+        end if
+
+        if (len_trim(cron_mode) > 0) then
+            call validate_path_id(cron_id, 'service')
         end if
 
         if (len_trim(fork_id) > 0) then
@@ -2905,6 +3377,49 @@ contains
             call set_env('UN_UOD', 'true')
         else
             call set_env('UN_UOD', '')
+        end if
+
+        ! Handle cron before --name service creation
+        if (len_trim(cron_mode) > 0) then
+            if (trim(cron_mode) == 'get') then
+                call service_cron_get(trim(cron_id), stat, json_out=json_mode, &
+                                      public_key=trim(public_key), &
+                                      secret_key=trim(secret_key))
+            else if (trim(cron_mode) == 'set') then
+                if (max_unatt_set) then
+                    call service_cron_set(trim(cron_id), trim(cron_sched), &
+                                          trim(cron_cmd), stat, &
+                                          max_unattended=max_unatt, &
+                                          json_out=json_mode, &
+                                          public_key=trim(public_key), &
+                                          secret_key=trim(secret_key))
+                else
+                    call service_cron_set(trim(cron_id), trim(cron_sched), &
+                                          trim(cron_cmd), stat, &
+                                          json_out=json_mode, &
+                                          public_key=trim(public_key), &
+                                          secret_key=trim(secret_key))
+                end if
+            else if (trim(cron_mode) == 'sync') then
+                if (max_unatt_set) then
+                    call service_cron_sync(trim(cron_id), stat, &
+                                           max_unattended=max_unatt, &
+                                           json_out=json_mode, &
+                                           public_key=trim(public_key), &
+                                           secret_key=trim(secret_key))
+                else
+                    call service_cron_sync(trim(cron_id), stat, &
+                                           json_out=json_mode, &
+                                           public_key=trim(public_key), &
+                                           secret_key=trim(secret_key))
+                end if
+            else
+                call service_cron_clear(trim(cron_id), stat, json_out=json_mode, &
+                                        public_key=trim(public_key), &
+                                        secret_key=trim(secret_key))
+            end if
+            if (stat /= 0) stop 1
+            return
         end if
 
         ! Handle fork before --name service creation
@@ -3359,7 +3874,8 @@ contains
                 '--lock, --unlock, --redeploy, --resize, --execute, --snapshot, ' // &
                 '--add-domain, --remove-domain, --set-domains, ' // &
                 '--show-freeze-page, --no-show-freeze-page, --auto-unfreeze, --no-auto-unfreeze, ' // &
-                '--set-unfreeze-on-demand, --dump-bootstrap, --fork, --name, or env'
+                '--set-unfreeze-on-demand, --dump-bootstrap, --fork, ' // &
+                '--cron, --cron-set, --cron-sync, --cron-clear, --name, or env'
             stop 1
         end if
     end subroutine handle_service

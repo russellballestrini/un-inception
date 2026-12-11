@@ -724,6 +724,104 @@ def service_fork(service_id : String, public_key : String, secret_key : String?,
   api_request("/services/#{sid}/fork", public_key, secret_key, method: "POST", data: payload)
 end
 
+def validate_max_unattended(max_unattended : Int32?) : Int32?
+  if mu = max_unattended
+    if mu < 1 || mu > 100
+      STDERR.puts "#{RED}Error: --max-unattended must be an integer between 1 and 100#{RESET}"
+      exit 1
+    end
+    return mu
+  end
+  nil
+end
+
+def build_cron_set_payload(schedule : String, command : String, max_unattended : Int32? = nil) : JSON::Any
+  if schedule.empty? || command.empty?
+    STDERR.puts "#{RED}Error: --cron-set needs a non-empty schedule and command#{RESET}"
+    exit 1
+  end
+  entry = Hash(String, JSON::Any).new
+  entry["schedule"] = JSON::Any.new(schedule)
+  entry["command"] = JSON::Any.new(command)
+  entries = [JSON::Any.new(entry)]
+  hash = Hash(String, JSON::Any).new
+  hash["entries"] = JSON::Any.new(entries)
+  if mu = validate_max_unattended(max_unattended)
+    hash["max_unattended"] = JSON::Any.new(mu.to_i64)
+  end
+  JSON::Any.new(hash)
+end
+
+def build_cron_sync_payload(max_unattended : Int32? = nil) : JSON::Any
+  hash = Hash(String, JSON::Any).new
+  hash["sync_crontab"] = JSON::Any.new(true)
+  if mu = validate_max_unattended(max_unattended)
+    hash["max_unattended"] = JSON::Any.new(mu.to_i64)
+  end
+  JSON::Any.new(hash)
+end
+
+def service_cron_get(service_id : String, public_key : String, secret_key : String?) : JSON::Any
+  sid = path_id(service_id, "service ID")
+  api_request("/services/#{sid}/cron", public_key, secret_key, method: "GET")
+end
+
+def service_cron_set(service_id : String, schedule : String, command : String, public_key : String, secret_key : String?,
+                     max_unattended : Int32? = nil) : JSON::Any
+  sid = path_id(service_id, "service ID")
+  payload = build_cron_set_payload(schedule, command, max_unattended: max_unattended)
+  api_request("/services/#{sid}/cron", public_key, secret_key, method: "PUT", data: payload)
+end
+
+def service_cron_sync(service_id : String, public_key : String, secret_key : String?,
+                      max_unattended : Int32? = nil) : JSON::Any
+  sid = path_id(service_id, "service ID")
+  payload = build_cron_sync_payload(max_unattended: max_unattended)
+  api_request("/services/#{sid}/cron", public_key, secret_key, method: "PUT", data: payload)
+end
+
+def service_cron_clear(service_id : String, public_key : String, secret_key : String?) : JSON::Any
+  sid = path_id(service_id, "service ID")
+  api_request("/services/#{sid}/cron", public_key, secret_key, method: "DELETE")
+end
+
+def print_cron_state(result : JSON::Any, service_id : String)
+  c = result["cron"]?.try(&.as_h?) ? result["cron"] : result
+  puts "Cron for #{service_id}"
+  if paused_any = c["paused"]?
+    paused = paused_any.as_bool? == true
+    why = c["pause_reason"]?.try(&.as_s?) || c["paused_reason"]?.try(&.as_s?) || ""
+    if paused && !why.empty?
+      puts "  Paused: yes (#{why})"
+    else
+      puts "  Paused: #{paused ? "yes" : "no"}"
+    end
+  end
+  if c["unattended_runs"]? || c["max_unattended"]?
+    runs_str = c["unattended_runs"]?.try { |v| v.raw.nil? ? "0" : v.to_s } || "0"
+    max_str = c["max_unattended"]?.try { |v| v.raw.nil? ? "N/A" : v.to_s } || "N/A"
+    puts "  Unattended runs: #{runs_str}/#{max_str}"
+  end
+  nxt = c["next_run_at"]?.try(&.as_s?) || c["next_run"]?.try(&.as_s?)
+  puts "  Next run: #{(nxt && !nxt.empty?) ? nxt : "N/A"}"
+  if entries = c["entries"]?.try(&.as_a?)
+    if entries.empty?
+      puts "  Entries: none"
+    else
+      puts "  Entries:"
+      entries.each do |e|
+        sched = e["schedule"]?.try(&.as_s?) || "?"
+        cmd = e["command"]?.try(&.as_s?) || ""
+        enext = e["next_run_at"]?.try(&.as_s?)
+        suffix = (enext && !enext.empty?) ? "   (next #{enext})" : ""
+        printf "    %-16s %s%s\n", sched, cmd, suffix
+      end
+    end
+  else
+    puts "  Entries: none"
+  end
+end
+
 def update_service_domains(service_id : String, action : String, domains : String, public_key : String, secret_key : String?) : JSON::Any
   unless action == "custom_domains" || action == "add" || action == "remove"
     STDERR.puts "#{RED}Error: invalid domain action '#{action}' (allowed: custom_domains, add, remove)#{RESET}"
@@ -2126,9 +2224,26 @@ def cmd_version(args)
 end
 
 def cmd_service(args)
-  # Validate --fork / --no-start before credential resolution or network calls
+  # Validate --fork / --no-start / --cron* / --max-unattended before credential resolution or network calls
   no_start = args[:no_start]?.as?(Bool) || false
   fork_id = args[:fork]?.as?(String)
+  cron_id = args[:cron]?.as?(String)
+  cron_set_id = args[:cron_set]?.as?(String)
+  cron_schedule = args[:cron_schedule]?.as?(String) || ""
+  cron_command = args[:cron_command]?.as?(String) || ""
+  cron_sync_id = args[:cron_sync]?.as?(String)
+  cron_clear_id = args[:cron_clear]?.as?(String)
+  max_unattended = args[:max_unattended]?.as?(Int32)
+  fork_cron_count = args[:fork_cron_count]?.as?(Int32) || 0
+
+  if fork_cron_count > 1
+    STDERR.puts "#{RED}Error: use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear#{RESET}"
+    exit 1
+  end
+  if !max_unattended.nil? && cron_set_id.nil? && cron_sync_id.nil?
+    STDERR.puts "#{RED}Error: --max-unattended applies to --cron-set or --cron-sync#{RESET}"
+    exit 1
+  end
   if no_start && fork_id.nil?
     STDERR.puts "#{RED}Error: --no-start applies to --fork#{RESET}"
     exit 1
@@ -2144,6 +2259,19 @@ def cmd_service(args)
       network: args[:network]?.as?(String),
       start: no_start ? false : nil
     )
+  end
+  cron_sid : String? = nil
+  cron_payload : JSON::Any? = nil
+  if cid = cron_id
+    cron_sid = path_id(cid, "service ID")
+  elsif csid = cron_set_id
+    cron_sid = path_id(csid, "service ID")
+    cron_payload = build_cron_set_payload(cron_schedule, cron_command, max_unattended: max_unattended)
+  elsif csyid = cron_sync_id
+    cron_sid = path_id(csyid, "service ID")
+    cron_payload = build_cron_sync_payload(max_unattended: max_unattended)
+  elsif cclid = cron_clear_id
+    cron_sid = path_id(cclid, "service ID")
   end
 
   # Handle env subcommand
@@ -2180,6 +2308,48 @@ def cmd_service(args)
     end
     if ms_val = svc["fork_ms"]? || result["fork_ms"]?
       puts "Fork time: #{ms_val} ms" unless ms_val.raw.nil?
+    end
+    return
+  end
+
+  if (cid = cron_id) && (sid = cron_sid)
+    result = api_request("/services/#{sid}/cron", public_key, secret_key, method: "GET")
+    if args[:json]?.as?(Bool)
+      puts result.to_json
+    else
+      print_cron_state(result, cid)
+    end
+    return
+  end
+
+  if (csid = cron_set_id) && (sid = cron_sid) && (payload = cron_payload)
+    result = api_request("/services/#{sid}/cron", public_key, secret_key, method: "PUT", data: payload)
+    if args[:json]?.as?(Bool)
+      puts result.to_json
+    else
+      puts "#{GREEN}Cron updated#{RESET}"
+      print_cron_state(result, csid)
+    end
+    return
+  end
+
+  if (csyid = cron_sync_id) && (sid = cron_sid) && (payload = cron_payload)
+    result = api_request("/services/#{sid}/cron", public_key, secret_key, method: "PUT", data: payload)
+    if args[:json]?.as?(Bool)
+      puts result.to_json
+    else
+      puts "#{GREEN}Cron updated#{RESET}"
+      print_cron_state(result, csyid)
+    end
+    return
+  end
+
+  if (cclid = cron_clear_id) && (sid = cron_sid)
+    result = api_request("/services/#{sid}/cron", public_key, secret_key, method: "DELETE")
+    if args[:json]?.as?(Bool)
+      puts result.to_json
+    else
+      puts "#{GREEN}Cron cleared for #{cclid}#{RESET}"
     end
     return
   end
@@ -2658,6 +2828,14 @@ def main
     :redeploy => nil,
     :fork => nil,
     :no_start => false,
+    :cron => nil,
+    :cron_set => nil,
+    :cron_schedule => nil,
+    :cron_command => nil,
+    :cron_sync => nil,
+    :cron_clear => nil,
+    :max_unattended => nil,
+    :fork_cron_count => 0,
     # Image options
     :image_info => nil,
     :image_delete => nil,
@@ -2822,6 +3000,11 @@ def main
     opts.on("--redeploy=ID", "Redeploy service") { |id| args[:redeploy] = id }
     opts.on("--fork=ID", "Fork a running service into a new service") { |id| args[:fork] = id }
     opts.on("--no-start", "Create the fork without starting it (with --fork)") { args[:no_start] = true }
+    opts.on("--cron=ID", "Show service cron schedule and entries") { |id| args[:cron] = id }
+    opts.on("--cron-set=ID", "Replace service cron entries (ID SCHEDULE COMMAND)") { |id| args[:cron_set] = id }
+    opts.on("--cron-sync=ID", "Sync service cron entries from /etc/crontabs/root") { |id| args[:cron_sync] = id }
+    opts.on("--cron-clear=ID", "Remove all service cron entries") { |id| args[:cron_clear] = id }
+    opts.on("--max-unattended=N", "Max unattended cron runs 1-100 (--cron-set/--cron-sync)") { |n| args[:max_unattended] = n.to_i32? }
     opts.on("--boost=ID", "Boost session vCPU") { |id| args[:session_boost] = id }
     opts.on("--unboost=ID", "Unboost session") { |id| args[:session_unboost] = id }
     # Snapshot options
@@ -3359,6 +3542,7 @@ def main
         exit 1
       end
       args[:fork] = ARGV[pre_i + 1]
+      args[:fork_cron_count] = args[:fork_cron_count].as(Int32) + 1
       pre_i += 2
     elsif tok.starts_with?("--fork=")
       fork_val = tok["--fork=".size..]
@@ -3367,9 +3551,100 @@ def main
         exit 1
       end
       args[:fork] = fork_val
+      args[:fork_cron_count] = args[:fork_cron_count].as(Int32) + 1
       pre_i += 1
     elsif tok == "--no-start"
       args[:no_start] = true
+      pre_i += 1
+    elsif tok == "--cron"
+      if pre_i + 1 >= ARGV.size || ARGV[pre_i + 1].empty? || ARGV[pre_i + 1].starts_with?("-")
+        STDERR.puts "#{RED}Error: --cron requires a service ID#{RESET}"
+        exit 1
+      end
+      args[:cron] = ARGV[pre_i + 1]
+      args[:fork_cron_count] = args[:fork_cron_count].as(Int32) + 1
+      pre_i += 2
+    elsif tok.starts_with?("--cron=")
+      val = tok["--cron=".size..]
+      if val.empty?
+        STDERR.puts "#{RED}Error: --cron requires a service ID#{RESET}"
+        exit 1
+      end
+      args[:cron] = val
+      args[:fork_cron_count] = args[:fork_cron_count].as(Int32) + 1
+      pre_i += 1
+    elsif tok == "--cron-set"
+      if pre_i + 3 >= ARGV.size || ARGV[pre_i + 1].empty? || ARGV[pre_i + 1].starts_with?("-")
+        STDERR.puts "#{RED}Error: --cron-set requires ID, SCHEDULE, and COMMAND#{RESET}"
+        exit 1
+      end
+      args[:cron_set] = ARGV[pre_i + 1]
+      args[:cron_schedule] = ARGV[pre_i + 2]
+      args[:cron_command] = ARGV[pre_i + 3]
+      args[:fork_cron_count] = args[:fork_cron_count].as(Int32) + 1
+      pre_i += 4
+    elsif tok.starts_with?("--cron-set=")
+      val = tok["--cron-set=".size..]
+      if val.empty? || pre_i + 2 >= ARGV.size
+        STDERR.puts "#{RED}Error: --cron-set requires ID, SCHEDULE, and COMMAND#{RESET}"
+        exit 1
+      end
+      args[:cron_set] = val
+      args[:cron_schedule] = ARGV[pre_i + 1]
+      args[:cron_command] = ARGV[pre_i + 2]
+      args[:fork_cron_count] = args[:fork_cron_count].as(Int32) + 1
+      pre_i += 3
+    elsif tok == "--cron-sync"
+      if pre_i + 1 >= ARGV.size || ARGV[pre_i + 1].empty? || ARGV[pre_i + 1].starts_with?("-")
+        STDERR.puts "#{RED}Error: --cron-sync requires a service ID#{RESET}"
+        exit 1
+      end
+      args[:cron_sync] = ARGV[pre_i + 1]
+      args[:fork_cron_count] = args[:fork_cron_count].as(Int32) + 1
+      pre_i += 2
+    elsif tok.starts_with?("--cron-sync=")
+      val = tok["--cron-sync=".size..]
+      if val.empty?
+        STDERR.puts "#{RED}Error: --cron-sync requires a service ID#{RESET}"
+        exit 1
+      end
+      args[:cron_sync] = val
+      args[:fork_cron_count] = args[:fork_cron_count].as(Int32) + 1
+      pre_i += 1
+    elsif tok == "--cron-clear"
+      if pre_i + 1 >= ARGV.size || ARGV[pre_i + 1].empty? || ARGV[pre_i + 1].starts_with?("-")
+        STDERR.puts "#{RED}Error: --cron-clear requires a service ID#{RESET}"
+        exit 1
+      end
+      args[:cron_clear] = ARGV[pre_i + 1]
+      args[:fork_cron_count] = args[:fork_cron_count].as(Int32) + 1
+      pre_i += 2
+    elsif tok.starts_with?("--cron-clear=")
+      val = tok["--cron-clear=".size..]
+      if val.empty?
+        STDERR.puts "#{RED}Error: --cron-clear requires a service ID#{RESET}"
+        exit 1
+      end
+      args[:cron_clear] = val
+      args[:fork_cron_count] = args[:fork_cron_count].as(Int32) + 1
+      pre_i += 1
+    elsif tok == "--max-unattended" || tok.starts_with?("--max-unattended=")
+      raw_mu = if tok == "--max-unattended"
+        if pre_i + 1 >= ARGV.size
+          STDERR.puts "#{RED}Error: --max-unattended requires an integer between 1 and 100#{RESET}"
+          exit 1
+        end
+        pre_i += 1
+        ARGV[pre_i]
+      else
+        tok["--max-unattended=".size..]
+      end
+      mu_val = raw_mu.matches?(/\A[0-9]+\z/) ? raw_mu.to_i32? : nil
+      if mu_val.nil? || mu_val < 1 || mu_val > 100
+        STDERR.puts "#{RED}Error: --max-unattended must be an integer between 1 and 100 (got '#{raw_mu}')#{RESET}"
+        exit 1
+      end
+      args[:max_unattended] = mu_val
       pre_i += 1
     elsif tok == "--set-unfreeze-on-demand"
       if pre_i + 2 >= ARGV.size

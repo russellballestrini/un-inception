@@ -1512,6 +1512,123 @@ service_fork <- function(service_id, name = NULL, ports = NULL, vcpu = NULL,
                        method = "POST", data = payload))
 }
 
+validate_max_unattended <- function(max_unattended) {
+    if (is.null(max_unattended)) return(NULL)
+    if (is.logical(max_unattended) || !is.numeric(max_unattended) || length(max_unattended) != 1L ||
+        is.na(max_unattended) || !is.finite(max_unattended) || max_unattended != floor(max_unattended) ||
+        max_unattended < 1 || max_unattended > 100) {
+        stop("max_unattended must be an integer between 1 and 100", call. = FALSE)
+    }
+    return(as.integer(max_unattended))
+}
+
+#' Get Service Cron Entries
+#'
+#' Get a service's cron entries (GET /services/{id}/cron).
+#'
+#' @param service_id Service ID
+#' @param public_key API public key (optional)
+#' @param secret_key API secret key (optional)
+#' @return Cron state and entries
+#' @export
+service_cron_get <- function(service_id, public_key = NULL, secret_key = NULL) {
+    sid <- validate_resource_id(service_id)
+    creds <- get_credentials(public_key, secret_key)
+    return(api_request(paste0("/services/", sid, "/cron"), creds$public_key, creds$secret_key,
+                       method = "GET"))
+}
+
+#' Set Service Cron Entries
+#'
+#' Set a service's cron entries (PUT /services/{id}/cron).
+#'
+#' @param service_id Service ID
+#' @param schedule Cron schedule string or list of list(schedule=..., command=...) entries
+#' @param command Command string (when schedule is a string)
+#' @param max_unattended Optional max_unattended integer (1..100)
+#' @param public_key API public key (optional)
+#' @param secret_key API secret key (optional)
+#' @return Updated cron state
+#' @export
+service_cron_set <- function(service_id, schedule, command = NULL, max_unattended = NULL,
+                             public_key = NULL, secret_key = NULL) {
+    sid <- validate_resource_id(service_id)
+    entries <- list()
+    if (is.list(schedule)) {
+        for (e in schedule) {
+            if (!is.list(e) || is.null(e$schedule) || is.null(e$command) ||
+                !nzchar(as.character(e$schedule)[1]) || !nzchar(as.character(e$command)[1])) {
+                stop("Schedule and command are required", call. = FALSE)
+            }
+            entries[[length(entries) + 1L]] <- list(
+                schedule = as.character(e$schedule)[1],
+                command = as.character(e$command)[1]
+            )
+        }
+    } else {
+        if (is.null(schedule) || is.null(command) || length(schedule) != 1L || length(command) != 1L ||
+            is.na(schedule) || is.na(command) || !nzchar(as.character(schedule)) || !nzchar(as.character(command))) {
+            stop("Schedule and command are required", call. = FALSE)
+        }
+        entries[[1L]] <- list(
+            schedule = as.character(schedule),
+            command = as.character(command)
+        )
+    }
+    if (length(entries) == 0L) {
+        stop("Schedule and command are required", call. = FALSE)
+    }
+    # Unnamed list of named lists ensures jsonlite::toJSON(..., auto_unbox = TRUE)
+    # always serializes even a single entry as a JSON array [{"schedule":...,"command":...}].
+    payload <- list(entries = unname(entries))
+    mu <- validate_max_unattended(max_unattended)
+    if (!is.null(mu)) {
+        payload$max_unattended <- mu
+    }
+    creds <- get_credentials(public_key, secret_key)
+    return(api_request(paste0("/services/", sid, "/cron"), creds$public_key, creds$secret_key,
+                       method = "PUT", data = payload))
+}
+
+#' Sync Service Cron Entries
+#'
+#' Sync cron entries from /etc/crontabs/root (PUT /services/{id}/cron with {"sync_crontab": true}).
+#'
+#' @param service_id Service ID
+#' @param max_unattended Optional max_unattended integer (1..100)
+#' @param public_key API public key (optional)
+#' @param secret_key API secret key (optional)
+#' @return Updated cron state
+#' @export
+service_cron_sync <- function(service_id, max_unattended = NULL,
+                              public_key = NULL, secret_key = NULL) {
+    sid <- validate_resource_id(service_id)
+    payload <- list(sync_crontab = TRUE)
+    mu <- validate_max_unattended(max_unattended)
+    if (!is.null(mu)) {
+        payload$max_unattended <- mu
+    }
+    creds <- get_credentials(public_key, secret_key)
+    return(api_request(paste0("/services/", sid, "/cron"), creds$public_key, creds$secret_key,
+                       method = "PUT", data = payload))
+}
+
+#' Clear Service Cron Entries
+#'
+#' Remove all cron entries for a service (DELETE /services/{id}/cron).
+#'
+#' @param service_id Service ID
+#' @param public_key API public key (optional)
+#' @param secret_key API secret key (optional)
+#' @return Response
+#' @export
+service_cron_clear <- function(service_id, public_key = NULL, secret_key = NULL) {
+    sid <- validate_resource_id(service_id)
+    creds <- get_credentials(public_key, secret_key)
+    return(api_request(paste0("/services/", sid, "/cron"), creds$public_key, creds$secret_key,
+                       method = "DELETE"))
+}
+
 # =============================================================================
 # Snapshot Library Functions
 # =============================================================================
@@ -3400,9 +3517,60 @@ cmd_service <- function(args) {
         return()
     }
 
+    if (!is.null(args$fork_cron_count) && args$fork_cron_count > 1L) {
+        cat(sprintf("%sError: use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear%s\n", RED, RESET), file = stderr())
+        quit(status = 1)
+    }
+    if (!is.null(args$max_unattended) && is.null(args$cron_set) && is.null(args$cron_sync)) {
+        cat(sprintf("%sError: --max-unattended applies to --cron-set or --cron-sync%s\n", RED, RESET), file = stderr())
+        quit(status = 1)
+    }
     if (isTRUE(args$no_start) && is.null(args$fork)) {
         cat(sprintf("%sError: --no-start applies to --fork%s\n", RED, RESET), file = stderr())
         quit(status = 1)
+    }
+
+    print_cron_state <- function(result, service_id) {
+        c <- if (is.list(result) && is.list(result$cron)) result$cron else if (is.list(result)) result else list()
+        cat(sprintf("Cron for %s\n", service_id))
+        if (!is.null(c$paused)) {
+            paused <- isTRUE(c$paused)
+            why <- if (!is.null(c$pause_reason)) c$pause_reason else if (!is.null(c$paused_reason)) c$paused_reason else ""
+            if (paused && nzchar(as.character(why))) {
+                cat(sprintf("  Paused: yes (%s)\n", as.character(why)))
+            } else {
+                cat(sprintf("  Paused: %s\n", if (paused) "yes" else "no"))
+            }
+        }
+        if (!is.null(c$unattended_runs) || !is.null(c$max_unattended)) {
+            runs <- if (!is.null(c$unattended_runs)) c$unattended_runs else 0
+            max_u <- if (!is.null(c$max_unattended)) c$max_unattended else "N/A"
+            cat(sprintf("  Unattended runs: %s/%s\n", as.character(runs), as.character(max_u)))
+        }
+        nxt <- if (!is.null(c$next_run_at)) c$next_run_at else c$next_run
+        nxt_str <- if (!is.null(nxt) && nzchar(as.character(nxt))) as.character(nxt) else "N/A"
+        cat(sprintf("  Next run: %s\n", nxt_str))
+        entries <- c$entries
+        if (is.data.frame(entries) && nrow(entries) > 0L) {
+            cat("  Entries:\n")
+            for (idx in seq_len(nrow(entries))) {
+                sched <- if ("schedule" %in% names(entries) && !is.na(entries$schedule[idx])) as.character(entries$schedule[idx]) else "?"
+                cmd <- if ("command" %in% names(entries) && !is.na(entries$command[idx])) as.character(entries$command[idx]) else ""
+                enext <- if ("next_run_at" %in% names(entries) && !is.na(entries$next_run_at[idx]) && nzchar(as.character(entries$next_run_at[idx]))) paste0("   (next ", entries$next_run_at[idx], ")") else ""
+                cat(sprintf("    %-16s %s%s\n", sched, cmd, enext))
+            }
+        } else if (is.list(entries) && length(entries) > 0L) {
+            cat("  Entries:\n")
+            for (e in entries) {
+                if (!is.list(e)) next
+                sched <- if (!is.null(e$schedule)) as.character(e$schedule) else "?"
+                cmd <- if (!is.null(e$command)) as.character(e$command) else ""
+                enext <- if (!is.null(e$next_run_at) && nzchar(as.character(e$next_run_at))) paste0("   (next ", e$next_run_at, ")") else ""
+                cat(sprintf("    %-16s %s%s\n", sched, cmd, enext))
+            }
+        } else {
+            cat("  Entries: none\n")
+        }
     }
 
     if (!is.null(args$fork)) {
@@ -3445,6 +3613,105 @@ cmd_service <- function(args) {
             if (!is.null(result$forked_from)) cat(sprintf("Forked from: %s\n", result$forked_from))
             if (!is.null(result$status)) cat(sprintf("Status: %s\n", result$status))
             if (!is.null(result$url)) cat(sprintf("URL: %s\n", result$url))
+        }
+        return()
+    }
+
+    if (!is.null(args$cron)) {
+        tryCatch(validate_resource_id(args$cron), error = function(e) {
+            cat(sprintf("%sError: %s%s\n", RED, conditionMessage(e), RESET), file = stderr())
+            quit(status = 1)
+        })
+        keys <- resolve_cli_credentials(args)
+        result <- tryCatch(
+            service_cron_get(args$cron, public_key = keys$public_key, secret_key = keys$secret_key),
+            error = function(e) {
+                cat(sprintf("%sError: %s%s\n", RED, conditionMessage(e), RESET), file = stderr())
+                quit(status = 1)
+            }
+        )
+        if (isTRUE(args$json_output)) {
+            cat(as.character(toJSON(result, auto_unbox = TRUE)), "\n", sep = "")
+        } else {
+            print_cron_state(result, args$cron)
+        }
+        return()
+    }
+
+    if (!is.null(args$cron_set)) {
+        tryCatch({
+            validate_resource_id(args$cron_set)
+            if (is.null(args$cron_schedule) || !nzchar(args$cron_schedule) ||
+                is.null(args$cron_command) || !nzchar(args$cron_command)) {
+                stop("--cron-set needs a non-empty schedule and command", call. = FALSE)
+            }
+            validate_max_unattended(args$max_unattended)
+        }, error = function(e) {
+            cat(sprintf("%sError: %s%s\n", RED, conditionMessage(e), RESET), file = stderr())
+            quit(status = 1)
+        })
+        keys <- resolve_cli_credentials(args)
+        result <- tryCatch(
+            service_cron_set(args$cron_set, args$cron_schedule, args$cron_command,
+                             max_unattended = args$max_unattended,
+                             public_key = keys$public_key, secret_key = keys$secret_key),
+            error = function(e) {
+                cat(sprintf("%sError: %s%s\n", RED, conditionMessage(e), RESET), file = stderr())
+                quit(status = 1)
+            }
+        )
+        if (isTRUE(args$json_output)) {
+            cat(as.character(toJSON(result, auto_unbox = TRUE)), "\n", sep = "")
+        } else {
+            cat(sprintf("%sCron updated%s\n", GREEN, RESET))
+            print_cron_state(result, args$cron_set)
+        }
+        return()
+    }
+
+    if (!is.null(args$cron_sync)) {
+        tryCatch({
+            validate_resource_id(args$cron_sync)
+            validate_max_unattended(args$max_unattended)
+        }, error = function(e) {
+            cat(sprintf("%sError: %s%s\n", RED, conditionMessage(e), RESET), file = stderr())
+            quit(status = 1)
+        })
+        keys <- resolve_cli_credentials(args)
+        result <- tryCatch(
+            service_cron_sync(args$cron_sync, max_unattended = args$max_unattended,
+                              public_key = keys$public_key, secret_key = keys$secret_key),
+            error = function(e) {
+                cat(sprintf("%sError: %s%s\n", RED, conditionMessage(e), RESET), file = stderr())
+                quit(status = 1)
+            }
+        )
+        if (isTRUE(args$json_output)) {
+            cat(as.character(toJSON(result, auto_unbox = TRUE)), "\n", sep = "")
+        } else {
+            cat(sprintf("%sCron updated%s\n", GREEN, RESET))
+            print_cron_state(result, args$cron_sync)
+        }
+        return()
+    }
+
+    if (!is.null(args$cron_clear)) {
+        tryCatch(validate_resource_id(args$cron_clear), error = function(e) {
+            cat(sprintf("%sError: %s%s\n", RED, conditionMessage(e), RESET), file = stderr())
+            quit(status = 1)
+        })
+        keys <- resolve_cli_credentials(args)
+        result <- tryCatch(
+            service_cron_clear(args$cron_clear, public_key = keys$public_key, secret_key = keys$secret_key),
+            error = function(e) {
+                cat(sprintf("%sError: %s%s\n", RED, conditionMessage(e), RESET), file = stderr())
+                quit(status = 1)
+            }
+        )
+        if (isTRUE(args$json_output)) {
+            cat(as.character(toJSON(result, auto_unbox = TRUE)), "\n", sep = "")
+        } else {
+            cat(sprintf("%sCron cleared for %s%s\n", GREEN, args$cron_clear, RESET))
         }
         return()
     }
@@ -3895,6 +4162,14 @@ parse_args <- function() {
         resize = NULL,
         fork = NULL,
         no_start = FALSE,
+        cron = NULL,
+        cron_set = NULL,
+        cron_schedule = NULL,
+        cron_command = NULL,
+        cron_sync = NULL,
+        cron_clear = NULL,
+        max_unattended = NULL,
+        fork_cron_count = 0L,
         delete = NULL,
         clone = NULL,
         clone_name = NULL,
@@ -4105,6 +4380,7 @@ parse_args <- function() {
                 quit(status = 1)
             }
             result$fork <- args[i + 1]
+            result$fork_cron_count <- result$fork_cron_count + 1L
             i <- i + 2
         } else if (startsWith(arg, "--fork=")) {
             fork_val <- substring(arg, 8)
@@ -4113,10 +4389,101 @@ parse_args <- function() {
                 quit(status = 1)
             }
             result$fork <- fork_val
+            result$fork_cron_count <- result$fork_cron_count + 1L
             i <- i + 1
         } else if (arg == "--no-start") {
             result$no_start <- TRUE
             i <- i + 1
+        } else if (arg == "--cron") {
+            if (i + 1 > length(args) || !nzchar(args[i + 1]) || startsWith(args[i + 1], "-")) {
+                cat(sprintf("%sError: --cron requires a service ID%s\n", RED, RESET), file = stderr())
+                quit(status = 1)
+            }
+            result$cron <- args[i + 1]
+            result$fork_cron_count <- result$fork_cron_count + 1L
+            i <- i + 2
+        } else if (startsWith(arg, "--cron=")) {
+            val <- substring(arg, 8)
+            if (!nzchar(val)) {
+                cat(sprintf("%sError: --cron requires a service ID%s\n", RED, RESET), file = stderr())
+                quit(status = 1)
+            }
+            result$cron <- val
+            result$fork_cron_count <- result$fork_cron_count + 1L
+            i <- i + 1
+        } else if (arg == "--cron-set") {
+            if (i + 3 > length(args) || !nzchar(args[i + 1]) || startsWith(args[i + 1], "-")) {
+                cat(sprintf("%sError: --cron-set requires ID, SCHEDULE, and COMMAND%s\n", RED, RESET), file = stderr())
+                quit(status = 1)
+            }
+            result$cron_set <- args[i + 1]
+            result$cron_schedule <- args[i + 2]
+            result$cron_command <- args[i + 3]
+            result$fork_cron_count <- result$fork_cron_count + 1L
+            i <- i + 4
+        } else if (startsWith(arg, "--cron-set=")) {
+            val <- substring(arg, 12)
+            if (!nzchar(val) || i + 2 > length(args)) {
+                cat(sprintf("%sError: --cron-set requires ID, SCHEDULE, and COMMAND%s\n", RED, RESET), file = stderr())
+                quit(status = 1)
+            }
+            result$cron_set <- val
+            result$cron_schedule <- args[i + 1]
+            result$cron_command <- args[i + 2]
+            result$fork_cron_count <- result$fork_cron_count + 1L
+            i <- i + 3
+        } else if (arg == "--cron-sync") {
+            if (i + 1 > length(args) || !nzchar(args[i + 1]) || startsWith(args[i + 1], "-")) {
+                cat(sprintf("%sError: --cron-sync requires a service ID%s\n", RED, RESET), file = stderr())
+                quit(status = 1)
+            }
+            result$cron_sync <- args[i + 1]
+            result$fork_cron_count <- result$fork_cron_count + 1L
+            i <- i + 2
+        } else if (startsWith(arg, "--cron-sync=")) {
+            val <- substring(arg, 13)
+            if (!nzchar(val)) {
+                cat(sprintf("%sError: --cron-sync requires a service ID%s\n", RED, RESET), file = stderr())
+                quit(status = 1)
+            }
+            result$cron_sync <- val
+            result$fork_cron_count <- result$fork_cron_count + 1L
+            i <- i + 1
+        } else if (arg == "--cron-clear") {
+            if (i + 1 > length(args) || !nzchar(args[i + 1]) || startsWith(args[i + 1], "-")) {
+                cat(sprintf("%sError: --cron-clear requires a service ID%s\n", RED, RESET), file = stderr())
+                quit(status = 1)
+            }
+            result$cron_clear <- args[i + 1]
+            result$fork_cron_count <- result$fork_cron_count + 1L
+            i <- i + 2
+        } else if (startsWith(arg, "--cron-clear=")) {
+            val <- substring(arg, 14)
+            if (!nzchar(val)) {
+                cat(sprintf("%sError: --cron-clear requires a service ID%s\n", RED, RESET), file = stderr())
+                quit(status = 1)
+            }
+            result$cron_clear <- val
+            result$fork_cron_count <- result$fork_cron_count + 1L
+            i <- i + 1
+        } else if (arg == "--max-unattended" || startsWith(arg, "--max-unattended=")) {
+            if (arg == "--max-unattended") {
+                if (i + 1 > length(args)) {
+                    cat(sprintf("%sError: --max-unattended requires an integer between 1 and 100%s\n", RED, RESET), file = stderr())
+                    quit(status = 1)
+                }
+                raw_mu <- args[i + 1]
+                i <- i + 2
+            } else {
+                raw_mu <- substring(arg, 18)
+                i <- i + 1
+            }
+            mu_val <- if (grepl("^[0-9]+$", raw_mu)) suppressWarnings(as.integer(raw_mu)) else NA_integer_
+            if (is.na(mu_val) || mu_val < 1L || mu_val > 100L) {
+                cat(sprintf("%sError: --max-unattended must be an integer between 1 and 100 (got '%s')%s\n", RED, raw_mu, RESET), file = stderr())
+                quit(status = 1)
+            }
+            result$max_unattended <- mu_val
         } else if (startsWith(arg, "--name=")) {
             result$name <- substring(arg, 8)
             i <- i + 1
@@ -4351,7 +4718,12 @@ parse_args <- function() {
             cat("  --list              List services\n", file = stderr())
             cat("  --fork ID           Fork service into a new service\n", file = stderr())
             cat("  --no-start          Create fork without starting it (with --fork)\n", file = stderr())
-            cat("  --json              Output raw JSON (with --fork)\n", file = stderr())
+            cat("  --cron ID           Show service cron schedule and entries\n", file = stderr())
+            cat("  --cron-set ID \"SCHEDULE\" \"COMMAND\"  Replace cron entries\n", file = stderr())
+            cat("  --cron-sync ID      Sync cron entries from /etc/crontabs/root\n", file = stderr())
+            cat("  --cron-clear ID     Remove all service cron entries\n", file = stderr())
+            cat("  --max-unattended N  Max unattended runs 1-100 (--cron-set/--cron-sync)\n", file = stderr())
+            cat("  --json              Output raw JSON (with --fork/--cron*)\n", file = stderr())
             cat("  --info ID           Get service details\n", file = stderr())
             cat("  --logs ID           Get all service logs\n", file = stderr())
             cat("  --tail ID           Get last 9000 lines of service logs\n", file = stderr())
@@ -4421,7 +4793,12 @@ main <- function() {
         cat("  --list              List services\n", file = stderr())
         cat("  --fork ID           Fork service into a new service\n", file = stderr())
         cat("  --no-start          Create fork without starting it (with --fork)\n", file = stderr())
-        cat("  --json              Output raw JSON (with --fork)\n", file = stderr())
+        cat("  --cron ID           Show service cron schedule and entries\n", file = stderr())
+        cat("  --cron-set ID \"SCHEDULE\" \"COMMAND\"  Replace cron entries\n", file = stderr())
+        cat("  --cron-sync ID      Sync cron entries from /etc/crontabs/root\n", file = stderr())
+        cat("  --cron-clear ID     Remove all service cron entries\n", file = stderr())
+        cat("  --max-unattended N  Max unattended runs 1-100 (--cron-set/--cron-sync)\n", file = stderr())
+        cat("  --json              Output raw JSON (with --fork/--cron*)\n", file = stderr())
         cat("  --info ID           Get service details\n", file = stderr())
         cat("  --logs ID           Get all service logs\n", file = stderr())
         cat("  --tail ID           Get last 9000 lines of service logs\n", file = stderr())

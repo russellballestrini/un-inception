@@ -198,6 +198,13 @@ type Args = {
     mutable ServiceResize: string option
     mutable ServiceFork: string option
     mutable ServiceNoStart: bool
+    mutable ServiceCron: string option
+    mutable ServiceCronSet: string option
+    mutable ServiceCronSchedule: string option
+    mutable ServiceCronCommand: string option
+    mutable ServiceCronSync: string option
+    mutable ServiceCronClear: string option
+    mutable ServiceMaxUnattended: string option
     mutable ServiceJson: bool
     mutable ServiceRedeploy: string option
     mutable ServiceSetUnfreezeOnDemand: string option
@@ -1026,6 +1033,61 @@ let serviceFork
     let sid = validatePathId serviceId
     let payload = buildServiceForkPayload name ports vcpu networkMode start
     apiRequest (sprintf "/services/%s/fork" sid) "POST" (Some payload) publicKey secretKey
+
+let validateMaxUnattended (maxUnattended: int option) : int option =
+    match maxUnattended with
+    | None -> None
+    | Some v ->
+        if v < 1 || v > 100 then
+            invalidArg "maxUnattended" "max_unattended must be an integer between 1 and 100"
+        Some v
+
+let buildServiceCronSetPayload (schedule: string) (command: string) (maxUnattended: int option) : (string * obj) list =
+    if String.IsNullOrWhiteSpace(schedule) || String.IsNullOrWhiteSpace(command) then
+        invalidArg "schedule" "Schedule and command are required"
+    let validatedMax = validateMaxUnattended maxUnattended
+    let entry : (string * obj) list = [("schedule", box schedule); ("command", box command)]
+    let mutable payload : (string * obj) list = [("entries", box [| box entry |])]
+    match validatedMax with
+    | Some v -> payload <- payload @ [("max_unattended", box v)]
+    | None -> ()
+    payload
+
+let buildServiceCronSyncPayload (maxUnattended: int option) : (string * obj) list =
+    let validatedMax = validateMaxUnattended maxUnattended
+    let mutable payload : (string * obj) list = [("sync_crontab", box true)]
+    match validatedMax with
+    | Some v -> payload <- payload @ [("max_unattended", box v)]
+    | None -> ()
+    payload
+
+let serviceCronGet (serviceId: string) (publicKey: string) (secretKey: string) =
+    let sid = validatePathId serviceId
+    apiRequest (sprintf "/services/%s/cron" sid) "GET" None publicKey secretKey
+
+let serviceCronSet
+    (serviceId: string)
+    (schedule: string)
+    (command: string)
+    (maxUnattended: int option)
+    (publicKey: string)
+    (secretKey: string) =
+    let sid = validatePathId serviceId
+    let payload = buildServiceCronSetPayload schedule command maxUnattended
+    apiRequest (sprintf "/services/%s/cron" sid) "PUT" (Some payload) publicKey secretKey
+
+let serviceCronSync
+    (serviceId: string)
+    (maxUnattended: int option)
+    (publicKey: string)
+    (secretKey: string) =
+    let sid = validatePathId serviceId
+    let payload = buildServiceCronSyncPayload maxUnattended
+    apiRequest (sprintf "/services/%s/cron" sid) "PUT" (Some payload) publicKey secretKey
+
+let serviceCronClear (serviceId: string) (publicKey: string) (secretKey: string) =
+    let sid = validatePathId serviceId
+    apiRequest (sprintf "/services/%s/cron" sid) "DELETE" None publicKey secretKey
 
 let cmdServiceEnv (args: Args) (publicKey: string) (secretKey: string) =
     match args.EnvAction with
@@ -2337,6 +2399,75 @@ let private cmdServiceFork (args: Args) =
         match firstOf result ["status"] with | Some s -> printfn "Status: %s" s | None -> ()
         match firstOf result ["url"] with | Some u -> printfn "URL: %s" u | None -> ()
 
+let private printServiceCronSummary (heading: string) (result: Map<string, obj>) =
+    printfn "%s%s%s" green heading reset
+    match firstOf result ["service_id"; "id"] with | Some sid -> printfn "Service ID: %s" sid | None -> ()
+    match firstOf result ["next_run"] with | Some nr -> printfn "Next run: %s" nr | None -> ()
+    match firstOf result ["unattended_runs"] with | Some ur -> printfn "Unattended runs: %s" ur | None -> ()
+    match firstOf result ["max_unattended"] with | Some mu -> printfn "Max unattended: %s" mu | None -> ()
+    match firstOf result ["paused"] with | Some p -> printfn "Paused: %s" p | None -> ()
+    match firstOf result ["status"] with | Some s -> printfn "Status: %s" s | None -> ()
+    match firstOf result ["message"] with | Some m -> printfn "Message: %s" m | None -> ()
+
+let private cmdServiceCron (args: Args) (parsedMaxUnattended: int option) =
+    let targetId =
+        match args.ServiceCron, args.ServiceCronSet, args.ServiceCronSync, args.ServiceCronClear with
+        | Some id, _, _, _ -> id
+        | _, Some id, _, _ -> id
+        | _, _, Some id, _ -> id
+        | _, _, _, Some id -> id
+        | _ -> ""
+    let sid =
+        try validatePathId targetId
+        with ex ->
+            eprintfn "%sError: %s%s" red ex.Message reset
+            exit 1
+    let setPayload =
+        if args.ServiceCronSet.IsSome then
+            try
+                Some (buildServiceCronSetPayload (defaultArg args.ServiceCronSchedule "") (defaultArg args.ServiceCronCommand "") parsedMaxUnattended)
+            with ex ->
+                eprintfn "%sError: %s%s" red ex.Message reset
+                exit 1
+        else None
+    let syncPayload =
+        if args.ServiceCronSync.IsSome then
+            try
+                Some (buildServiceCronSyncPayload parsedMaxUnattended)
+            with ex ->
+                eprintfn "%sError: %s%s" red ex.Message reset
+                exit 1
+        else None
+    let (publicKey, secretKey) = getApiKeys args.ApiKey args.AccountIndex
+    if args.ServiceCron.IsSome then
+        if args.ServiceJson then
+            let raw = apiRequestRaw (sprintf "/services/%s/cron" sid) "GET" None publicKey secretKey
+            printfn "%s" raw
+        else
+            let result = serviceCronGet sid publicKey secretKey
+            printServiceCronSummary "Service cron" result
+    elif args.ServiceCronSet.IsSome then
+        if args.ServiceJson then
+            let raw = apiRequestRaw (sprintf "/services/%s/cron" sid) "PUT" setPayload publicKey secretKey
+            printfn "%s" raw
+        else
+            let result = serviceCronSet sid (defaultArg args.ServiceCronSchedule "") (defaultArg args.ServiceCronCommand "") parsedMaxUnattended publicKey secretKey
+            printServiceCronSummary "Service cron updated" result
+    elif args.ServiceCronSync.IsSome then
+        if args.ServiceJson then
+            let raw = apiRequestRaw (sprintf "/services/%s/cron" sid) "PUT" syncPayload publicKey secretKey
+            printfn "%s" raw
+        else
+            let result = serviceCronSync sid parsedMaxUnattended publicKey secretKey
+            printServiceCronSummary "Service cron synced" result
+    else
+        if args.ServiceJson then
+            let raw = apiRequestRaw (sprintf "/services/%s/cron" sid) "DELETE" None publicKey secretKey
+            printfn "%s" raw
+        else
+            let result = serviceCronClear sid publicKey secretKey
+            printServiceCronSummary "Service cron cleared" result
+
 let private cmdServiceActions (args: Args) =
     let (publicKey, secretKey) = getApiKeys args.ApiKey args.AccountIndex
 
@@ -2590,10 +2721,35 @@ let private cmdServiceActions (args: Args) =
         exit 1
 
 let cmdService (args: Args) =
+    let forkCronCount =
+        (if args.ServiceFork.IsSome then 1 else 0)
+        + (if args.ServiceCron.IsSome then 1 else 0)
+        + (if args.ServiceCronSet.IsSome then 1 else 0)
+        + (if args.ServiceCronSync.IsSome then 1 else 0)
+        + (if args.ServiceCronClear.IsSome then 1 else 0)
+    if forkCronCount > 1 then
+        eprintfn "%sError: --fork, --cron, --cron-set, --cron-sync, and --cron-clear are mutually exclusive%s" red reset
+        exit 1
+    let parsedMaxUnattended =
+        match args.ServiceMaxUnattended with
+        | None -> None
+        | Some rawMax ->
+            if args.ServiceCronSet.IsNone && args.ServiceCronSync.IsNone then
+                eprintfn "%sError: --max-unattended applies only to --cron-set or --cron-sync%s" red reset
+                exit 1
+            let trimmed = rawMax.Trim()
+            let mutable parsed = 0
+            if not (Int32.TryParse(trimmed, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, &parsed))
+               || parsed < 1 || parsed > 100 then
+                eprintfn "%sError: --max-unattended must be an integer between 1 and 100%s" red reset
+                exit 1
+            Some parsed
     if args.ServiceNoStart && args.ServiceFork.IsNone then
         eprintfn "%sError: --no-start applies to --fork%s" red reset
         exit 1
-    if args.ServiceFork.IsSome then
+    if args.ServiceCron.IsSome || args.ServiceCronSet.IsSome || args.ServiceCronSync.IsSome || args.ServiceCronClear.IsSome then
+        cmdServiceCron args parsedMaxUnattended
+    elif args.ServiceFork.IsSome then
         cmdServiceFork args
     else
         cmdServiceActions args
@@ -2661,6 +2817,13 @@ let parseArgs (argv: string[]) =
         ServiceResize = None
         ServiceFork = None
         ServiceNoStart = false
+        ServiceCron = None
+        ServiceCronSet = None
+        ServiceCronSchedule = None
+        ServiceCronCommand = None
+        ServiceCronSync = None
+        ServiceCronClear = None
+        ServiceMaxUnattended = None
         ServiceJson = false
         ServiceRedeploy = None
         ServiceSetUnfreezeOnDemand = None
@@ -2903,6 +3066,62 @@ let parseArgs (argv: string[]) =
                 exit 1
             args.ServiceFork <- Some forkVal
         | "--no-start" -> args.ServiceNoStart <- true
+        | "--cron" ->
+            if i.Value + 1 >= argv.Length || String.IsNullOrEmpty(argv.[i.Value + 1]) || argv.[i.Value + 1].StartsWith("-") then
+                eprintfn "%sError: --cron requires a service ID%s" red reset
+                exit 1
+            i.Value <- i.Value + 1
+            args.ServiceCron <- Some argv.[i.Value]
+        | arg when arg.StartsWith("--cron=") ->
+            let cronVal = arg.Substring("--cron=".Length)
+            if String.IsNullOrEmpty(cronVal) then
+                eprintfn "%sError: --cron requires a service ID%s" red reset
+                exit 1
+            args.ServiceCron <- Some cronVal
+        | "--cron-set" ->
+            if i.Value + 3 >= argv.Length || String.IsNullOrEmpty(argv.[i.Value + 1]) || argv.[i.Value + 1].StartsWith("-") then
+                eprintfn "%sError: --cron-set requires ID, SCHEDULE, and COMMAND%s" red reset
+                exit 1
+            args.ServiceCronSet <- Some argv.[i.Value + 1]
+            args.ServiceCronSchedule <- Some argv.[i.Value + 2]
+            args.ServiceCronCommand <- Some argv.[i.Value + 3]
+            i.Value <- i.Value + 3
+        | "--cron-sync" ->
+            if i.Value + 1 >= argv.Length || String.IsNullOrEmpty(argv.[i.Value + 1]) || argv.[i.Value + 1].StartsWith("-") then
+                eprintfn "%sError: --cron-sync requires a service ID%s" red reset
+                exit 1
+            i.Value <- i.Value + 1
+            args.ServiceCronSync <- Some argv.[i.Value]
+        | arg when arg.StartsWith("--cron-sync=") ->
+            let syncVal = arg.Substring("--cron-sync=".Length)
+            if String.IsNullOrEmpty(syncVal) then
+                eprintfn "%sError: --cron-sync requires a service ID%s" red reset
+                exit 1
+            args.ServiceCronSync <- Some syncVal
+        | "--cron-clear" ->
+            if i.Value + 1 >= argv.Length || String.IsNullOrEmpty(argv.[i.Value + 1]) || argv.[i.Value + 1].StartsWith("-") then
+                eprintfn "%sError: --cron-clear requires a service ID%s" red reset
+                exit 1
+            i.Value <- i.Value + 1
+            args.ServiceCronClear <- Some argv.[i.Value]
+        | arg when arg.StartsWith("--cron-clear=") ->
+            let clearVal = arg.Substring("--cron-clear=".Length)
+            if String.IsNullOrEmpty(clearVal) then
+                eprintfn "%sError: --cron-clear requires a service ID%s" red reset
+                exit 1
+            args.ServiceCronClear <- Some clearVal
+        | "--max-unattended" ->
+            if i.Value + 1 >= argv.Length || String.IsNullOrEmpty(argv.[i.Value + 1]) then
+                eprintfn "%sError: --max-unattended requires an integer between 1 and 100%s" red reset
+                exit 1
+            i.Value <- i.Value + 1
+            args.ServiceMaxUnattended <- Some argv.[i.Value]
+        | arg when arg.StartsWith("--max-unattended=") ->
+            let muVal = arg.Substring("--max-unattended=".Length)
+            if String.IsNullOrEmpty(muVal) then
+                eprintfn "%sError: --max-unattended requires an integer between 1 and 100%s" red reset
+                exit 1
+            args.ServiceMaxUnattended <- Some muVal
         | arg when arg.StartsWith("--name=") ->
             let value = arg.Substring("--name=".Length)
             match args.Command with
@@ -3094,7 +3313,12 @@ let printHelp () =
     printfn "  --resize ID       Resize service (requires --vcpu N)"
     printfn "  --fork ID         Fork service into a new service"
     printfn "  --no-start        Create fork without starting it (with --fork)"
-    printfn "  --json            Output raw JSON (with --fork)"
+    printfn "  --cron ID         Get service cron configuration and recent runs"
+    printfn "  --cron-set ID SCHEDULE COMMAND  Set service cron entry"
+    printfn "  --cron-sync ID    Sync cron entries from /etc/crontabs/root"
+    printfn "  --cron-clear ID   Clear all cron entries for service"
+    printfn "  --max-unattended N  Max unattended cron runs 1-100 (with --cron-set/--cron-sync)"
+    printfn "  --json            Output raw JSON (with --fork/--cron*)"
     printfn "  --add-domain ID   Add custom domains (requires --domains)"
     printfn "  --remove-domain ID  Remove custom domains (requires --domains)"
     printfn "  --set-domains ID  Replace all custom domains (requires --domains)"

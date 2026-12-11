@@ -1719,9 +1719,22 @@ module Un
       with_max_unattended({ 'entries' => entries }, max_unattended)
     end
 
-    # Add "max_unattended" to a cron body when given (>= 0)
+    # Add "max_unattended" to a cron body when given (integer 1..100)
     def with_max_unattended(body, max_unattended)
-      body['max_unattended'] = max_unattended.to_i if !max_unattended.nil? && max_unattended.to_i >= 0
+      unless max_unattended.nil?
+        val = if max_unattended.is_a?(Integer)
+                max_unattended
+              elsif max_unattended.is_a?(String) && max_unattended.match?(/\A\d+\z/)
+                Integer(max_unattended, 10)
+              else
+                raise ArgumentError, "max_unattended must be an integer between 1 and 100 (got #{max_unattended.inspect})"
+              end
+        unless val.between?(1, 100)
+          raise ArgumentError, "max_unattended must be an integer between 1 and 100 (got #{max_unattended.inspect})"
+        end
+
+        body['max_unattended'] = val
+      end
       body
     end
 
@@ -3560,8 +3573,54 @@ module Un
         hot: false,
         fork: nil,
         no_start: false,
+        cron: nil,
+        cron_set: nil,
+        cron_schedule: nil,
+        cron_command: nil,
+        cron_sync: nil,
+        cron_clear: nil,
+        max_unattended: nil,
         json: false
       }
+
+      # Pre-extract 3-arg --cron-set ID SCHEDULE COMMAND before OptionParser
+      rest = []
+      i = 0
+      while i < ARGV.length
+        arg = ARGV[i]
+        if arg == '--cron-set'
+          if i + 3 >= ARGV.length || ARGV[i + 1].to_s.empty? || ARGV[i + 1].start_with?('-')
+            $stderr.puts 'Error: --cron-set requires ID, SCHEDULE, and COMMAND'
+            exit(EXIT_INVALID_ARGS)
+          end
+          unless service_opts[:cron_set].nil?
+            $stderr.puts 'Error: use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear'
+            exit(EXIT_INVALID_ARGS)
+          end
+          service_opts[:cron_set] = ARGV[i + 1]
+          service_opts[:cron_schedule] = ARGV[i + 2]
+          service_opts[:cron_command] = ARGV[i + 3]
+          i += 4
+        elsif arg.start_with?('--cron-set=')
+          val = arg.delete_prefix('--cron-set=')
+          if val.empty? || i + 2 >= ARGV.length
+            $stderr.puts 'Error: --cron-set requires ID, SCHEDULE, and COMMAND'
+            exit(EXIT_INVALID_ARGS)
+          end
+          unless service_opts[:cron_set].nil?
+            $stderr.puts 'Error: use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear'
+            exit(EXIT_INVALID_ARGS)
+          end
+          service_opts[:cron_set] = val
+          service_opts[:cron_schedule] = ARGV[i + 1]
+          service_opts[:cron_command] = ARGV[i + 2]
+          i += 3
+        else
+          rest << arg
+          i += 1
+        end
+      end
+      ARGV.replace(rest)
 
       parser = parse_global_options(options) do
         cli_service_help
@@ -3672,6 +3731,18 @@ module Un
       parser.on('--no-start', 'Create forked service without starting it') do
         service_opts[:no_start] = true
       end
+      parser.on('--cron ID', 'Show cron schedule and entries') do |v|
+        service_opts[:cron] = v
+      end
+      parser.on('--cron-sync ID', 'Sync cron entries from /etc/crontabs/root') do |v|
+        service_opts[:cron_sync] = v
+      end
+      parser.on('--cron-clear ID', 'Remove all cron entries') do |v|
+        service_opts[:cron_clear] = v
+      end
+      parser.on('--max-unattended N', 'Max unattended runs 1-100 (--cron-set/--cron-sync)') do |v|
+        service_opts[:max_unattended] = v
+      end
       parser.on('--json', 'Output raw JSON') do
         service_opts[:json] = true
       end
@@ -3679,13 +3750,37 @@ module Un
       begin
         parser.parse!(ARGV)
       rescue OptionParser::MissingArgument => e
-        if e.args.include?('--fork')
-          $stderr.puts 'Error: --fork requires a service ID'
+        %w[--fork --cron --cron-sync --cron-clear].each do |flag|
+          if e.args.include?(flag)
+            $stderr.puts "Error: #{flag} requires a service ID"
+            exit(EXIT_INVALID_ARGS)
+          end
+        end
+        if e.args.include?('--max-unattended')
+          $stderr.puts 'Error: --max-unattended requires an integer between 1 and 100'
           exit(EXIT_INVALID_ARGS)
         end
         raise
       end
 
+      unless service_opts[:max_unattended].nil?
+        raw_mu = service_opts[:max_unattended].to_s
+        unless raw_mu.match?(/\A\d+\z/) && raw_mu.to_i.between?(1, 100)
+          $stderr.puts "Error: --max-unattended must be an integer between 1 and 100 (got '#{raw_mu}')"
+          exit(EXIT_INVALID_ARGS)
+        end
+        service_opts[:max_unattended] = Integer(raw_mu, 10)
+      end
+
+      fork_cron_count = %i[fork cron cron_set cron_sync cron_clear].count { |k| !service_opts[k].nil? }
+      if fork_cron_count > 1
+        $stderr.puts 'Error: use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear'
+        exit(EXIT_INVALID_ARGS)
+      end
+      if !service_opts[:max_unattended].nil? && service_opts[:cron_set].nil? && service_opts[:cron_sync].nil?
+        $stderr.puts 'Error: --max-unattended applies to --cron-set or --cron-sync'
+        exit(EXIT_INVALID_ARGS)
+      end
       if service_opts[:no_start] && !service_opts[:fork]
         $stderr.puts 'Error: --no-start applies to --fork'
         exit(EXIT_INVALID_ARGS)
@@ -3939,6 +4034,58 @@ module Un
           puts "URL: #{result['url']}" if result['url']
           puts "Status: #{result['status']}" if result['status']
         end
+      elsif service_opts[:cron]
+        service_id = service_opts[:cron]
+        if service_id.empty? || service_id.start_with?('-')
+          $stderr.puts 'Error: --cron requires a service ID'
+          exit(EXIT_INVALID_ARGS)
+        end
+        result = service_cron_get(service_id, **creds)
+        if service_opts[:json]
+          puts JSON.generate(result)
+        else
+          cli_print_cron_state(result, service_id)
+        end
+      elsif service_opts[:cron_set]
+        service_id = service_opts[:cron_set]
+        sched = service_opts[:cron_schedule].to_s
+        cmd = service_opts[:cron_command].to_s
+        if sched.empty? || cmd.empty?
+          $stderr.puts 'Error: --cron-set needs a non-empty schedule and command'
+          exit(EXIT_INVALID_ARGS)
+        end
+        result = service_cron_set(service_id, sched, cmd, service_opts[:max_unattended], **creds)
+        if service_opts[:json]
+          puts JSON.generate(result)
+        else
+          puts 'Cron updated'
+          cli_print_cron_state(result, service_id)
+        end
+      elsif service_opts[:cron_sync]
+        service_id = service_opts[:cron_sync]
+        if service_id.empty? || service_id.start_with?('-')
+          $stderr.puts 'Error: --cron-sync requires a service ID'
+          exit(EXIT_INVALID_ARGS)
+        end
+        result = service_cron_sync(service_id, service_opts[:max_unattended], **creds)
+        if service_opts[:json]
+          puts JSON.generate(result)
+        else
+          puts 'Cron updated'
+          cli_print_cron_state(result, service_id)
+        end
+      elsif service_opts[:cron_clear]
+        service_id = service_opts[:cron_clear]
+        if service_id.empty? || service_id.start_with?('-')
+          $stderr.puts 'Error: --cron-clear requires a service ID'
+          exit(EXIT_INVALID_ARGS)
+        end
+        result = service_cron_clear(service_id, **creds)
+        if service_opts[:json]
+          puts JSON.generate(result)
+        else
+          puts "Cron cleared for #{service_id}"
+        end
       elsif service_opts[:name]
         # Create new service
         bootstrap = service_opts[:bootstrap]
@@ -4040,6 +4187,43 @@ module Un
       puts "Locked: #{service['locked']}" if service.key?('locked')
     end
 
+    # Print service cron state
+    def cli_print_cron_state(result, service_id)
+      c = result.is_a?(Hash) && result['cron'].is_a?(Hash) ? result['cron'] : (result.is_a?(Hash) ? result : {})
+      puts "Cron for #{service_id}"
+      if c.key?('paused')
+        paused = c['paused'] ? true : false
+        why = c['pause_reason'] || c['paused_reason']
+        if paused && why && !why.to_s.empty?
+          puts "  Paused: yes (#{why})"
+        else
+          puts "  Paused: #{paused ? 'yes' : 'no'}"
+        end
+      end
+      if c.key?('unattended_runs') || c.key?('max_unattended')
+        runs = c.key?('unattended_runs') && !c['unattended_runs'].nil? ? c['unattended_runs'] : 0
+        max = c.key?('max_unattended') && !c['max_unattended'].nil? ? c['max_unattended'] : 'N/A'
+        puts "  Unattended runs: #{runs}/#{max}"
+      end
+      nxt = c['next_run_at'] || c['next_run']
+      puts "  Next run: #{nxt && !nxt.to_s.empty? ? nxt : 'N/A'}"
+      entries = c['entries']
+      if entries.is_a?(Array) && !entries.empty?
+        puts '  Entries:'
+        entries.each do |e|
+          next unless e.is_a?(Hash)
+
+          sched = e['schedule'] || '?'
+          cmd = e['command'] || ''
+          enext = e['next_run_at']
+          suffix = enext && !enext.to_s.empty? ? "   (next #{enext})" : ''
+          puts format('    %-16s %s%s', sched, cmd, suffix)
+        end
+      else
+        puts '  Entries: none'
+      end
+    end
+
     # Service help
     def cli_service_help
       puts <<~HELP
@@ -4085,6 +4269,11 @@ module Un
           --hot                  Live snapshot (no freeze)
           --fork ID              Fork service (optional: --name, --ports, --vcpu, -n, --no-start, --json)
           --no-start             Create forked service without starting it
+          --cron ID              Show cron schedule and entries
+          --cron-set ID "SCHEDULE" "COMMAND"  Replace entries with one schedule + command
+          --cron-sync ID         Sync cron entries from /etc/crontabs/root
+          --cron-clear ID        Remove all cron entries
+          --max-unattended N     Max unattended runs 1-100 (--cron-set/--cron-sync)
           --json                 Output raw JSON response
 
         Env Subcommands:

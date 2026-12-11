@@ -1833,6 +1833,197 @@ int cmd_service_fork(const string& service_id, const string& name, const string&
     return 0;
 }
 
+static bool validate_max_unattended_cpp(int max_unattended, string& err_out) {
+    if (max_unattended >= 0 && (max_unattended < 1 || max_unattended > 100)) {
+        err_out = "max_unattended must be between 1 and 100";
+        return false;
+    }
+    return true;
+}
+
+static string build_cron_set_body(const string& schedule, const string& command, int max_unattended) {
+    ostringstream json;
+    json << "{\"entries\":[{\"schedule\":\"" << escape_json(schedule)
+         << "\",\"command\":\"" << escape_json(command) << "\"}]";
+    if (max_unattended >= 1) json << ",\"max_unattended\":" << max_unattended;
+    json << "}";
+    return json.str();
+}
+
+static string build_cron_sync_body(int max_unattended) {
+    ostringstream json;
+    json << "{\"sync_crontab\":true";
+    if (max_unattended >= 1) json << ",\"max_unattended\":" << max_unattended;
+    json << "}";
+    return json.str();
+}
+
+string service_cron_get(const string& service_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
+    string path = "/services/" + service_id + "/cron";
+    string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
+    string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
+    return exec_curl(cmd);
+}
+
+string service_cron_set(const string& service_id, const string& schedule, const string& command,
+                        int max_unattended, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
+    if (schedule.empty() || command.empty()) return invalid_arg_json("schedule and command are required");
+    string err;
+    if (!validate_max_unattended_cpp(max_unattended, err)) return invalid_arg_json(err);
+    string body = build_cron_set_body(schedule, command, max_unattended);
+    string path = "/services/" + service_id + "/cron";
+    string auth_headers = build_auth_headers("PUT", path, body, public_key, secret_key);
+    string cmd = "curl -s -X PUT " + shell_quote(API_BASE + path) + " "
+                 "-H 'Content-Type: application/json' "
+                 + auth_headers + " --data-binary " + body_arg(body);
+    return exec_curl(cmd);
+}
+
+string service_cron_sync(const string& service_id, int max_unattended,
+                         const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
+    string err;
+    if (!validate_max_unattended_cpp(max_unattended, err)) return invalid_arg_json(err);
+    string body = build_cron_sync_body(max_unattended);
+    string path = "/services/" + service_id + "/cron";
+    string auth_headers = build_auth_headers("PUT", path, body, public_key, secret_key);
+    string cmd = "curl -s -X PUT " + shell_quote(API_BASE + path) + " "
+                 "-H 'Content-Type: application/json' "
+                 + auth_headers + " --data-binary " + body_arg(body);
+    return exec_curl(cmd);
+}
+
+string service_cron_clear(const string& service_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
+    string path = "/services/" + service_id + "/cron";
+    string auth_headers = build_auth_headers("DELETE", path, "", public_key, secret_key);
+    string cmd = "curl -s -X DELETE " + shell_quote(API_BASE + path) + " " + auth_headers;
+    return exec_curl(cmd);
+}
+
+static void print_cron_state_cpp(const string& body, const string& service_id, bool updated) {
+    if (updated) cout << GREEN << "Cron updated" << RESET << endl;
+    cout << "Cron for " << service_id << endl;
+    if (body.find("\"paused\":true") != string::npos || body.find("\"paused\": true") != string::npos) {
+        string why = json_scan_string(body, "pause_reason");
+        if (why.empty()) why = json_scan_string(body, "paused_reason");
+        cout << "  Paused: yes";
+        if (!why.empty()) cout << " (" << why << ")";
+        cout << endl;
+    } else if (body.find("\"paused\":false") != string::npos || body.find("\"paused\": false") != string::npos) {
+        cout << "  Paused: no" << endl;
+    }
+    long long runs = json_scan_number(body, "unattended_runs");
+    long long max_u = json_scan_number(body, "max_unattended");
+    if (body.find("\"unattended_runs\"") != string::npos || body.find("\"max_unattended\"") != string::npos) {
+        cout << "  Unattended runs: " << (runs >= 0 ? to_string(runs) : "0")
+             << "/" << (max_u >= 0 ? to_string(max_u) : "N/A") << endl;
+    }
+    string next_run = json_scan_string(body, "next_run_at");
+    if (next_run.empty()) next_run = json_scan_string(body, "next_run");
+    cout << "  Next run: " << (next_run.empty() ? "N/A" : next_run) << endl;
+    vector<string> entries = json_scan_object_array(body, "entries");
+    if (entries.empty()) {
+        cout << "  Entries: none" << endl;
+    } else {
+        cout << "  Entries:" << endl;
+        for (const auto& e : entries) {
+            string sched, cmd_s, enext;
+            json_object_string(e, "schedule", sched);
+            json_object_string(e, "command", cmd_s);
+            json_object_string(e, "next_run_at", enext);
+            cout << "    " << (sched.empty() ? "?" : sched) << "  " << cmd_s;
+            if (!enext.empty()) cout << "   (next " << enext << ")";
+            cout << endl;
+        }
+    }
+    vector<string> recent = json_scan_object_array(body, "recent_runs");
+    if (recent.empty()) recent = json_scan_object_array(body, "runs");
+    if (!recent.empty()) {
+        cout << "  Recent runs:" << endl;
+        for (const auto& e : recent) {
+            string at, st, cmd_s;
+            if (!json_object_string(e, "started_at", at)) {
+                if (!json_object_string(e, "ran_at", at)) json_object_string(e, "at", at);
+            }
+            json_object_string(e, "status", st);
+            json_object_string(e, "command", cmd_s);
+            long long ex = json_scan_number(e, "exit_code");
+            long long dur = json_scan_number(e, "duration_ms");
+            if (dur < 0) dur = json_scan_number(e, "ms");
+            cout << "    " << (at.empty() ? "?" : at);
+            if (!st.empty()) cout << "  " << st;
+            if (e.find("\"exit_code\"") != string::npos) cout << "  exit " << ex;
+            if (dur >= 0 && (e.find("\"duration_ms\"") != string::npos || e.find("\"ms\"") != string::npos)) {
+                cout << "  " << dur << "ms";
+            }
+            if (!cmd_s.empty()) cout << "  " << cmd_s;
+            cout << endl;
+        }
+    }
+}
+
+int cmd_service_cron_get(const string& service_id, bool json_out,
+                         const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) {
+        cerr << RED << "Error: invalid service_id: " << service_id << RESET << endl;
+        return 1;
+    }
+    string path = "/services/" + service_id + "/cron";
+    string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
+    string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
+    auto res = exec_curl_with_status(cmd);
+    if (res.second < 200 || res.second >= 300) {
+        cerr << RED << "Error: HTTP " << res.second << ": " << res.first << RESET << endl;
+        return 1;
+    }
+    if (json_out) cout << res.first << endl;
+    else print_cron_state_cpp(res.first, service_id, false);
+    return 0;
+}
+
+int cmd_service_cron_put(const string& service_id, const string& body, bool json_out,
+                         const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) {
+        cerr << RED << "Error: invalid service_id: " << service_id << RESET << endl;
+        return 1;
+    }
+    string path = "/services/" + service_id + "/cron";
+    string auth_headers = build_auth_headers("PUT", path, body, public_key, secret_key);
+    string cmd = "curl -s -X PUT " + shell_quote(API_BASE + path) + " "
+                 "-H 'Content-Type: application/json' "
+                 + auth_headers + " --data-binary " + body_arg(body);
+    auto res = exec_curl_with_status(cmd);
+    if (res.second < 200 || res.second >= 300) {
+        cerr << RED << "Error: HTTP " << res.second << ": " << res.first << RESET << endl;
+        return 1;
+    }
+    if (json_out) cout << res.first << endl;
+    else print_cron_state_cpp(res.first, service_id, true);
+    return 0;
+}
+
+int cmd_service_cron_clear(const string& service_id, bool json_out,
+                           const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) {
+        cerr << RED << "Error: invalid service_id: " << service_id << RESET << endl;
+        return 1;
+    }
+    string path = "/services/" + service_id + "/cron";
+    string auth_headers = build_auth_headers("DELETE", path, "", public_key, secret_key);
+    string cmd = "curl -s -X DELETE " + shell_quote(API_BASE + path) + " " + auth_headers;
+    auto res = exec_curl_with_status(cmd);
+    if (res.second < 200 || res.second >= 300) {
+        cerr << RED << "Error: HTTP " << res.second << ": " << res.first << RESET << endl;
+        return 1;
+    }
+    if (json_out) cout << (res.first.empty() ? "{}" : res.first) << endl;
+    else cout << GREEN << "Cron cleared for " << service_id << RESET << endl;
+    return 0;
+}
+
 string service_logs(const string& service_id, bool all, const string& public_key, const string& secret_key) {
     if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
     string path = "/services/" + service_id + "/logs" + (all ? "?all=true" : "");
@@ -4389,6 +4580,10 @@ int main(int argc, char* argv[]) {
         string lock_id, unlock_id;
         string add_domain_id, remove_domain_id, set_domains_id;
         string fork_id;
+        string cron_id, cron_set_id, cron_schedule, cron_command, cron_sync_id, cron_clear_id;
+        bool do_cron_set = false;
+        int max_unattended = -1;
+        bool max_unattended_set = false;
         bool domains_specified = false;
         bool ports_specified = false;
         bool network_specified = false;
@@ -4427,7 +4622,12 @@ int main(int argc, char* argv[]) {
                 cout << "  --snapshot ID                  Create snapshot of service" << endl;
                 cout << "  --fork ID                      Fork a running service into a new service" << endl;
                 cout << "  --no-start                     Create the fork without starting it (with --fork)" << endl;
-                cout << "  --json                         Output raw JSON (with --fork)" << endl;
+                cout << "  --cron ID                      Show cron entries and run state for a service" << endl;
+                cout << "  --cron-set ID \"SCHED\" \"CMD\"    Set a service's cron entry" << endl;
+                cout << "  --cron-sync ID                 Sync cron entries from /etc/crontabs/root" << endl;
+                cout << "  --cron-clear ID                Remove all cron entries from a service" << endl;
+                cout << "  --max-unattended N             Max unattended cron runs (1-100, with --cron-set/--cron-sync)" << endl;
+                cout << "  --json                         Output raw JSON (with --fork or --cron*)" << endl;
                 return 0;
             }
             else if (arg == "--name" && i+1 < argc) name = argv[++i];
@@ -4470,6 +4670,80 @@ int main(int argc, char* argv[]) {
                 fork_id = val;
             }
             else if (arg == "--no-start") no_start = true;
+            else if (arg == "--cron") {
+                if (i+1 >= argc || argv[i+1][0] == '\0' || argv[i+1][0] == '-') {
+                    cerr << RED << "Error: --cron requires a service ID" << RESET << endl;
+                    return 1;
+                }
+                cron_id = argv[++i];
+            }
+            else if (arg.rfind("--cron=", 0) == 0) {
+                string val = arg.substr(7);
+                if (val.empty()) {
+                    cerr << RED << "Error: --cron requires a service ID" << RESET << endl;
+                    return 1;
+                }
+                cron_id = val;
+            }
+            else if (arg == "--cron-set") {
+                if (i+3 >= argc) {
+                    cerr << RED << "Error: usage: " << argv[0] << " service --cron-set ID \"SCHEDULE\" \"COMMAND\" [--max-unattended N]" << RESET << endl;
+                    return 1;
+                }
+                do_cron_set = true;
+                cron_set_id = argv[++i];
+                cron_schedule = argv[++i];
+                cron_command = argv[++i];
+            }
+            else if (arg == "--cron-sync") {
+                if (i+1 >= argc || argv[i+1][0] == '\0' || argv[i+1][0] == '-') {
+                    cerr << RED << "Error: --cron-sync requires a service ID" << RESET << endl;
+                    return 1;
+                }
+                cron_sync_id = argv[++i];
+            }
+            else if (arg.rfind("--cron-sync=", 0) == 0) {
+                string val = arg.substr(12);
+                if (val.empty()) {
+                    cerr << RED << "Error: --cron-sync requires a service ID" << RESET << endl;
+                    return 1;
+                }
+                cron_sync_id = val;
+            }
+            else if (arg == "--cron-clear") {
+                if (i+1 >= argc || argv[i+1][0] == '\0' || argv[i+1][0] == '-') {
+                    cerr << RED << "Error: --cron-clear requires a service ID" << RESET << endl;
+                    return 1;
+                }
+                cron_clear_id = argv[++i];
+            }
+            else if (arg.rfind("--cron-clear=", 0) == 0) {
+                string val = arg.substr(13);
+                if (val.empty()) {
+                    cerr << RED << "Error: --cron-clear requires a service ID" << RESET << endl;
+                    return 1;
+                }
+                cron_clear_id = val;
+            }
+            else if (arg == "--max-unattended" || arg.rfind("--max-unattended=", 0) == 0) {
+                string val;
+                if (arg == "--max-unattended") {
+                    if (i+1 >= argc) {
+                        cerr << RED << "Error: --max-unattended must be an integer between 1 and 100 (got '')" << RESET << endl;
+                        return 1;
+                    }
+                    val = argv[++i];
+                } else {
+                    val = arg.substr(17);
+                }
+                int parsed = -1;
+                if (!parse_account_index(val, parsed) || parsed < 1 || parsed > 100) {
+                    cerr << RED << "Error: --max-unattended must be an integer between 1 and 100 (got '" << val << "')" << RESET << endl;
+                    return 1;
+                }
+                max_unattended = parsed;
+                max_unattended_set = true;
+            }
             else if (arg == "--json") service_json = true;
             else if (arg == "--type" && i+1 < argc) type = argv[++i];
             else if (arg == "--bootstrap" && i+1 < argc) bootstrap = argv[++i];
@@ -4629,6 +4903,17 @@ int main(int argc, char* argv[]) {
             else if (arg == "--account" && i+1 < argc) i++;  // already handled in first pass
         }
 
+        int fork_cron_actions = (!fork_id.empty() ? 1 : 0) + (!cron_id.empty() ? 1 : 0)
+                              + (do_cron_set ? 1 : 0) + (!cron_sync_id.empty() ? 1 : 0)
+                              + (!cron_clear_id.empty() ? 1 : 0);
+        if (fork_cron_actions > 1) {
+            cerr << RED << "Error: use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear" << RESET << endl;
+            return 1;
+        }
+        if (max_unattended_set && !do_cron_set && cron_sync_id.empty()) {
+            cerr << RED << "Error: --max-unattended applies to --cron-set or --cron-sync" << RESET << endl;
+            return 1;
+        }
         if (no_start && fork_id.empty()) {
             cerr << RED << "Error: --no-start applies to --fork" << RESET << endl;
             return 1;
@@ -4636,6 +4921,32 @@ int main(int argc, char* argv[]) {
         if (!fork_id.empty()) {
             return cmd_service_fork(fork_id, name, ports, ports_specified, vcpu, network, network_specified,
                                     no_start ? 0 : -1, service_json, public_key, secret_key);
+        }
+        if (!cron_id.empty()) {
+            return cmd_service_cron_get(cron_id, service_json, public_key, secret_key);
+        }
+        if (do_cron_set) {
+            if (!safe_path_id(cron_set_id)) {
+                cerr << RED << "Error: invalid service_id: " << cron_set_id << RESET << endl;
+                return 1;
+            }
+            if (cron_schedule.empty() || cron_command.empty()) {
+                cerr << RED << "Error: --cron-set needs a non-empty schedule and command" << RESET << endl;
+                return 1;
+            }
+            string body = build_cron_set_body(cron_schedule, cron_command, max_unattended);
+            return cmd_service_cron_put(cron_set_id, body, service_json, public_key, secret_key);
+        }
+        if (!cron_sync_id.empty()) {
+            if (!safe_path_id(cron_sync_id)) {
+                cerr << RED << "Error: invalid service_id: " << cron_sync_id << RESET << endl;
+                return 1;
+            }
+            string body = build_cron_sync_body(max_unattended);
+            return cmd_service_cron_put(cron_sync_id, body, service_json, public_key, secret_key);
+        }
+        if (!cron_clear_id.empty()) {
+            return cmd_service_cron_clear(cron_clear_id, service_json, public_key, secret_key);
         }
 
         if (!snapshot_id.empty()) {

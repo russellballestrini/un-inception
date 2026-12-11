@@ -970,7 +970,55 @@ function cmd_session(args)
     println("$(YELLOW)(Interactive sessions require WebSocket - use un2 for full support)$(RESET)")
 end
 
+function print_cron_state(result, service_id::AbstractString)
+    c = (result isa AbstractDict && haskey(result, "cron") && result["cron"] isa AbstractDict) ? result["cron"] : (result isa AbstractDict ? result : Dict{String,Any}())
+    println("Cron for $(service_id)")
+    if haskey(c, "paused") && c["paused"] !== nothing
+        paused = c["paused"] == true
+        why = get(c, "pause_reason", get(c, "paused_reason", nothing))
+        if paused && why !== nothing && !isempty(string(why))
+            println("  Paused: yes ($(why))")
+        else
+            println("  Paused: $(paused ? "yes" : "no")")
+        end
+    end
+    if haskey(c, "unattended_runs") || haskey(c, "max_unattended")
+        runs = get(c, "unattended_runs", nothing)
+        max_u = get(c, "max_unattended", nothing)
+        println("  Unattended runs: $(runs === nothing ? 0 : runs)/$(max_u === nothing ? "N/A" : max_u)")
+    end
+    nxt = get(c, "next_run_at", get(c, "next_run", nothing))
+    println("  Next run: $((nxt !== nothing && !isempty(string(nxt))) ? nxt : "N/A")")
+    entries = get(c, "entries", nothing)
+    if entries isa AbstractVector && !isempty(entries)
+        println("  Entries:")
+        for e in entries
+            if !(e isa AbstractDict)
+                continue
+            end
+            sched = string(get(e, "schedule", "?"))
+            cmd = string(get(e, "command", ""))
+            enext = get(e, "next_run_at", nothing)
+            suffix = (enext !== nothing && !isempty(string(enext))) ? "   (next $(enext))" : ""
+            println("    $(rpad(sched, 16)) $(cmd)$(suffix)")
+        end
+    else
+        println("  Entries: none")
+    end
+end
+
 function cmd_service(args)
+    cron_set_tuple = get(args, "cron-set-tuple", nothing)
+    max_unattended_val = get(args, "max-unattended-val", nothing)
+    fork_cron_count = get(args, "fork-cron-count", 0)
+    if fork_cron_count > 1
+        println(stderr, "$(RED)Error: use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear$(RESET)")
+        exit(1)
+    end
+    if max_unattended_val !== nothing && cron_set_tuple === nothing && get(args, "cron-sync", nothing) === nothing
+        println(stderr, "$(RED)Error: --max-unattended applies to --cron-set or --cron-sync$(RESET)")
+        exit(1)
+    end
     if get(args, "no-start", false) && get(args, "fork", nothing) === nothing
         println(stderr, "$(RED)Error: --no-start applies to --fork$(RESET)")
         exit(1)
@@ -1023,6 +1071,81 @@ function cmd_service(args)
             if haskey(result, "url") && result["url"] !== nothing
                 println("URL: $(result["url"])")
             end
+        end
+        return
+    end
+
+    if get(args, "cron", nothing) !== nothing
+        cid = try
+            validate_resource_id(args["cron"])
+        catch e
+            println(stderr, "$(RED)Error: $(e)$(RESET)")
+            exit(1)
+        end
+        (public_key, secret_key) = get_api_keys(args["api-key"]; account_index=something(get(args, "account", nothing), -1))
+        result = service_cron_get(cid; public_key=public_key, secret_key=secret_key)
+        if get(args, "json", false)
+            println(JSON.json(result))
+        else
+            print_cron_state(result, cid)
+        end
+        return
+    end
+
+    if cron_set_tuple !== nothing
+        (raw_id, sched, cmd) = cron_set_tuple
+        cid = try
+            validate_resource_id(raw_id)
+        catch e
+            println(stderr, "$(RED)Error: $(e)$(RESET)")
+            exit(1)
+        end
+        if isempty(sched) || isempty(cmd)
+            println(stderr, "$(RED)Error: --cron-set needs a non-empty schedule and command$(RESET)")
+            exit(1)
+        end
+        (public_key, secret_key) = get_api_keys(args["api-key"]; account_index=something(get(args, "account", nothing), -1))
+        result = service_cron_set(cid, sched, cmd; max_unattended=max_unattended_val, public_key=public_key, secret_key=secret_key)
+        if get(args, "json", false)
+            println(JSON.json(result))
+        else
+            println("$(GREEN)Cron updated$(RESET)")
+            print_cron_state(result, cid)
+        end
+        return
+    end
+
+    if get(args, "cron-sync", nothing) !== nothing
+        cid = try
+            validate_resource_id(args["cron-sync"])
+        catch e
+            println(stderr, "$(RED)Error: $(e)$(RESET)")
+            exit(1)
+        end
+        (public_key, secret_key) = get_api_keys(args["api-key"]; account_index=something(get(args, "account", nothing), -1))
+        result = service_cron_sync(cid; max_unattended=max_unattended_val, public_key=public_key, secret_key=secret_key)
+        if get(args, "json", false)
+            println(JSON.json(result))
+        else
+            println("$(GREEN)Cron updated$(RESET)")
+            print_cron_state(result, cid)
+        end
+        return
+    end
+
+    if get(args, "cron-clear", nothing) !== nothing
+        cid = try
+            validate_resource_id(args["cron-clear"])
+        catch e
+            println(stderr, "$(RED)Error: $(e)$(RESET)")
+            exit(1)
+        end
+        (public_key, secret_key) = get_api_keys(args["api-key"]; account_index=something(get(args, "account", nothing), -1))
+        result = service_cron_clear(cid; public_key=public_key, secret_key=secret_key)
+        if get(args, "json", false)
+            println(JSON.json(result))
+        else
+            println("$(GREEN)Cron cleared for $(cid)$(RESET)")
         end
         return
     end
@@ -1886,23 +2009,125 @@ function main()
     if !isempty(argv) && argv[1] == "paas"
         exit(cmd_paas(argv[2:end]; account_index=CLI_ACCOUNT_INDEX[]))
     end
+    cron_set_extracted = nothing
+    max_unattended_extracted = nothing
+    fork_cron_count = 0
     if first_positional(argv) == "service"
-        for idx in 1:length(argv)
+        cleaned_argv = String[]
+        idx = 1
+        while idx <= length(argv)
             tok = argv[idx]
             if tok == "--"
+                while idx <= length(argv)
+                    push!(cleaned_argv, argv[idx])
+                    idx += 1
+                end
                 break
             elseif tok == "--fork"
                 if idx + 1 > length(argv) || isempty(argv[idx + 1]) || startswith(argv[idx + 1], "-")
                     println(stderr, "$(RED)Error: --fork requires a service ID$(RESET)")
                     exit(1)
                 end
+                fork_cron_count += 1
+                push!(cleaned_argv, tok, argv[idx + 1])
+                idx += 2
             elseif startswith(tok, "--fork=")
                 if isempty(tok[length("--fork=") + 1:end])
                     println(stderr, "$(RED)Error: --fork requires a service ID$(RESET)")
                     exit(1)
                 end
+                fork_cron_count += 1
+                push!(cleaned_argv, tok)
+                idx += 1
+            elseif tok == "--cron"
+                if idx + 1 > length(argv) || isempty(argv[idx + 1]) || startswith(argv[idx + 1], "-")
+                    println(stderr, "$(RED)Error: --cron requires a service ID$(RESET)")
+                    exit(1)
+                end
+                fork_cron_count += 1
+                push!(cleaned_argv, tok, argv[idx + 1])
+                idx += 2
+            elseif startswith(tok, "--cron=")
+                if isempty(tok[length("--cron=") + 1:end])
+                    println(stderr, "$(RED)Error: --cron requires a service ID$(RESET)")
+                    exit(1)
+                end
+                fork_cron_count += 1
+                push!(cleaned_argv, tok)
+                idx += 1
+            elseif tok == "--cron-set"
+                if idx + 3 > length(argv) || isempty(argv[idx + 1]) || startswith(argv[idx + 1], "-")
+                    println(stderr, "$(RED)Error: --cron-set requires ID, SCHEDULE, and COMMAND$(RESET)")
+                    exit(1)
+                end
+                cron_set_extracted = (argv[idx + 1], argv[idx + 2], argv[idx + 3])
+                fork_cron_count += 1
+                idx += 4
+            elseif startswith(tok, "--cron-set=")
+                val = tok[length("--cron-set=") + 1:end]
+                if isempty(val) || idx + 2 > length(argv)
+                    println(stderr, "$(RED)Error: --cron-set requires ID, SCHEDULE, and COMMAND$(RESET)")
+                    exit(1)
+                end
+                cron_set_extracted = (val, argv[idx + 1], argv[idx + 2])
+                fork_cron_count += 1
+                idx += 3
+            elseif tok == "--cron-sync"
+                if idx + 1 > length(argv) || isempty(argv[idx + 1]) || startswith(argv[idx + 1], "-")
+                    println(stderr, "$(RED)Error: --cron-sync requires a service ID$(RESET)")
+                    exit(1)
+                end
+                fork_cron_count += 1
+                push!(cleaned_argv, tok, argv[idx + 1])
+                idx += 2
+            elseif startswith(tok, "--cron-sync=")
+                if isempty(tok[length("--cron-sync=") + 1:end])
+                    println(stderr, "$(RED)Error: --cron-sync requires a service ID$(RESET)")
+                    exit(1)
+                end
+                fork_cron_count += 1
+                push!(cleaned_argv, tok)
+                idx += 1
+            elseif tok == "--cron-clear"
+                if idx + 1 > length(argv) || isempty(argv[idx + 1]) || startswith(argv[idx + 1], "-")
+                    println(stderr, "$(RED)Error: --cron-clear requires a service ID$(RESET)")
+                    exit(1)
+                end
+                fork_cron_count += 1
+                push!(cleaned_argv, tok, argv[idx + 1])
+                idx += 2
+            elseif startswith(tok, "--cron-clear=")
+                if isempty(tok[length("--cron-clear=") + 1:end])
+                    println(stderr, "$(RED)Error: --cron-clear requires a service ID$(RESET)")
+                    exit(1)
+                end
+                fork_cron_count += 1
+                push!(cleaned_argv, tok)
+                idx += 1
+            elseif tok == "--max-unattended" || startswith(tok, "--max-unattended=")
+                raw_mu = if tok == "--max-unattended"
+                    if idx + 1 > length(argv)
+                        println(stderr, "$(RED)Error: --max-unattended requires an integer between 1 and 100$(RESET)")
+                        exit(1)
+                    end
+                    idx += 1
+                    argv[idx]
+                else
+                    tok[length("--max-unattended=") + 1:end]
+                end
+                mu_val = occursin(r"^[0-9]+$", raw_mu) ? tryparse(Int, raw_mu) : nothing
+                if mu_val === nothing || mu_val < 1 || mu_val > 100
+                    println(stderr, "$(RED)Error: --max-unattended must be an integer between 1 and 100 (got '$(raw_mu)')$(RESET)")
+                    exit(1)
+                end
+                max_unattended_extracted = mu_val
+                idx += 1
+            else
+                push!(cleaned_argv, tok)
+                idx += 1
             end
         end
+        argv = cleaned_argv
     end
     s = ArgParseSettings(description="Unsandbox CLI - Execute code in secure sandboxes")
 
@@ -2119,8 +2344,20 @@ function main()
         "--no-start"
             help = "Create fork without starting it (with --fork)"
             action = :store_true
+        "--cron"
+            help = "Show service cron schedule and entries (ID)"
+        "--cron-set"
+            help = "Replace service cron entries (ID SCHEDULE COMMAND)"
+            nargs = 3
+        "--cron-sync"
+            help = "Sync service cron entries from /etc/crontabs/root (ID)"
+        "--cron-clear"
+            help = "Remove all service cron entries (ID)"
+        "--max-unattended"
+            help = "Max unattended cron runs 1-100 (--cron-set/--cron-sync)"
+            arg_type = Int
         "--json"
-            help = "Output raw JSON (with --fork)"
+            help = "Output raw JSON (with --fork/--cron*)"
             action = :store_true
         "--add-domain"
             help = "Add custom domains (requires --domains)"
@@ -2278,6 +2515,9 @@ function main()
         cmd_session(args["session"])
     elseif args["%COMMAND%"] == "service"
         service_args = args["service"]
+        service_args["cron-set-tuple"] = cron_set_extracted
+        service_args["max-unattended-val"] = max_unattended_extracted
+        service_args["fork-cron-count"] = fork_cron_count
         if get(service_args, "network", nothing) === nothing && get(args, "network", nothing) !== nothing
             service_args["network"] = args["network"]
         end
@@ -3292,6 +3532,125 @@ function service_fork(service_id::String;
         get_api_keys(nothing)
     end
     return api_request("/services/$(sid)/fork", pk, sk, method="POST", data=payload)
+end
+
+function _validate_max_unattended(max_unattended)
+    if max_unattended === nothing
+        return nothing
+    end
+    if max_unattended isa Bool || !(max_unattended isa Integer)
+        throw(ArgumentError("max_unattended must be an integer between 1 and 100"))
+    end
+    val = Int(max_unattended)
+    if val < 1 || val > 100
+        throw(ArgumentError("max_unattended must be an integer between 1 and 100"))
+    end
+    return val
+end
+
+"""
+    service_cron_get(service_id::String; public_key=nothing, secret_key=nothing) -> Dict
+
+Get a service's cron entries (GET /services/{id}/cron).
+"""
+function service_cron_get(service_id::String;
+                          public_key::Union{String,Nothing}=nothing,
+                          secret_key::Union{String,Nothing}=nothing)
+    sid = validate_resource_id(service_id)
+    (pk, sk) = if public_key !== nothing && secret_key !== nothing
+        (public_key, secret_key)
+    else
+        get_api_keys(nothing)
+    end
+    return api_request("/services/$(sid)/cron", pk, sk, method="GET")
+end
+
+"""
+    service_cron_set(service_id::String, schedule, command=nothing;
+                     max_unattended=nothing, public_key=nothing, secret_key=nothing) -> Dict
+
+Set a service's cron entries (PUT /services/{id}/cron).
+`schedule` may be a cron expression string (with `command`) or a vector of Dict entries.
+"""
+function service_cron_set(service_id::String, schedule, command=nothing;
+                          max_unattended=nothing,
+                          public_key::Union{String,Nothing}=nothing,
+                          secret_key::Union{String,Nothing}=nothing)
+    sid = validate_resource_id(service_id)
+    entries = Vector{Dict{String,String}}()
+    if schedule isa AbstractVector
+        for e in schedule
+            if !(e isa AbstractDict)
+                throw(ArgumentError("Schedule and command are required"))
+            end
+            s = get(e, "schedule", get(e, :schedule, nothing))
+            c = get(e, "command", get(e, :command, nothing))
+            if s === nothing || c === nothing || isempty(string(s)) || isempty(string(c))
+                throw(ArgumentError("Schedule and command are required"))
+            end
+            push!(entries, Dict("schedule" => string(s), "command" => string(c)))
+        end
+    else
+        if schedule === nothing || command === nothing || isempty(string(schedule)) || isempty(string(command))
+            throw(ArgumentError("Schedule and command are required"))
+        end
+        push!(entries, Dict("schedule" => string(schedule), "command" => string(command)))
+    end
+    if isempty(entries)
+        throw(ArgumentError("Schedule and command are required"))
+    end
+    mu = _validate_max_unattended(max_unattended)
+    payload = Dict{String,Any}("entries" => entries)
+    if mu !== nothing
+        payload["max_unattended"] = mu
+    end
+    (pk, sk) = if public_key !== nothing && secret_key !== nothing
+        (public_key, secret_key)
+    else
+        get_api_keys(nothing)
+    end
+    return api_request("/services/$(sid)/cron", pk, sk, method="PUT", data=payload)
+end
+
+"""
+    service_cron_sync(service_id::String; max_unattended=nothing,
+                      public_key=nothing, secret_key=nothing) -> Dict
+
+Sync cron entries from /etc/crontabs/root (PUT /services/{id}/cron with {"sync_crontab": true}).
+"""
+function service_cron_sync(service_id::String;
+                           max_unattended=nothing,
+                           public_key::Union{String,Nothing}=nothing,
+                           secret_key::Union{String,Nothing}=nothing)
+    sid = validate_resource_id(service_id)
+    mu = _validate_max_unattended(max_unattended)
+    payload = Dict{String,Any}("sync_crontab" => true)
+    if mu !== nothing
+        payload["max_unattended"] = mu
+    end
+    (pk, sk) = if public_key !== nothing && secret_key !== nothing
+        (public_key, secret_key)
+    else
+        get_api_keys(nothing)
+    end
+    return api_request("/services/$(sid)/cron", pk, sk, method="PUT", data=payload)
+end
+
+"""
+    service_cron_clear(service_id::String; public_key=nothing, secret_key=nothing) -> Dict
+
+Remove all cron entries for a service (DELETE /services/{id}/cron).
+"""
+function service_cron_clear(service_id::String;
+                            public_key::Union{String,Nothing}=nothing,
+                            secret_key::Union{String,Nothing}=nothing)
+    sid = validate_resource_id(service_id)
+    (pk, sk) = if public_key !== nothing && secret_key !== nothing
+        (public_key, secret_key)
+    else
+        get_api_keys(nothing)
+    end
+    return api_request("/services/$(sid)/cron", pk, sk, method="DELETE")
 end
 
 """

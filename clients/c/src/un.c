@@ -6889,7 +6889,7 @@ static char* build_cron_set_body(const char *schedule, const char *command, int 
     jb_append_kv_str(&jb, &first, "schedule", schedule);
     jb_append_kv_str(&jb, &first, "command", command);
     jb_append_raw(&jb, "}]");
-    if (max_unattended >= 0) jb_append_fmt(&jb, ",\"max_unattended\":%d", max_unattended);
+    if (max_unattended >= 1) jb_append_fmt(&jb, ",\"max_unattended\":%d", max_unattended);
     jb_append_char(&jb, '}');
     return jb_finish(&jb);
 }
@@ -6899,7 +6899,7 @@ static char* build_cron_sync_body(int max_unattended) {
     JsonBuilder jb;
     jb_init(&jb);
     jb_append_raw(&jb, "{\"sync_crontab\":true");
-    if (max_unattended >= 0) jb_append_fmt(&jb, ",\"max_unattended\":%d", max_unattended);
+    if (max_unattended >= 1) jb_append_fmt(&jb, ",\"max_unattended\":%d", max_unattended);
     jb_append_char(&jb, '}');
     return jb_finish(&jb);
 }
@@ -7056,6 +7056,7 @@ static void print_cron_state(const char *json, const char *service_id) {
             char *ex = json_top_text(e, "exit_code");
             char *st = json_top_text(e, "status");
             char *dur = json_top_text(e, "duration_ms");
+            if (!dur) dur = json_top_text(e, "ms");
             char *cmd = json_top_text(e, "command");
             printf("    %s", at ? at : "?");
             if (st) printf("  %s", st);
@@ -11599,6 +11600,10 @@ char *unsandbox_service_cron_set(const char *service_id, const char *schedule,
         set_last_error("Schedule and command are required");
         return NULL;
     }
+    if (max_unattended >= 0 && (max_unattended < 1 || max_unattended > 100)) {
+        set_last_error("max_unattended must be between 1 and 100");
+        return NULL;
+    }
     char *body = build_cron_set_body(schedule, command, max_unattended);
     if (!body) {
         set_last_error("Out of memory");
@@ -11611,6 +11616,10 @@ char *unsandbox_service_cron_set(const char *service_id, const char *schedule,
 
 char *unsandbox_service_cron_sync(const char *service_id, int max_unattended,
                                   const char *public_key, const char *secret_key) {
+    if (max_unattended >= 0 && (max_unattended < 1 || max_unattended > 100)) {
+        set_last_error("max_unattended must be between 1 and 100");
+        return NULL;
+    }
     char *body = build_cron_sync_body(max_unattended);
     if (!body) {
         set_last_error("Out of memory");
@@ -15402,31 +15411,53 @@ int main(int argc, char *argv[]) {
                 fork_start = 0;
             } else if (strcmp(argv[i], "--json") == 0) {
                 service_json = 1;
-            } else if (strcmp(argv[i], "--cron") == 0 && i + 1 < argc) {
+            } else if (strcmp(argv[i], "--cron") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: --cron requires a service ID\n");
+                    cli_free_input_files(service_input_files, &service_input_file_count);
+                    free(service_env_content);
+                    return 1;
+                }
                 do_cron = 1;
                 i++;
                 service_id = argv[i];
             } else if (strcmp(argv[i], "--cron-set") == 0) {
                 if (i + 3 >= argc) {
                     fprintf(stderr, "Error: usage: %s service --cron-set ID \"SCHEDULE\" \"COMMAND\" [--max-unattended N]\n", argv[0]);
+                    cli_free_input_files(service_input_files, &service_input_file_count);
+                    free(service_env_content);
                     return 1;
                 }
                 do_cron_set = 1;
                 service_id = argv[++i];
                 cron_schedule = argv[++i];
                 cron_command = argv[++i];
-            } else if (strcmp(argv[i], "--cron-sync") == 0 && i + 1 < argc) {
+            } else if (strcmp(argv[i], "--cron-sync") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: --cron-sync requires a service ID\n");
+                    cli_free_input_files(service_input_files, &service_input_file_count);
+                    free(service_env_content);
+                    return 1;
+                }
                 do_cron_sync = 1;
                 i++;
                 service_id = argv[i];
-            } else if (strcmp(argv[i], "--cron-clear") == 0 && i + 1 < argc) {
+            } else if (strcmp(argv[i], "--cron-clear") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: --cron-clear requires a service ID\n");
+                    cli_free_input_files(service_input_files, &service_input_file_count);
+                    free(service_env_content);
+                    return 1;
+                }
                 do_cron_clear = 1;
                 i++;
                 service_id = argv[i];
             } else if (strcmp(argv[i], "--max-unattended") == 0) {
-                if (i + 1 >= argc || parse_account_index(argv[i + 1], &max_unattended) != 0) {
-                    fprintf(stderr, "Error: --max-unattended requires a non-negative integer (got '%s')\n",
+                if (i + 1 >= argc || un_parse_int_range(argv[i + 1], 1, 100, &max_unattended) != 0) {
+                    fprintf(stderr, "Error: --max-unattended must be an integer between 1 and 100 (got '%s')\n",
                             (i + 1 < argc) ? argv[i + 1] : "");
+                    cli_free_input_files(service_input_files, &service_input_file_count);
+                    free(service_env_content);
                     return 1;
                 }
                 i++;
@@ -15781,29 +15812,47 @@ int main(int argc, char *argv[]) {
         int fork_cron_actions = do_fork + do_cron + do_cron_set + do_cron_sync + do_cron_clear;
         if (fork_cron_actions > 1) {
             fprintf(stderr, "Error: use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear\n");
+            cli_free_input_files(service_input_files, &service_input_file_count);
+            free(service_env_content);
             return 1;
         }
         if (max_unattended >= 0 && !do_cron_set && !do_cron_sync) {
             fprintf(stderr, "Error: --max-unattended applies to --cron-set or --cron-sync\n");
+            cli_free_input_files(service_input_files, &service_input_file_count);
+            free(service_env_content);
             return 1;
         }
         if (fork_start == 0 && !do_fork) {
             fprintf(stderr, "Error: --no-start applies to --fork\n");
+            cli_free_input_files(service_input_files, &service_input_file_count);
+            free(service_env_content);
             return 1;
         }
         if (do_fork) {
             if (network_mode && strcmp(network_mode, "zerotrust") != 0 && strcmp(network_mode, "semitrusted") != 0) {
                 fprintf(stderr, "Error: --network must be zerotrust or semitrusted\n");
+                cli_free_input_files(service_input_files, &service_input_file_count);
+                free(service_env_content);
                 return 1;
             }
             if (service_ports && !valid_ports_list(service_ports)) {
                 fprintf(stderr, "Error: --ports must be comma-separated port numbers 1-65535 (got '%s')\n", service_ports);
+                cli_free_input_files(service_input_files, &service_input_file_count);
+                free(service_env_content);
                 return 1;
             }
         }
         if (do_cron_set && (!cron_schedule[0] || !cron_command[0])) {
             fprintf(stderr, "Error: --cron-set needs a non-empty schedule and command\n");
+            cli_free_input_files(service_input_files, &service_input_file_count);
+            free(service_env_content);
             return 1;
+        }
+        if (fork_cron_actions && !is_safe_path_segment(service_id)) {
+            fprintf(stderr, "Error: Invalid service id '%s'\n", service_id ? service_id : "");
+            cli_free_input_files(service_input_files, &service_input_file_count);
+            free(service_env_content);
+            return 2;
         }
 
         // Get credentials (priority: env > flags > file)

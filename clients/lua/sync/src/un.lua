@@ -1372,6 +1372,91 @@ function Un.service_fork(service_id, opts)
     return Un.api_request("POST", "/services/" .. service_id .. "/fork", payload, opts)
 end
 
+function Un._with_max_unattended(body, max_unattended)
+    if max_unattended ~= nil then
+        if type(max_unattended) ~= "number" or max_unattended ~= math.floor(max_unattended)
+            or max_unattended < 1 or max_unattended > 100 then
+            Un.set_error("max_unattended must be an integer between 1 and 100")
+            return false
+        end
+        body.max_unattended = max_unattended
+    end
+    return true
+end
+
+function Un.service_cron_get(service_id, opts)
+    if not Un.path_id(service_id, "service id") then return nil end
+    return Un.api_request("GET", "/services/" .. service_id .. "/cron", nil, opts)
+end
+
+function Un.service_cron_set(service_id, schedule, command, opts)
+    if not Un.path_id(service_id, "service id") then return nil end
+    local max_unattended = nil
+    local req_opts = opts
+    if type(schedule) == "table" then
+        if type(command) == "number" then
+            max_unattended = command
+        elseif type(command) == "table" then
+            req_opts = command
+            max_unattended = command.max_unattended
+        end
+        if type(req_opts) == "table" and req_opts.max_unattended ~= nil then
+            max_unattended = req_opts.max_unattended
+        end
+    else
+        if type(opts) == "number" then
+            max_unattended = opts
+            req_opts = nil
+        elseif type(opts) == "table" then
+            max_unattended = opts.max_unattended
+        end
+    end
+    local entries = {}
+    if type(schedule) == "table" then
+        for _, e in ipairs(schedule) do
+            if type(e) ~= "table" or not e.schedule or tostring(e.schedule) == ""
+                or not e.command or tostring(e.command) == "" then
+                Un.set_error("Schedule and command are required")
+                return nil
+            end
+            table.insert(entries, { schedule = tostring(e.schedule), command = tostring(e.command) })
+        end
+    else
+        if not schedule or tostring(schedule) == "" or not command or tostring(command) == "" then
+            Un.set_error("Schedule and command are required")
+            return nil
+        end
+        entries = { { schedule = tostring(schedule), command = tostring(command) } }
+    end
+    if #entries == 0 then
+        Un.set_error("Schedule and command are required")
+        return nil
+    end
+    local body = { entries = entries }
+    if not Un._with_max_unattended(body, max_unattended) then return nil end
+    return Un.api_request("PUT", "/services/" .. service_id .. "/cron", body, req_opts)
+end
+
+function Un.service_cron_sync(service_id, opts)
+    if not Un.path_id(service_id, "service id") then return nil end
+    local max_unattended = nil
+    local req_opts = opts
+    if type(opts) == "number" then
+        max_unattended = opts
+        req_opts = nil
+    elseif type(opts) == "table" then
+        max_unattended = opts.max_unattended
+    end
+    local body = { sync_crontab = true }
+    if not Un._with_max_unattended(body, max_unattended) then return nil end
+    return Un.api_request("PUT", "/services/" .. service_id .. "/cron", body, req_opts)
+end
+
+function Un.service_cron_clear(service_id, opts)
+    if not Un.path_id(service_id, "service id") then return nil end
+    return Un.api_request("DELETE", "/services/" .. service_id .. "/cron", nil, opts)
+end
+
 -- ============================================================================
 -- Snapshot Functions (9)
 -- ============================================================================
@@ -2678,6 +2763,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         local fork_no_start = false
         local service_json = false
         local raw_ports_str = nil
+        local cron = { fork_cron_count = 0 }
 
         while i <= #args do
             if args[i] == "--list" or args[i] == "-l" then
@@ -2696,11 +2782,116 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                     io.stderr:write(RED .. "Error: --fork requires a service ID" .. RESET .. "\n")
                     os.exit(2)
                 end
+                cron.fork_cron_count = cron.fork_cron_count + 1
                 action = "fork"
                 target = args[i + 1]
                 i = i + 1
+            elseif args[i]:sub(1, 7) == "--fork=" then
+                local val = args[i]:sub(8)
+                if val == "" then
+                    io.stderr:write(RED .. "Error: --fork requires a service ID" .. RESET .. "\n")
+                    os.exit(2)
+                end
+                cron.fork_cron_count = cron.fork_cron_count + 1
+                action = "fork"
+                target = val
             elseif args[i] == "--no-start" then
                 fork_no_start = true
+            elseif args[i] == "--cron" then
+                if i + 1 > #args or not args[i + 1] or args[i + 1] == "" or args[i + 1]:sub(1, 1) == "-" then
+                    io.stderr:write(RED .. "Error: --cron requires a service ID" .. RESET .. "\n")
+                    os.exit(2)
+                end
+                cron.fork_cron_count = cron.fork_cron_count + 1
+                action = "cron"
+                target = args[i + 1]
+                i = i + 1
+            elseif args[i]:sub(1, 7) == "--cron=" then
+                local val = args[i]:sub(8)
+                if val == "" then
+                    io.stderr:write(RED .. "Error: --cron requires a service ID" .. RESET .. "\n")
+                    os.exit(2)
+                end
+                cron.fork_cron_count = cron.fork_cron_count + 1
+                action = "cron"
+                target = val
+            elseif args[i] == "--cron-set" then
+                if i + 3 > #args or not args[i + 1] or args[i + 1] == "" or args[i + 1]:sub(1, 1) == "-" then
+                    io.stderr:write(RED .. "Error: --cron-set requires ID, SCHEDULE, and COMMAND" .. RESET .. "\n")
+                    os.exit(2)
+                end
+                cron.fork_cron_count = cron.fork_cron_count + 1
+                action = "cron_set"
+                target = args[i + 1]
+                cron.schedule = args[i + 2]
+                cron.command = args[i + 3]
+                i = i + 3
+            elseif args[i]:sub(1, 11) == "--cron-set=" then
+                local val = args[i]:sub(12)
+                if val == "" or i + 2 > #args then
+                    io.stderr:write(RED .. "Error: --cron-set requires ID, SCHEDULE, and COMMAND" .. RESET .. "\n")
+                    os.exit(2)
+                end
+                cron.fork_cron_count = cron.fork_cron_count + 1
+                action = "cron_set"
+                target = val
+                cron.schedule = args[i + 1]
+                cron.command = args[i + 2]
+                i = i + 2
+            elseif args[i] == "--cron-sync" then
+                if i + 1 > #args or not args[i + 1] or args[i + 1] == "" or args[i + 1]:sub(1, 1) == "-" then
+                    io.stderr:write(RED .. "Error: --cron-sync requires a service ID" .. RESET .. "\n")
+                    os.exit(2)
+                end
+                cron.fork_cron_count = cron.fork_cron_count + 1
+                action = "cron_sync"
+                target = args[i + 1]
+                i = i + 1
+            elseif args[i]:sub(1, 12) == "--cron-sync=" then
+                local val = args[i]:sub(13)
+                if val == "" then
+                    io.stderr:write(RED .. "Error: --cron-sync requires a service ID" .. RESET .. "\n")
+                    os.exit(2)
+                end
+                cron.fork_cron_count = cron.fork_cron_count + 1
+                action = "cron_sync"
+                target = val
+            elseif args[i] == "--cron-clear" then
+                if i + 1 > #args or not args[i + 1] or args[i + 1] == "" or args[i + 1]:sub(1, 1) == "-" then
+                    io.stderr:write(RED .. "Error: --cron-clear requires a service ID" .. RESET .. "\n")
+                    os.exit(2)
+                end
+                cron.fork_cron_count = cron.fork_cron_count + 1
+                action = "cron_clear"
+                target = args[i + 1]
+                i = i + 1
+            elseif args[i]:sub(1, 13) == "--cron-clear=" then
+                local val = args[i]:sub(14)
+                if val == "" then
+                    io.stderr:write(RED .. "Error: --cron-clear requires a service ID" .. RESET .. "\n")
+                    os.exit(2)
+                end
+                cron.fork_cron_count = cron.fork_cron_count + 1
+                action = "cron_clear"
+                target = val
+            elseif args[i] == "--max-unattended" or args[i]:sub(1, 17) == "--max-unattended=" then
+                local raw_mu
+                if args[i] == "--max-unattended" then
+                    if i + 1 > #args or not args[i + 1] then
+                        io.stderr:write(RED .. "Error: --max-unattended requires an integer between 1 and 100" .. RESET .. "\n")
+                        os.exit(2)
+                    end
+                    i = i + 1
+                    raw_mu = args[i]
+                else
+                    raw_mu = args[i]:sub(18)
+                end
+                local mu_n = raw_mu:match("^%d+$") and tonumber(raw_mu) or nil
+                if not mu_n or mu_n < 1 or mu_n > 100 then
+                    io.stderr:write(RED .. "Error: --max-unattended must be an integer between 1 and 100 (got '" .. tostring(raw_mu) .. "')" .. RESET .. "\n")
+                    os.exit(2)
+                end
+                cron.max_unattended = mu_n
             elseif args[i] == "--json" then
                 service_json = true
             elseif args[i] == "--name" then
@@ -2960,6 +3151,14 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             i = i + 1
         end
 
+        if cron.fork_cron_count > 1 then
+            io.stderr:write(RED .. "Error: use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear" .. RESET .. "\n")
+            os.exit(2)
+        end
+        if cron.max_unattended ~= nil and action ~= "cron_set" and action ~= "cron_sync" then
+            io.stderr:write(RED .. "Error: --max-unattended applies to --cron-set or --cron-sync" .. RESET .. "\n")
+            os.exit(2)
+        end
         if fork_no_start and action ~= "fork" then
             io.stderr:write(RED .. "Error: --no-start applies to --fork" .. RESET .. "\n")
             os.exit(2)
@@ -3248,6 +3447,76 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 if fork_ms == nil then fork_ms = result.fork_ms end
                 if fork_ms ~= nil then print("Fork time: " .. tostring(fork_ms) .. " ms") end
             end
+        elseif action == "cron" or action == "cron_set" or action == "cron_sync" or action == "cron_clear" then
+            local function print_cron_state(res, sid)
+                local c = (type(res) == "table" and type(res.cron) == "table") and res.cron or (type(res) == "table" and res or {})
+                print("Cron for " .. tostring(sid))
+                if c.paused ~= nil then
+                    local p = (c.paused == true)
+                    local why = c.pause_reason or c.paused_reason or ""
+                    if p and why ~= "" then
+                        print("  Paused: yes (" .. tostring(why) .. ")")
+                    else
+                        print("  Paused: " .. (p and "yes" or "no"))
+                    end
+                end
+                if c.unattended_runs ~= nil or c.max_unattended ~= nil then
+                    local runs = (c.unattended_runs ~= nil) and c.unattended_runs or 0
+                    local max_u = (c.max_unattended ~= nil) and c.max_unattended or "N/A"
+                    print("  Unattended runs: " .. tostring(runs) .. "/" .. tostring(max_u))
+                end
+                local nxt = c.next_run_at or c.next_run
+                print("  Next run: " .. ((nxt and tostring(nxt) ~= "") and tostring(nxt) or "N/A"))
+                if type(c.entries) == "table" and #c.entries > 0 then
+                    print("  Entries:")
+                    for _, e in ipairs(c.entries) do
+                        if type(e) == "table" then
+                            local sched = e.schedule or "?"
+                            local ecmd = e.command or ""
+                            local enext = e.next_run_at
+                            local suffix = (enext and tostring(enext) ~= "") and ("   (next " .. tostring(enext) .. ")") or ""
+                            print(string.format("    %-16s %s%s", tostring(sched), tostring(ecmd), suffix))
+                        end
+                    end
+                else
+                    print("  Entries: none")
+                end
+            end
+
+            if not Un.path_id(target, "service id") then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "Invalid service ID") .. RESET .. "\n")
+                os.exit(2)
+            end
+            if action == "cron_set" then
+                if not cron.schedule or cron.schedule == "" or not cron.command or cron.command == "" then
+                    io.stderr:write(RED .. "Error: --cron-set needs a non-empty schedule and command" .. RESET .. "\n")
+                    os.exit(2)
+                end
+            end
+            local result
+            if action == "cron" then
+                result = Un.service_cron_get(target)
+            elseif action == "cron_set" then
+                result = Un.service_cron_set(target, cron.schedule, cron.command, { max_unattended = cron.max_unattended })
+            elseif action == "cron_sync" then
+                result = Un.service_cron_sync(target, { max_unattended = cron.max_unattended })
+            else
+                result = Un.service_cron_clear(target)
+            end
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "service cron request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            if service_json then
+                print(json.encode(result))
+            elseif action == "cron" then
+                print_cron_state(result, target)
+            elseif action == "cron_clear" then
+                print(GREEN .. "Cron cleared for " .. tostring(target) .. RESET)
+            else
+                print(GREEN .. "Cron updated" .. RESET)
+                print_cron_state(result, target)
+            end
         elseif create.name then
             create.os = target_os
             if has_env then create.env = env_map end
@@ -3259,7 +3528,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             print(GREEN .. "Service created" .. RESET)
             print(json.encode(result))
         else
-            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--lock ID|--unlock ID|--add-domain ID --domains D|--remove-domain ID --domains D|--set-domains ID --domains D|--redeploy ID [--bootstrap CMD|--bootstrap-file F] [-f FILE]|--freeze ID|--unfreeze ID|--logs ID|--tail ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--show-freeze-page ID|--no-show-freeze-page ID|--auto-unfreeze ID|--no-auto-unfreeze ID|--snapshot ID [--snapshot-name N] [--hot]|--fork ID [--name NAME] [--ports P] [-v N] [-n MODE] [--no-start] [--json]|--name NAME [--ports P] [--domains D] [--type T] [--unfreeze-on-demand] [-e KEY=VAL] [--env-file F] [-f FILE] [--bootstrap CMD|--bootstrap-file F]")
+            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--lock ID|--unlock ID|--add-domain ID --domains D|--remove-domain ID --domains D|--set-domains ID --domains D|--redeploy ID [--bootstrap CMD|--bootstrap-file F] [-f FILE]|--freeze ID|--unfreeze ID|--logs ID|--tail ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--show-freeze-page ID|--no-show-freeze-page ID|--auto-unfreeze ID|--no-auto-unfreeze ID|--snapshot ID [--snapshot-name N] [--hot]|--fork ID [--name NAME] [--ports P] [-v N] [-n MODE] [--no-start] [--json]|--cron ID [--json]|--cron-set ID SCHEDULE COMMAND [--max-unattended N] [--json]|--cron-sync ID [--max-unattended N] [--json]|--cron-clear ID [--json]|--name NAME [--ports P] [--domains D] [--type T] [--unfreeze-on-demand] [-e KEY=VAL] [--env-file F] [-f FILE] [--bootstrap CMD|--bootstrap-file F]")
             os.exit(1)
         end
     elseif cmd == "snapshot" then
@@ -3659,7 +3928,12 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         print("  --set-unfreeze-on-demand ID true|false  Set unfreeze_on_demand for service")
         print("  --fork ID                   Fork a service into a new service (--name, --ports, -v, -n, --no-start, --json)")
         print("  --no-start                  Create forked service without starting it (with --fork)")
-        print("  --json                      Output raw JSON response (with --fork)")
+        print("  --cron ID                   Show cron schedule and entries")
+        print("  --cron-set ID \"SCHEDULE\" \"COMMAND\"  Replace entries with one schedule + command")
+        print("  --cron-sync ID              Sync cron entries from /etc/crontabs/root")
+        print("  --cron-clear ID             Remove all cron entries")
+        print("  --max-unattended N          Max unattended runs 1-100 (--cron-set/--cron-sync)")
+        print("  --json                      Output raw JSON response (with --fork/--cron*)")
         print("")
         print("Image options:")
         print("  --list               List all images")

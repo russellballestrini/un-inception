@@ -1204,6 +1204,87 @@ namespace eval Un {
         return [api_request_json "/services/$sid/fork" "POST" $body $public_key $secret_key]
     }
 
+    proc validate_max_unattended {val} {
+        set s [string trim $val]
+        if {![regexp {^[0-9]+$} $s] || $s < 1 || $s > 100} {
+            set msg "invalid --max-unattended '$val' (expected integer 1-100)"
+            set_error $msg
+            error $msg
+        }
+        return [expr {int($s)}]
+    }
+
+    proc service_cron_get {service_id {public_key ""} {secret_key ""} {raw_json 0}} {
+        set sid [path_id $service_id]
+        if {$raw_json} {
+            lassign [api_request "/services/$sid/cron" "GET" "" $public_key $secret_key] ncode response retry_after
+            if {$ncode >= 200 && $ncode < 300} {
+                return $response
+            }
+            fail_http $ncode $response $retry_after
+        }
+        return [api_request_json "/services/$sid/cron" "GET" "" $public_key $secret_key]
+    }
+
+    proc service_cron_set {service_id schedule command {max_unattended ""} {public_key ""} {secret_key ""} {raw_json 0}} {
+        set sid [path_id $service_id]
+        if {[string trim $schedule] eq ""} {
+            set msg "--cron-set schedule must not be empty"
+            set_error $msg
+            error $msg
+        }
+        if {[string trim $command] eq ""} {
+            set msg "--cron-set command must not be empty"
+            set_error $msg
+            error $msg
+        }
+        set entry "\{\"schedule\":[::json::write string $schedule],\"command\":[::json::write string $command]\}"
+        set fields [list "\"entries\":\[$entry\]"]
+        if {$max_unattended ne ""} {
+            set m [validate_max_unattended $max_unattended]
+            lappend fields "\"max_unattended\":$m"
+        }
+        set body "\{[join $fields ,]\}"
+        if {$raw_json} {
+            lassign [api_request "/services/$sid/cron" "PUT" $body $public_key $secret_key] ncode response retry_after
+            if {$ncode >= 200 && $ncode < 300} {
+                return $response
+            }
+            fail_http $ncode $response $retry_after
+        }
+        return [api_request_json "/services/$sid/cron" "PUT" $body $public_key $secret_key]
+    }
+
+    proc service_cron_sync {service_id {max_unattended ""} {public_key ""} {secret_key ""} {raw_json 0}} {
+        set sid [path_id $service_id]
+        set fields [list "\"sync_crontab\":true"]
+        if {$max_unattended ne ""} {
+            set m [validate_max_unattended $max_unattended]
+            lappend fields "\"max_unattended\":$m"
+        }
+        set body "\{[join $fields ,]\}"
+        if {$raw_json} {
+            lassign [api_request "/services/$sid/cron" "PUT" $body $public_key $secret_key] ncode response retry_after
+            if {$ncode >= 200 && $ncode < 300} {
+                return $response
+            }
+            fail_http $ncode $response $retry_after
+        }
+        return [api_request_json "/services/$sid/cron" "PUT" $body $public_key $secret_key]
+    }
+
+    proc service_cron_clear {service_id {public_key ""} {secret_key ""} {raw_json 0}} {
+        set sid [path_id $service_id]
+        if {$raw_json} {
+            lassign [api_request "/services/$sid/cron" "DELETE" "" $public_key $secret_key] ncode response retry_after
+            if {$ncode >= 200 && $ncode < 300} {
+                return $response
+            }
+            fail_http $ncode $response $retry_after
+        }
+        return [api_request_json "/services/$sid/cron" "DELETE" "" $public_key $secret_key]
+    }
+
     proc service_redeploy {service_id {bootstrap ""} {public_key ""} {secret_key ""} {bootstrap_content ""} {input_files ""}} {
         set fields {}
         if {$bootstrap ne ""} {
@@ -2121,6 +2202,11 @@ Requires a partner API key with log access enabled."
         set domains_set 0
         set no_start 0
         set as_json 0
+        set cron_schedule ""
+        set cron_command ""
+        set max_unattended ""
+        set max_unattended_set 0
+        set exclusive_count 0
         set service_type ""
         set bootstrap ""
         set bootstrap_file ""
@@ -2349,16 +2435,112 @@ Requires a partner API key with log access enabled."
                         puts stderr "${RED}Error: --fork requires a service ID${RESET}"
                         exit 1
                     }
+                    incr exclusive_count
                     set action "fork"
                     set target $svc_id
+                }
+                --cron {
+                    if {$i + 1 >= [llength $args]} {
+                        puts stderr "${RED}Error: --cron requires a service ID${RESET}"
+                        exit 1
+                    }
+                    incr i
+                    set svc_id [lindex $args $i]
+                    if {$svc_id eq "" || [string index $svc_id 0] eq "-"} {
+                        puts stderr "${RED}Error: --cron requires a service ID${RESET}"
+                        exit 1
+                    }
+                    incr exclusive_count
+                    set action "cron-get"
+                    set target $svc_id
+                }
+                --cron-set {
+                    if {$i + 3 >= [llength $args]} {
+                        puts stderr "${RED}Error: --cron-set requires <service_id> <schedule> <command>${RESET}"
+                        exit 1
+                    }
+                    set svc_id [lindex $args [expr {$i + 1}]]
+                    set sched [lindex $args [expr {$i + 2}]]
+                    set cmd [lindex $args [expr {$i + 3}]]
+                    if {$svc_id eq "" || [string index $svc_id 0] eq "-"} {
+                        puts stderr "${RED}Error: --cron-set requires <service_id> <schedule> <command>${RESET}"
+                        exit 1
+                    }
+                    if {[string trim $sched] eq ""} {
+                        puts stderr "${RED}Error: --cron-set schedule must not be empty${RESET}"
+                        exit 1
+                    }
+                    if {[string trim $cmd] eq ""} {
+                        puts stderr "${RED}Error: --cron-set command must not be empty${RESET}"
+                        exit 1
+                    }
+                    incr i 3
+                    incr exclusive_count
+                    set action "cron-set"
+                    set target $svc_id
+                    set cron_schedule $sched
+                    set cron_command $cmd
+                }
+                --cron-sync {
+                    if {$i + 1 >= [llength $args]} {
+                        puts stderr "${RED}Error: --cron-sync requires a service ID${RESET}"
+                        exit 1
+                    }
+                    incr i
+                    set svc_id [lindex $args $i]
+                    if {$svc_id eq "" || [string index $svc_id 0] eq "-"} {
+                        puts stderr "${RED}Error: --cron-sync requires a service ID${RESET}"
+                        exit 1
+                    }
+                    incr exclusive_count
+                    set action "cron-sync"
+                    set target $svc_id
+                }
+                --cron-clear {
+                    if {$i + 1 >= [llength $args]} {
+                        puts stderr "${RED}Error: --cron-clear requires a service ID${RESET}"
+                        exit 1
+                    }
+                    incr i
+                    set svc_id [lindex $args $i]
+                    if {$svc_id eq "" || [string index $svc_id 0] eq "-"} {
+                        puts stderr "${RED}Error: --cron-clear requires a service ID${RESET}"
+                        exit 1
+                    }
+                    incr exclusive_count
+                    set action "cron-clear"
+                    set target $svc_id
+                }
+                --max-unattended {
+                    if {$i + 1 >= [llength $args]} {
+                        puts stderr "${RED}Error: --max-unattended requires an integer 1-100${RESET}"
+                        exit 1
+                    }
+                    incr i
+                    set raw_mu [lindex $args $i]
+                    if {[catch {set max_unattended [validate_max_unattended $raw_mu]} err]} {
+                        puts stderr "${RED}Error: $err${RESET}"
+                        exit 1
+                    }
+                    set max_unattended_set 1
                 }
                 --no-start { set no_start 1 }
                 --json { set as_json 1 }
             }
         }
 
+        if {$exclusive_count > 1} {
+            puts stderr "${RED}Error: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified${RESET}"
+            exit 1
+        }
+
         if {$no_start && $action ne "fork"} {
             puts stderr "${RED}Error: --no-start applies to --fork${RESET}"
+            exit 1
+        }
+
+        if {$max_unattended_set && $action ne "cron-set" && $action ne "cron-sync"} {
+            puts stderr "${RED}Error: --max-unattended applies only to --cron-set or --cron-sync${RESET}"
             exit 1
         }
 
@@ -2618,6 +2800,51 @@ Requires a partner API key with log access enabled."
                     if {[dict exists $result status]} { puts "Status: [dict get $result status]" }
                 }
             }
+            cron-get {
+                if {$as_json} {
+                    puts [service_cron_get $target "" "" 1]
+                } else {
+                    set result [service_cron_get $target]
+                    if {[dict exists $result entries]} {
+                        set entries [dict get $result entries]
+                        if {[llength $entries] == 0} {
+                            puts "No cron entries configured for service: $target"
+                        } else {
+                            foreach e $entries {
+                                set sched [expr {[dict exists $e schedule] ? [dict get $e schedule] : ""}]
+                                set cmd [expr {[dict exists $e command] ? [dict get $e command] : ""}]
+                                puts "  $sched  $cmd"
+                            }
+                        }
+                    } else {
+                        puts $result
+                    }
+                }
+            }
+            cron-set {
+                if {$as_json} {
+                    puts [service_cron_set $target $cron_schedule $cron_command $max_unattended "" "" 1]
+                } else {
+                    service_cron_set $target $cron_schedule $cron_command $max_unattended
+                    puts "${GREEN}Cron schedule updated: $target${RESET}"
+                }
+            }
+            cron-sync {
+                if {$as_json} {
+                    puts [service_cron_sync $target $max_unattended "" "" 1]
+                } else {
+                    service_cron_sync $target $max_unattended
+                    puts "${GREEN}Crontab synced: $target${RESET}"
+                }
+            }
+            cron-clear {
+                if {$as_json} {
+                    puts [service_cron_clear $target "" "" 1]
+                } else {
+                    service_cron_clear $target
+                    puts "${GREEN}Cron schedule cleared: $target${RESET}"
+                }
+            }
             snapshot {
                 set result [snapshot_service $target $snap_name $hot]
                 puts "${GREEN}Snapshot created${RESET}"
@@ -2633,7 +2860,7 @@ Requires a partner API key with log access enabled."
                     puts "${GREEN}Service created${RESET}"
                     puts $result
                 } else {
-                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--add-domain ID --domains D|--remove-domain ID --domains D|--set-domains ID --domains D|--logs ID|--tail ID|--redeploy ID \[--bootstrap CMD\] \[--bootstrap-file FILE\] \[-f FILE\]|--execute ID CMD|--dump-bootstrap ID \[FILE\] \[--dump-file FILE\]|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--show-freeze-page ID|--no-show-freeze-page ID|--auto-unfreeze ID|--no-auto-unfreeze ID|--fork ID \[--name NAME\] \[--ports P\] \[-v N\] \[-n MODE\] \[--no-start\] \[--json\]|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--vcpu N\] \[-n MODE\] \[--unfreeze-on-demand\] \[-f FILE\] \[-e KEY=VAL\] \[--env-file FILE\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
+                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--add-domain ID --domains D|--remove-domain ID --domains D|--set-domains ID --domains D|--logs ID|--tail ID|--redeploy ID \[--bootstrap CMD\] \[--bootstrap-file FILE\] \[-f FILE\]|--execute ID CMD|--dump-bootstrap ID \[FILE\] \[--dump-file FILE\]|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--show-freeze-page ID|--no-show-freeze-page ID|--auto-unfreeze ID|--no-auto-unfreeze ID|--fork ID \[--name NAME\] \[--ports P\] \[-v N\] \[-n MODE\] \[--no-start\] \[--json\]|--cron ID \[--json\]|--cron-set ID SCHEDULE COMMAND \[--max-unattended N\] \[--json\]|--cron-sync ID \[--max-unattended N\] \[--json\]|--cron-clear ID \[--json\]|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--vcpu N\] \[-n MODE\] \[--unfreeze-on-demand\] \[-f FILE\] \[-e KEY=VAL\] \[--env-file FILE\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
                     exit 1
                 }
             }
@@ -3038,6 +3265,11 @@ Service options:
   --no-show-freeze-page ID    Hide freeze page when service is frozen
   --fork ID                   Fork service (optional: --name, --ports, -v/--vcpu, -n/--network, --no-start, --json)
   --no-start                  Create forked service without starting it (with --fork)
+  --cron ID                   Show service cron schedule (optional: --json)
+  --cron-set ID SCHED CMD     Set service cron entry (optional: --max-unattended N, --json)
+  --cron-sync ID              Sync crontab from service (optional: --max-unattended N, --json)
+  --cron-clear ID             Clear service cron schedule (optional: --json)
+  --max-unattended N          Max consecutive unattended cron wakes 1-100 (with --cron-set or --cron-sync)
   --json                      Output raw JSON response
   --auto-unfreeze ID          Enable auto-unfreeze on HTTP request
   --no-auto-unfreeze ID       Disable auto-unfreeze on HTTP request

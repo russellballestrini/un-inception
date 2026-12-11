@@ -203,6 +203,13 @@ class Args {
   bool serviceShowFreezePageEnabled = true;
   String? serviceFork;
   bool serviceNoStart = false;
+  String? serviceCron;
+  String? serviceCronSet;
+  String? serviceCronSchedule;
+  String? serviceCronCommand;
+  String? serviceCronSync;
+  String? serviceCronClear;
+  String? serviceMaxUnattended;
   bool serviceJson = false;
   bool keyBuyCredit = false;
   bool keyRotate = false;
@@ -1052,6 +1059,147 @@ Future<Map<String, dynamic>> serviceFork(
   return await apiRequestCurl('/services/$sid/fork', 'POST', jsonEncode(body), keys[0]!, keys[1]);
 }
 
+int? validateMaxUnattended(dynamic maxUnattended) {
+  if (maxUnattended == null) return null;
+  if (maxUnattended is bool) {
+    throw ArgumentError('max_unattended must be an integer between 1 and 100');
+  }
+  int parsed;
+  if (maxUnattended is int) {
+    parsed = maxUnattended;
+  } else if (maxUnattended is String) {
+    final trimmed = maxUnattended.trim();
+    if (!RegExp(r'^[0-9]+$').hasMatch(trimmed)) {
+      throw ArgumentError('max_unattended must be an integer between 1 and 100');
+    }
+    final v = int.tryParse(trimmed);
+    if (v == null) {
+      throw ArgumentError('max_unattended must be an integer between 1 and 100');
+    }
+    parsed = v;
+  } else {
+    throw ArgumentError('max_unattended must be an integer between 1 and 100');
+  }
+  if (parsed < 1 || parsed > 100) {
+    throw ArgumentError('max_unattended must be an integer between 1 and 100');
+  }
+  return parsed;
+}
+
+Map<String, dynamic> buildCronSetBody(String schedule, String command, {dynamic maxUnattended}) {
+  if (schedule.trim().isEmpty || command.trim().isEmpty) {
+    throw ArgumentError('Schedule and command are required');
+  }
+  final validatedMax = validateMaxUnattended(maxUnattended);
+  final body = <String, dynamic>{
+    'entries': [
+      {'schedule': schedule, 'command': command}
+    ],
+  };
+  if (validatedMax != null) {
+    body['max_unattended'] = validatedMax;
+  }
+  return body;
+}
+
+Map<String, dynamic> buildCronSyncBody({dynamic maxUnattended}) {
+  final validatedMax = validateMaxUnattended(maxUnattended);
+  final body = <String, dynamic>{'sync_crontab': true};
+  if (validatedMax != null) {
+    body['max_unattended'] = validatedMax;
+  }
+  return body;
+}
+
+Future<Map<String, dynamic>> serviceCronGet(
+  String serviceId, {
+  String? publicKey,
+  String? secretKey,
+  int? account,
+}) async {
+  final sid = validatePathSegment(serviceId);
+  final keys = (publicKey != null && publicKey.isNotEmpty)
+      ? [publicKey, secretKey]
+      : getApiKeys(secretKey, argsPublicKey: publicKey, account: account);
+  return await apiRequestCurl('/services/$sid/cron', 'GET', null, keys[0]!, keys[1]);
+}
+
+Future<Map<String, dynamic>> serviceCronSet(
+  String serviceId,
+  String schedule,
+  String command, {
+  dynamic maxUnattended,
+  String? publicKey,
+  String? secretKey,
+  int? account,
+}) async {
+  final sid = validatePathSegment(serviceId);
+  final body = buildCronSetBody(schedule, command, maxUnattended: maxUnattended);
+  final keys = (publicKey != null && publicKey.isNotEmpty)
+      ? [publicKey, secretKey]
+      : getApiKeys(secretKey, argsPublicKey: publicKey, account: account);
+  return await apiRequestCurl('/services/$sid/cron', 'PUT', jsonEncode(body), keys[0]!, keys[1]);
+}
+
+Future<Map<String, dynamic>> serviceCronSync(
+  String serviceId, {
+  dynamic maxUnattended,
+  String? publicKey,
+  String? secretKey,
+  int? account,
+}) async {
+  final sid = validatePathSegment(serviceId);
+  final body = buildCronSyncBody(maxUnattended: maxUnattended);
+  final keys = (publicKey != null && publicKey.isNotEmpty)
+      ? [publicKey, secretKey]
+      : getApiKeys(secretKey, argsPublicKey: publicKey, account: account);
+  return await apiRequestCurl('/services/$sid/cron', 'PUT', jsonEncode(body), keys[0]!, keys[1]);
+}
+
+Future<Map<String, dynamic>> serviceCronClear(
+  String serviceId, {
+  String? publicKey,
+  String? secretKey,
+  int? account,
+}) async {
+  final sid = validatePathSegment(serviceId);
+  final keys = (publicKey != null && publicKey.isNotEmpty)
+      ? [publicKey, secretKey]
+      : getApiKeys(secretKey, argsPublicKey: publicKey, account: account);
+  return await apiRequestCurl('/services/$sid/cron', 'DELETE', null, keys[0]!, keys[1]);
+}
+
+void printCronResult(Map<String, dynamic> result, String heading, bool asJson) {
+  if (asJson) {
+    print(jsonEncode(result));
+    return;
+  }
+  print('$green$heading$reset');
+  final sid = result['service_id'] ?? result['id'];
+  if (sid != null && sid.toString().isNotEmpty) print('Service ID: $sid');
+  final entries = result['entries'];
+  if (entries is List) {
+    if (entries.isEmpty) {
+      print('Entries: (none)');
+    } else {
+      print('Entries (${entries.length}):');
+      for (final item in entries) {
+        if (item is Map) {
+          print('  ${item['schedule'] ?? ''}  ${item['command'] ?? ''}');
+        } else {
+          print('  $item');
+        }
+      }
+    }
+  }
+  if (result['next_run'] != null) print('Next run: ${result['next_run']}');
+  if (result['unattended_runs'] != null) print('Unattended runs: ${result['unattended_runs']}');
+  if (result['max_unattended'] != null) print('Max unattended: ${result['max_unattended']}');
+  if (result['paused'] != null) print('Paused: ${result['paused']}');
+  if (result['status'] != null) print('Status: ${result['status']}');
+  if (result['message'] != null) print('Message: ${result['message']}');
+}
+
 void printForkResult(Map<String, dynamic> result, String sourceId, bool asJson) {
   if (asJson) {
     print(jsonEncode(result));
@@ -1357,9 +1505,75 @@ Future<void> cmdSession(Args args) async {
 }
 
 Future<void> cmdService(Args args) async {
+  var forkCronCount = 0;
+  if (args.serviceFork != null) forkCronCount++;
+  if (args.serviceCron != null) forkCronCount++;
+  if (args.serviceCronSet != null) forkCronCount++;
+  if (args.serviceCronSync != null) forkCronCount++;
+  if (args.serviceCronClear != null) forkCronCount++;
+  if (forkCronCount > 1) {
+    stderr.writeln('${red}Error: --fork, --cron, --cron-set, --cron-sync, and --cron-clear are mutually exclusive$reset');
+    exit(2);
+  }
+  int? parsedMaxUnattended;
+  if (args.serviceMaxUnattended != null) {
+    if (args.serviceCronSet == null && args.serviceCronSync == null) {
+      stderr.writeln('${red}Error: --max-unattended applies only to --cron-set or --cron-sync$reset');
+      exit(2);
+    }
+    try {
+      parsedMaxUnattended = validateMaxUnattended(args.serviceMaxUnattended);
+    } on ArgumentError catch (e) {
+      stderr.writeln('${red}Error: ${e.message}$reset');
+      exit(2);
+    }
+  }
   if (args.serviceNoStart && args.serviceFork == null) {
     stderr.writeln('${red}Error: --no-start applies to --fork$reset');
     exit(2);
+  }
+  if (args.serviceCron != null || args.serviceCronSet != null || args.serviceCronSync != null || args.serviceCronClear != null) {
+    final targetId = args.serviceCron ?? args.serviceCronSet ?? args.serviceCronSync ?? args.serviceCronClear!;
+    try {
+      validatePathSegment(targetId);
+      if (args.serviceCronSet != null) {
+        buildCronSetBody(args.serviceCronSchedule ?? '', args.serviceCronCommand ?? '', maxUnattended: parsedMaxUnattended);
+      } else if (args.serviceCronSync != null) {
+        buildCronSyncBody(maxUnattended: parsedMaxUnattended);
+      }
+    } on ArgumentError catch (e) {
+      stderr.writeln('${red}Error: ${e.message}$reset');
+      exit(2);
+    }
+    final cronKeys = getApiKeys(args.apiKey, argsPublicKey: args.publicKey, account: args.account);
+    final cronPk = cronKeys[0]!;
+    final cronSk = cronKeys[1];
+    if (args.serviceCron != null) {
+      final result = await serviceCronGet(args.serviceCron!, publicKey: cronPk, secretKey: cronSk);
+      printCronResult(result, 'Service cron', args.serviceJson);
+    } else if (args.serviceCronSet != null) {
+      final result = await serviceCronSet(
+        args.serviceCronSet!,
+        args.serviceCronSchedule!,
+        args.serviceCronCommand!,
+        maxUnattended: parsedMaxUnattended,
+        publicKey: cronPk,
+        secretKey: cronSk,
+      );
+      printCronResult(result, 'Service cron updated', args.serviceJson);
+    } else if (args.serviceCronSync != null) {
+      final result = await serviceCronSync(
+        args.serviceCronSync!,
+        maxUnattended: parsedMaxUnattended,
+        publicKey: cronPk,
+        secretKey: cronSk,
+      );
+      printCronResult(result, 'Service cron synced', args.serviceJson);
+    } else {
+      final result = await serviceCronClear(args.serviceCronClear!, publicKey: cronPk, secretKey: cronSk);
+      printCronResult(result, 'Service cron cleared', args.serviceJson);
+    }
+    return;
   }
   final keys = getApiKeys(args.apiKey, argsPublicKey: args.publicKey, account: args.account);
   final publicKey = keys[0]!;
@@ -3291,6 +3505,44 @@ Args parseArgs(List<String> argv) {
       case '--no-start':
         args.serviceNoStart = true;
         break;
+      case '--cron':
+        if (i + 1 >= argv.length || argv[i + 1].isEmpty || argv[i + 1].startsWith('-')) {
+          stderr.writeln('${red}Error: --cron requires a service ID$reset');
+          exit(2);
+        }
+        args.serviceCron = argv[++i];
+        break;
+      case '--cron-set':
+        if (i + 3 >= argv.length || argv[i + 1].isEmpty || argv[i + 1].startsWith('-')) {
+          stderr.writeln('${red}Error: --cron-set requires ID, SCHEDULE, and COMMAND$reset');
+          exit(2);
+        }
+        args.serviceCronSet = argv[i + 1];
+        args.serviceCronSchedule = argv[i + 2];
+        args.serviceCronCommand = argv[i + 3];
+        i += 3;
+        break;
+      case '--cron-sync':
+        if (i + 1 >= argv.length || argv[i + 1].isEmpty || argv[i + 1].startsWith('-')) {
+          stderr.writeln('${red}Error: --cron-sync requires a service ID$reset');
+          exit(2);
+        }
+        args.serviceCronSync = argv[++i];
+        break;
+      case '--cron-clear':
+        if (i + 1 >= argv.length || argv[i + 1].isEmpty || argv[i + 1].startsWith('-')) {
+          stderr.writeln('${red}Error: --cron-clear requires a service ID$reset');
+          exit(2);
+        }
+        args.serviceCronClear = argv[++i];
+        break;
+      case '--max-unattended':
+        if (i + 1 >= argv.length || argv[i + 1].isEmpty) {
+          stderr.writeln('${red}Error: --max-unattended requires an integer between 1 and 100$reset');
+          exit(2);
+        }
+        args.serviceMaxUnattended = argv[++i];
+        break;
       case 'env':
         if (args.command == 'service' && i + 1 < argv.length) {
           args.envAction = argv[++i];
@@ -3309,6 +3561,41 @@ Args parseArgs(List<String> argv) {
       default:
         if (flag.startsWith('--os=')) {
           args.targetOs = normalizeTargetOs(flag.substring(5));
+        } else if (flag.startsWith('--fork=')) {
+          final v = flag.substring('--fork='.length);
+          if (v.isEmpty) {
+            stderr.writeln('${red}Error: --fork requires a service ID$reset');
+            exit(2);
+          }
+          args.serviceFork = v;
+        } else if (flag.startsWith('--cron=')) {
+          final v = flag.substring('--cron='.length);
+          if (v.isEmpty) {
+            stderr.writeln('${red}Error: --cron requires a service ID$reset');
+            exit(2);
+          }
+          args.serviceCron = v;
+        } else if (flag.startsWith('--cron-sync=')) {
+          final v = flag.substring('--cron-sync='.length);
+          if (v.isEmpty) {
+            stderr.writeln('${red}Error: --cron-sync requires a service ID$reset');
+            exit(2);
+          }
+          args.serviceCronSync = v;
+        } else if (flag.startsWith('--cron-clear=')) {
+          final v = flag.substring('--cron-clear='.length);
+          if (v.isEmpty) {
+            stderr.writeln('${red}Error: --cron-clear requires a service ID$reset');
+            exit(2);
+          }
+          args.serviceCronClear = v;
+        } else if (flag.startsWith('--max-unattended=')) {
+          final v = flag.substring('--max-unattended='.length);
+          if (v.isEmpty) {
+            stderr.writeln('${red}Error: --max-unattended requires an integer between 1 and 100$reset');
+            exit(2);
+          }
+          args.serviceMaxUnattended = v;
         } else if (flag.startsWith('--account=')) {
           final parsedAcct = _parseAccountIndex(flag.substring('--account='.length));
           if (parsedAcct == null) {
@@ -3392,7 +3679,12 @@ Service options:
   --dump-file FILE      File to save bootstrap (with --dump-bootstrap)
   --fork ID             Fork service into a new service (with --name, --ports, -v, -n, --no-start, --json)
   --no-start            Create forked service without starting it (with --fork)
-  --json                Output raw JSON response (with --fork)
+  --cron ID             Get service cron configuration and recent runs
+  --cron-set ID SCHEDULE COMMAND  Set service cron entry
+  --cron-sync ID        Sync cron entries from /etc/crontabs/root
+  --cron-clear ID       Clear all cron entries for service
+  --max-unattended N    Max unattended cron runs 1-100 (with --cron-set/--cron-sync)
+  --json                Output raw JSON response (with --fork/--cron*)
 
 Service env commands:
   env status ID     Show vault status

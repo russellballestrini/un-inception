@@ -707,6 +707,99 @@ defmodule Un do
   end
 
   @doc """
+  Get a service's cron entries (GET /services/:id/cron).
+  """
+  @spec service_cron_get(String.t(), keyword()) :: String.t()
+  def service_cron_get(service_id, opts \\ []) do
+    sid = validate_resource_id!(service_id)
+    api_get("/services/#{sid}/cron", opts)
+  end
+
+  @doc """
+  Set a service's cron entries (PUT /services/:id/cron).
+
+  Accepts either `(service_id, schedule, command, opts)` or `(service_id, entries, opts)`
+  where `entries` is a non-empty list of maps with `:schedule`/`"schedule"` and `:command`/`"command"`.
+  """
+  def service_cron_set(service_id, entries) when is_list(entries) do
+    service_cron_set(service_id, entries, [])
+  end
+
+  def service_cron_set(service_id, entries, opts) when is_list(entries) and is_list(opts) do
+    sid = validate_resource_id!(service_id)
+    entries_json = encode_cron_entries!(entries)
+    mu_part = encode_max_unattended_part!(Keyword.get(opts, :max_unattended))
+    json = "{\"entries\":[#{entries_json}]#{mu_part}}"
+    api_put("/services/#{sid}/cron", json, opts)
+  end
+
+  def service_cron_set(service_id, schedule, command) do
+    service_cron_set(service_id, schedule, command, [])
+  end
+
+  def service_cron_set(service_id, schedule, command, opts) do
+    sid = validate_resource_id!(service_id)
+
+    if not is_binary(schedule) or schedule == "" or not is_binary(command) or command == "" do
+      raise ArgumentError, "schedule and command must be non-empty strings"
+    end
+
+    mu_part = encode_max_unattended_part!(Keyword.get(opts, :max_unattended))
+
+    json =
+      "{\"entries\":[{\"schedule\":\"#{escape_json(schedule)}\",\"command\":\"#{escape_json(command)}\"}]#{mu_part}}"
+
+    api_put("/services/#{sid}/cron", json, opts)
+  end
+
+  @doc """
+  Sync cron entries from /etc/crontabs/root (PUT /services/:id/cron with {"sync_crontab": true}).
+  """
+  @spec service_cron_sync(String.t(), keyword()) :: String.t()
+  def service_cron_sync(service_id, opts \\ []) do
+    sid = validate_resource_id!(service_id)
+    mu_part = encode_max_unattended_part!(Keyword.get(opts, :max_unattended))
+    json = "{\"sync_crontab\":true#{mu_part}}"
+    api_put("/services/#{sid}/cron", json, opts)
+  end
+
+  @doc """
+  Remove all cron entries for a service (DELETE /services/:id/cron).
+  """
+  @spec service_cron_clear(String.t(), keyword()) :: String.t()
+  def service_cron_clear(service_id, opts \\ []) do
+    sid = validate_resource_id!(service_id)
+    api_delete("/services/#{sid}/cron", opts)
+  end
+
+  defp encode_cron_entries!([]), do: raise(ArgumentError, "schedule and command are required")
+
+  defp encode_cron_entries!(entries) do
+    entries
+    |> Enum.map(fn e ->
+      s = if is_map(e), do: Map.get(e, :schedule) || Map.get(e, "schedule"), else: nil
+      c = if is_map(e), do: Map.get(e, :command) || Map.get(e, "command"), else: nil
+
+      if not is_binary(s) or s == "" or not is_binary(c) or c == "" do
+        raise ArgumentError, "schedule and command are required"
+      end
+
+      "{\"schedule\":\"#{escape_json(s)}\",\"command\":\"#{escape_json(c)}\"}"
+    end)
+    |> Enum.join(",")
+  end
+
+  defp encode_max_unattended_part!(nil), do: ""
+
+  defp encode_max_unattended_part!(v) when is_integer(v) and v >= 1 and v <= 100 do
+    ",\"max_unattended\":#{v}"
+  end
+
+  defp encode_max_unattended_part!(other) do
+    raise ArgumentError, "max_unattended must be an integer between 1 and 100 (got #{inspect(other)})"
+  end
+
+  @doc """
   Redeploy a service with optional new bootstrap.
   """
   @spec service_redeploy(String.t(), String.t() | nil, keyword()) :: boolean()
@@ -1589,6 +1682,12 @@ defmodule Un do
     output
   end
 
+  defp api_put(endpoint, json, opts) do
+    output = signed_curl(get_api_keys_from_opts(opts), "PUT", endpoint, json)
+    check_clock_drift(output)
+    output
+  end
+
   defp api_put_text(endpoint, body, opts) do
     output =
       signed_curl(get_api_keys_from_opts(opts), "PUT", endpoint, body,
@@ -1839,18 +1938,42 @@ defmodule Un do
   defp dispatch([]), do: print_usage()
   defp dispatch(["session" | rest]), do: session_command(rest)
   defp dispatch(["service" | rest]) do
-    has_fork = Enum.any?(rest, &(&1 == "--fork" or String.starts_with?(&1, "--fork=")))
-    has_no_start = "--no-start" in rest
+    counts = scan_service_fork_cron_flags(rest, %{
+      fork: 0,
+      cron: 0,
+      cron_set: 0,
+      cron_sync: 0,
+      cron_clear: 0,
+      no_start: false,
+      max_unattended: false
+    })
 
-    if has_no_start and not has_fork do
+    total = counts.fork + counts.cron + counts.cron_set + counts.cron_sync + counts.cron_clear
+
+    if total > 1 do
+      IO.puts(:stderr, "#{@red}Error: use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear#{@reset}")
+      System.halt(1)
+    end
+
+    if counts.max_unattended and counts.cron_set == 0 and counts.cron_sync == 0 do
+      IO.puts(:stderr, "#{@red}Error: --max-unattended applies to --cron-set or --cron-sync#{@reset}")
+      System.halt(1)
+    end
+
+    if counts.no_start and counts.fork == 0 do
       IO.puts(:stderr, "#{@red}Error: --no-start applies to --fork#{@reset}")
       System.halt(1)
     end
 
-    if has_fork do
-      handle_service_fork(rest)
-    else
-      service_command(rest)
+    cond do
+      counts.fork > 0 ->
+        handle_service_fork(rest)
+
+      counts.cron + counts.cron_set + counts.cron_sync + counts.cron_clear > 0 ->
+        handle_service_cron(rest)
+
+      true ->
+        service_command(rest)
     end
   end
   defp dispatch(["snapshot" | rest]), do: snapshot_command(rest)
@@ -1930,6 +2053,8 @@ defmodule Un do
     IO.puts("                --unfreeze-on-demand, --set-unfreeze-on-demand ID true|false")
     IO.puts("                --show-freeze-page ID, --no-show-freeze-page ID, --auto-unfreeze ID, --no-auto-unfreeze ID")
     IO.puts("                --fork ID [--name NAME] [--ports PORTS] [-v|--vcpu N] [-n|--network MODE] [--no-start] [--json]")
+    IO.puts("                --cron ID [--json], --cron-set ID \"SCHEDULE\" \"COMMAND\" [--max-unattended N] [--json]")
+    IO.puts("                --cron-sync ID [--max-unattended N] [--json], --cron-clear ID [--json]")
     IO.puts("Service env commands: status, set, export, delete")
     IO.puts("Snapshot options: --list, --info ID, --delete ID, --restore ID, --lock ID, --unlock ID, --clone ID --type TYPE")
     IO.puts("Image options: --list, --info ID, --delete ID, --lock ID, --unlock ID,")
@@ -2966,6 +3091,350 @@ defmodule Un do
 
   defp parse_service_fork_args([_ | rest], acc) do
     parse_service_fork_args(rest, acc)
+  end
+
+  defp scan_service_fork_cron_flags([], acc), do: acc
+  defp scan_service_fork_cron_flags(["--" | _], acc), do: acc
+
+  defp scan_service_fork_cron_flags(["--fork" | rest], acc) do
+    next = case rest do
+      [_ | tail] -> tail
+      [] -> []
+    end
+    scan_service_fork_cron_flags(next, %{acc | fork: acc.fork + 1})
+  end
+
+  defp scan_service_fork_cron_flags(["--fork=" <> _ | rest], acc) do
+    scan_service_fork_cron_flags(rest, %{acc | fork: acc.fork + 1})
+  end
+
+  defp scan_service_fork_cron_flags(["--no-start" | rest], acc) do
+    scan_service_fork_cron_flags(rest, %{acc | no_start: true})
+  end
+
+  defp scan_service_fork_cron_flags(["--cron" | rest], acc) do
+    next = case rest do
+      [_ | tail] -> tail
+      [] -> []
+    end
+    scan_service_fork_cron_flags(next, %{acc | cron: acc.cron + 1})
+  end
+
+  defp scan_service_fork_cron_flags(["--cron=" <> _ | rest], acc) do
+    scan_service_fork_cron_flags(rest, %{acc | cron: acc.cron + 1})
+  end
+
+  defp scan_service_fork_cron_flags(["--cron-set" | rest], acc) do
+    next = case rest do
+      [_, _, _ | tail] -> tail
+      _ -> []
+    end
+    scan_service_fork_cron_flags(next, %{acc | cron_set: acc.cron_set + 1})
+  end
+
+  defp scan_service_fork_cron_flags(["--cron-set=" <> _ | rest], acc) do
+    next = case rest do
+      [_, _ | tail] -> tail
+      _ -> []
+    end
+    scan_service_fork_cron_flags(next, %{acc | cron_set: acc.cron_set + 1})
+  end
+
+  defp scan_service_fork_cron_flags(["--cron-sync" | rest], acc) do
+    next = case rest do
+      [_ | tail] -> tail
+      [] -> []
+    end
+    scan_service_fork_cron_flags(next, %{acc | cron_sync: acc.cron_sync + 1})
+  end
+
+  defp scan_service_fork_cron_flags(["--cron-sync=" <> _ | rest], acc) do
+    scan_service_fork_cron_flags(rest, %{acc | cron_sync: acc.cron_sync + 1})
+  end
+
+  defp scan_service_fork_cron_flags(["--cron-clear" | rest], acc) do
+    next = case rest do
+      [_ | tail] -> tail
+      [] -> []
+    end
+    scan_service_fork_cron_flags(next, %{acc | cron_clear: acc.cron_clear + 1})
+  end
+
+  defp scan_service_fork_cron_flags(["--cron-clear=" <> _ | rest], acc) do
+    scan_service_fork_cron_flags(rest, %{acc | cron_clear: acc.cron_clear + 1})
+  end
+
+  defp scan_service_fork_cron_flags(["--max-unattended" | rest], acc) do
+    next = case rest do
+      [_ | tail] -> tail
+      [] -> []
+    end
+    scan_service_fork_cron_flags(next, %{acc | max_unattended: true})
+  end
+
+  defp scan_service_fork_cron_flags(["--max-unattended=" <> _ | rest], acc) do
+    scan_service_fork_cron_flags(rest, %{acc | max_unattended: true})
+  end
+
+  defp scan_service_fork_cron_flags([_ | rest], acc) do
+    scan_service_fork_cron_flags(rest, acc)
+  end
+
+  defp handle_service_cron(args) do
+    opts = parse_service_cron_args(args, %{
+      action: nil,
+      service_id: nil,
+      schedule: nil,
+      command: nil,
+      max_unattended: nil,
+      json: false
+    })
+
+    sid = cli_resource_id(opts.service_id)
+
+    case opts.action do
+      :cron ->
+        api_key = get_api_key()
+        response = curl_get(api_key, "/services/#{sid}/cron")
+
+        if opts.json do
+          IO.puts(response)
+        else
+          print_cron_state(response, opts.service_id)
+        end
+
+      :cron_set ->
+        if is_nil(opts.schedule) or opts.schedule == "" or is_nil(opts.command) or opts.command == "" do
+          IO.puts(:stderr, "#{@red}Error: --cron-set needs a non-empty schedule and command#{@reset}")
+          System.halt(1)
+        end
+
+        mu_part =
+          case opts.max_unattended do
+            nil -> ""
+            v -> ",\"max_unattended\":#{v}"
+          end
+
+        json =
+          "{\"entries\":[{\"schedule\":\"#{escape_json(opts.schedule)}\",\"command\":\"#{escape_json(opts.command)}\"}]#{mu_part}}"
+
+        api_key = get_api_key()
+        response = curl_put(api_key, "/services/#{sid}/cron", json)
+
+        if opts.json do
+          IO.puts(response)
+        else
+          IO.puts("#{@green}Cron updated#{@reset}")
+          print_cron_state(response, opts.service_id)
+        end
+
+      :cron_sync ->
+        mu_part =
+          case opts.max_unattended do
+            nil -> ""
+            v -> ",\"max_unattended\":#{v}"
+          end
+
+        json = "{\"sync_crontab\":true#{mu_part}}"
+        api_key = get_api_key()
+        response = curl_put(api_key, "/services/#{sid}/cron", json)
+
+        if opts.json do
+          IO.puts(response)
+        else
+          IO.puts("#{@green}Cron updated#{@reset}")
+          print_cron_state(response, opts.service_id)
+        end
+
+      :cron_clear ->
+        api_key = get_api_key()
+        response = curl_delete(api_key, "/services/#{sid}/cron")
+
+        if opts.json do
+          IO.puts(response)
+        else
+          IO.puts("#{@green}Cron cleared for #{opts.service_id}#{@reset}")
+        end
+    end
+  end
+
+  defp parse_cli_max_unattended(raw) do
+    if Regex.match?(~r/\A[0-9]+\z/, raw) do
+      case Integer.parse(raw) do
+        {n, ""} when n >= 1 and n <= 100 ->
+          n
+
+        _ ->
+          IO.puts(:stderr, "#{@red}Error: --max-unattended must be an integer between 1 and 100 (got '#{raw}')#{@reset}")
+          System.halt(1)
+      end
+    else
+      IO.puts(:stderr, "#{@red}Error: --max-unattended must be an integer between 1 and 100 (got '#{raw}')#{@reset}")
+      System.halt(1)
+    end
+  end
+
+  defp parse_service_cron_args([], acc), do: acc
+
+  defp parse_service_cron_args(["--cron", id | rest], acc) do
+    if id == "" or String.starts_with?(id, "-") do
+      IO.puts(:stderr, "#{@red}Error: --cron requires a service ID#{@reset}")
+      System.halt(1)
+    end
+
+    parse_service_cron_args(rest, %{acc | action: :cron, service_id: id})
+  end
+
+  defp parse_service_cron_args(["--cron"], _acc) do
+    IO.puts(:stderr, "#{@red}Error: --cron requires a service ID#{@reset}")
+    System.halt(1)
+  end
+
+  defp parse_service_cron_args(["--cron=" <> id | rest], acc) do
+    if id == "" or String.starts_with?(id, "-") do
+      IO.puts(:stderr, "#{@red}Error: --cron requires a service ID#{@reset}")
+      System.halt(1)
+    end
+
+    parse_service_cron_args(rest, %{acc | action: :cron, service_id: id})
+  end
+
+  defp parse_service_cron_args(["--cron-set", id, sched, cmd | rest], acc) do
+    if id == "" or String.starts_with?(id, "-") do
+      IO.puts(:stderr, "#{@red}Error: --cron-set requires ID, SCHEDULE, and COMMAND#{@reset}")
+      System.halt(1)
+    end
+
+    parse_service_cron_args(rest, %{acc | action: :cron_set, service_id: id, schedule: sched, command: cmd})
+  end
+
+  defp parse_service_cron_args(["--cron-set" | _], _acc) do
+    IO.puts(:stderr, "#{@red}Error: --cron-set requires ID, SCHEDULE, and COMMAND#{@reset}")
+    System.halt(1)
+  end
+
+  defp parse_service_cron_args(["--cron-set=" <> id, sched, cmd | rest], acc) do
+    if id == "" or String.starts_with?(id, "-") do
+      IO.puts(:stderr, "#{@red}Error: --cron-set requires ID, SCHEDULE, and COMMAND#{@reset}")
+      System.halt(1)
+    end
+
+    parse_service_cron_args(rest, %{acc | action: :cron_set, service_id: id, schedule: sched, command: cmd})
+  end
+
+  defp parse_service_cron_args(["--cron-set=" <> _ | _], _acc) do
+    IO.puts(:stderr, "#{@red}Error: --cron-set requires ID, SCHEDULE, and COMMAND#{@reset}")
+    System.halt(1)
+  end
+
+  defp parse_service_cron_args(["--cron-sync", id | rest], acc) do
+    if id == "" or String.starts_with?(id, "-") do
+      IO.puts(:stderr, "#{@red}Error: --cron-sync requires a service ID#{@reset}")
+      System.halt(1)
+    end
+
+    parse_service_cron_args(rest, %{acc | action: :cron_sync, service_id: id})
+  end
+
+  defp parse_service_cron_args(["--cron-sync"], _acc) do
+    IO.puts(:stderr, "#{@red}Error: --cron-sync requires a service ID#{@reset}")
+    System.halt(1)
+  end
+
+  defp parse_service_cron_args(["--cron-sync=" <> id | rest], acc) do
+    if id == "" or String.starts_with?(id, "-") do
+      IO.puts(:stderr, "#{@red}Error: --cron-sync requires a service ID#{@reset}")
+      System.halt(1)
+    end
+
+    parse_service_cron_args(rest, %{acc | action: :cron_sync, service_id: id})
+  end
+
+  defp parse_service_cron_args(["--cron-clear", id | rest], acc) do
+    if id == "" or String.starts_with?(id, "-") do
+      IO.puts(:stderr, "#{@red}Error: --cron-clear requires a service ID#{@reset}")
+      System.halt(1)
+    end
+
+    parse_service_cron_args(rest, %{acc | action: :cron_clear, service_id: id})
+  end
+
+  defp parse_service_cron_args(["--cron-clear"], _acc) do
+    IO.puts(:stderr, "#{@red}Error: --cron-clear requires a service ID#{@reset}")
+    System.halt(1)
+  end
+
+  defp parse_service_cron_args(["--cron-clear=" <> id | rest], acc) do
+    if id == "" or String.starts_with?(id, "-") do
+      IO.puts(:stderr, "#{@red}Error: --cron-clear requires a service ID#{@reset}")
+      System.halt(1)
+    end
+
+    parse_service_cron_args(rest, %{acc | action: :cron_clear, service_id: id})
+  end
+
+  defp parse_service_cron_args(["--max-unattended", raw | rest], acc) do
+    n = parse_cli_max_unattended(raw)
+    parse_service_cron_args(rest, %{acc | max_unattended: n})
+  end
+
+  defp parse_service_cron_args(["--max-unattended"], _acc) do
+    IO.puts(:stderr, "#{@red}Error: --max-unattended requires an integer between 1 and 100#{@reset}")
+    System.halt(1)
+  end
+
+  defp parse_service_cron_args(["--max-unattended=" <> raw | rest], acc) do
+    n = parse_cli_max_unattended(raw)
+    parse_service_cron_args(rest, %{acc | max_unattended: n})
+  end
+
+  defp parse_service_cron_args(["--json" | rest], acc) do
+    parse_service_cron_args(rest, %{acc | json: true})
+  end
+
+  defp parse_service_cron_args([_ | rest], acc) do
+    parse_service_cron_args(rest, acc)
+  end
+
+  defp print_cron_state(response, service_id) do
+    IO.puts("Cron for #{service_id}")
+
+    case Regex.run(~r/"paused"\s*:\s*(true|false)/, response) do
+      [_, "true"] ->
+        why = extract_json_value(response, "pause_reason") || extract_json_value(response, "paused_reason")
+        if why && why != "", do: IO.puts("  Paused: yes (#{why})"), else: IO.puts("  Paused: yes")
+
+      [_, "false"] ->
+        IO.puts("  Paused: no")
+
+      _ ->
+        :ok
+    end
+
+    runs = extract_json_int(response, "unattended_runs")
+    max_u = extract_json_int(response, "max_unattended")
+
+    if runs != nil or max_u != nil do
+      IO.puts("  Unattended runs: #{runs || 0}/#{max_u || "N/A"}")
+    end
+
+    nxt = extract_json_value(response, "next_run_at") || extract_json_value(response, "next_run")
+    IO.puts("  Next run: #{if nxt && nxt != "", do: nxt, else: "N/A"}")
+
+    entries =
+      Regex.scan(~r/\{[^{}]*"schedule"\s*:\s*"((?:[^"\\]|\\.)*)"[^{}]*\}/, response)
+      |> Enum.map(fn [obj, _] ->
+        {extract_json_value(obj, "schedule") || "?", extract_json_value(obj, "command") || ""}
+      end)
+
+    if entries == [] do
+      IO.puts("  Entries: none")
+    else
+      IO.puts("  Entries:")
+      Enum.each(entries, fn {sched, cmd} ->
+        IO.puts("    #{String.pad_trailing(sched, 16)} #{cmd}")
+      end)
+    end
   end
 
   defp handle_service_domains(args, flag, wire_key) do

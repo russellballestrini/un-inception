@@ -1120,6 +1120,64 @@ service_fork() {
     api_request "POST" "/services/$service_id/fork" "$body"
 }
 
+_valid_max_unattended() {
+    local val="$1"
+    if ! [[ "$val" =~ ^[0-9]+$ ]] || [ "$val" -lt 1 ] || [ "$val" -gt 100 ]; then
+        set_error "Invalid max_unattended: $val"
+        echo -e "${RED}Error: --max-unattended requires an integer 1-100, got: $val${RESET}" >&2
+        return 1
+    fi
+}
+
+service_cron_get() {
+    local service_id="$1"
+    _valid_id "$service_id" || return 1
+    api_request "GET" "/services/$service_id/cron" ""
+}
+
+service_cron_set() {
+    local service_id="$1"
+    local schedule="${2:-}"
+    local command="${3:-}"
+    local max_unattended="${4:-}"
+    _valid_id "$service_id" || return 1
+    if [ -z "${schedule//[[:space:]]/}" ]; then
+        set_error "Cron schedule must not be empty"
+        echo -e "${RED}Error: --cron-set schedule must not be empty${RESET}" >&2
+        return 1
+    fi
+    if [ -z "${command//[[:space:]]/}" ]; then
+        set_error "Cron command must not be empty"
+        echo -e "${RED}Error: --cron-set command must not be empty${RESET}" >&2
+        return 1
+    fi
+    local body
+    body=$(jq -nc --arg s "$schedule" --arg c "$command" '{"entries": [{"schedule": $s, "command": $c}]}')
+    if [ -n "$max_unattended" ]; then
+        _valid_max_unattended "$max_unattended" || return 1
+        body=$(printf '%s' "$body" | jq -c --argjson m "$max_unattended" '. + {"max_unattended": $m}')
+    fi
+    api_request "PUT" "/services/$service_id/cron" "$body"
+}
+
+service_cron_sync() {
+    local service_id="$1"
+    local max_unattended="${2:-}"
+    _valid_id "$service_id" || return 1
+    local body='{"sync_crontab":true}'
+    if [ -n "$max_unattended" ]; then
+        _valid_max_unattended "$max_unattended" || return 1
+        body=$(printf '%s' "$body" | jq -c --argjson m "$max_unattended" '. + {"max_unattended": $m}')
+    fi
+    api_request "PUT" "/services/$service_id/cron" "$body"
+}
+
+service_cron_clear() {
+    local service_id="$1"
+    _valid_id "$service_id" || return 1
+    api_request "DELETE" "/services/$service_id/cron" ""
+}
+
 # ============================================================================
 # Snapshot Functions (9)
 # ============================================================================
@@ -2333,6 +2391,11 @@ cmd_service() {
     local hot="false"
     local fork_no_start=0
     local service_json=0
+    local cron_schedule=""
+    local cron_command=""
+    local max_unattended=""
+    local max_unattended_set=0
+    local exclusive_count=0
     local svc_vcpu=""
     local svc_network=""
     local svc_unfreeze=""
@@ -2357,7 +2420,56 @@ cmd_service() {
                     echo -e "${RED}Error: --fork requires a service ID${RESET}" >&2
                     exit 2
                 fi
+                exclusive_count=$((exclusive_count + 1))
                 action="fork"; target="$2"; shift
+                ;;
+            --cron)
+                if [ $# -lt 2 ] || [ -z "${2:-}" ] || [[ "$2" == -* ]]; then
+                    echo -e "${RED}Error: --cron requires a service ID${RESET}" >&2
+                    exit 2
+                fi
+                exclusive_count=$((exclusive_count + 1))
+                action="cron-get"; target="$2"; shift
+                ;;
+            --cron-set)
+                if [ $# -lt 4 ] || [ -z "${2:-}" ] || [[ "$2" == -* ]]; then
+                    echo -e "${RED}Error: --cron-set requires <service_id> <schedule> <command>${RESET}" >&2
+                    exit 2
+                fi
+                if [ -z "${3//[[:space:]]/}" ]; then
+                    echo -e "${RED}Error: --cron-set schedule must not be empty${RESET}" >&2
+                    exit 2
+                fi
+                if [ -z "${4//[[:space:]]/}" ]; then
+                    echo -e "${RED}Error: --cron-set command must not be empty${RESET}" >&2
+                    exit 2
+                fi
+                exclusive_count=$((exclusive_count + 1))
+                action="cron-set"; target="$2"; cron_schedule="$3"; cron_command="$4"; shift 3
+                ;;
+            --cron-sync)
+                if [ $# -lt 2 ] || [ -z "${2:-}" ] || [[ "$2" == -* ]]; then
+                    echo -e "${RED}Error: --cron-sync requires a service ID${RESET}" >&2
+                    exit 2
+                fi
+                exclusive_count=$((exclusive_count + 1))
+                action="cron-sync"; target="$2"; shift
+                ;;
+            --cron-clear)
+                if [ $# -lt 2 ] || [ -z "${2:-}" ] || [[ "$2" == -* ]]; then
+                    echo -e "${RED}Error: --cron-clear requires a service ID${RESET}" >&2
+                    exit 2
+                fi
+                exclusive_count=$((exclusive_count + 1))
+                action="cron-clear"; target="$2"; shift
+                ;;
+            --max-unattended)
+                if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+                    echo -e "${RED}Error: --max-unattended requires an integer 1-100${RESET}" >&2
+                    exit 2
+                fi
+                _valid_max_unattended "$2" || exit 2
+                max_unattended="$2"; max_unattended_set=1; shift
                 ;;
             --no-start) fork_no_start=1 ;;
             --json) service_json=1 ;;
@@ -2531,8 +2643,18 @@ cmd_service() {
         shift
     done
 
+    if [ "$exclusive_count" -gt 1 ]; then
+        echo -e "${RED}Error: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified${RESET}" >&2
+        exit 2
+    fi
+
     if [ "$fork_no_start" -eq 1 ] && [ "$action" != "fork" ]; then
         echo -e "${RED}Error: --no-start applies to --fork${RESET}" >&2
+        exit 2
+    fi
+
+    if [ "$max_unattended_set" -eq 1 ] && [ "$action" != "cron-set" ] && [ "$action" != "cron-sync" ]; then
+        echo -e "${RED}Error: --max-unattended applies only to --cron-set or --cron-sync${RESET}" >&2
         exit 2
     fi
 
@@ -2776,6 +2898,47 @@ cmd_service() {
                     ] | .[]'
             fi
             ;;
+        cron-get)
+            local result
+            result=$(service_cron_get "$target") || exit 1
+            if [ "$service_json" -eq 1 ]; then
+                printf '%s\n' "$result"
+            else
+                printf '%s' "$result" | jq -r '
+                    if (.entries // [] | length) == 0 then
+                        "No cron entries configured"
+                    else
+                        (.entries[] | "  \(.schedule)  \(.command)")
+                    end' 2>/dev/null || printf '%s\n' "$result"
+            fi
+            ;;
+        cron-set)
+            local result
+            result=$(service_cron_set "$target" "$cron_schedule" "$cron_command" "$max_unattended") || exit 1
+            if [ "$service_json" -eq 1 ]; then
+                printf '%s\n' "$result"
+            else
+                echo -e "${GREEN}Cron schedule updated: $target${RESET}"
+            fi
+            ;;
+        cron-sync)
+            local result
+            result=$(service_cron_sync "$target" "$max_unattended") || exit 1
+            if [ "$service_json" -eq 1 ]; then
+                printf '%s\n' "$result"
+            else
+                echo -e "${GREEN}Crontab synced: $target${RESET}"
+            fi
+            ;;
+        cron-clear)
+            local result
+            result=$(service_cron_clear "$target") || exit 1
+            if [ "$service_json" -eq 1 ]; then
+                printf '%s\n' "$result"
+            else
+                echo -e "${GREEN}Cron schedule cleared: $target${RESET}"
+            fi
+            ;;
         *)
             if [ -n "$name" ]; then
                 if [ -n "$svc_vcpu" ]; then
@@ -2789,7 +2952,7 @@ cmd_service() {
                 echo -e "${GREEN}Service created${RESET}"
                 echo "$result" | jq -r '"ID: \(.service_id // .id)\nName: \(.name)"'
             else
-                echo "Usage: bash un.sh service --list|--info ID|--destroy ID|--add-domain ID --domains D|--remove-domain ID --domains D|--set-domains ID --domains D|--logs ID|--tail ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--redeploy ID|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--show-freeze-page ID|--no-show-freeze-page ID|--auto-unfreeze ID|--no-auto-unfreeze ID|--fork ID [--name NAME] [--ports P] [-v N] [-n MODE] [--no-start] [--json]|--name NAME [--unfreeze-on-demand]" >&2
+                echo "Usage: bash un.sh service --list|--info ID|--destroy ID|--add-domain ID --domains D|--remove-domain ID --domains D|--set-domains ID --domains D|--logs ID|--tail ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--redeploy ID|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--show-freeze-page ID|--no-show-freeze-page ID|--auto-unfreeze ID|--no-auto-unfreeze ID|--fork ID [--name NAME] [--ports P] [-v N] [-n MODE] [--no-start] [--json]|--cron ID [--json]|--cron-set ID SCHEDULE COMMAND [--max-unattended N] [--json]|--cron-sync ID [--max-unattended N] [--json]|--cron-clear ID [--json]|--name NAME [--unfreeze-on-demand]" >&2
                 exit 1
             fi
             ;;
@@ -3037,7 +3200,16 @@ Service options:
   --snapshot ID Create snapshot of service (with --snapshot-name, --hot)
   --fork ID     Fork service into a new service (--name, --ports, -v, -n, --no-start, --json)
   --no-start    Create forked service without starting it (with --fork)
-  --json        Output raw JSON response (with --fork)
+  --cron ID     Show service cron schedule (optional: --json)
+  --cron-set ID SCHEDULE COMMAND
+                Set service cron entry (optional: --max-unattended N, --json)
+  --cron-sync ID
+                Sync crontab from service (optional: --max-unattended N, --json)
+  --cron-clear ID
+                Clear service cron schedule (optional: --json)
+  --max-unattended N
+                Max consecutive unattended cron wakes 1-100 (with --cron-set or --cron-sync)
+  --json        Output raw JSON response (with --fork, --cron*)
   --freeze ID   Freeze service
   --unfreeze ID Unfreeze service
   --lock ID     Lock service

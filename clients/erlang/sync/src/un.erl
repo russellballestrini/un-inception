@@ -413,6 +413,56 @@ validate_fork_ports_lib(Other) ->
 to_str(V) when is_binary(V) -> binary_to_list(V);
 to_str(V) when is_list(V) -> V.
 
+%% @doc Get a service's cron entries (GET /services/:id/cron).
+service_cron_get(ServiceId) -> service_cron_get(ServiceId, #{}).
+service_cron_get(ServiceId, Opts) ->
+    Sid = rid(ServiceId),
+    api_get("/services/" ++ Sid ++ "/cron", Opts).
+
+%% @doc Set a service's cron entries (PUT /services/:id/cron).
+service_cron_set(ServiceId, Schedule, Command) ->
+    service_cron_set(ServiceId, Schedule, Command, #{}).
+service_cron_set(ServiceId, Schedule, Command, Opts) ->
+    Sid = rid(ServiceId),
+    SchedStr = case Schedule of
+        S when is_binary(S) -> binary_to_list(S);
+        S when is_list(S) -> S;
+        OtherS -> erlang:error({invalid_schedule, OtherS})
+    end,
+    CmdStr = case Command of
+        C when is_binary(C) -> binary_to_list(C);
+        C when is_list(C) -> C;
+        OtherC -> erlang:error({invalid_command, OtherC})
+    end,
+    case SchedStr =:= "" orelse CmdStr =:= "" of
+        true -> erlang:error(schedule_and_command_required);
+        false -> ok
+    end,
+    MuPart = encode_max_unattended_lib(maps:get(max_unattended, Opts, undefined)),
+    Json = "{\"entries\":[{\"schedule\":\"" ++ escape_json(SchedStr) ++
+           "\",\"command\":\"" ++ escape_json(CmdStr) ++ "\"}]" ++ MuPart ++ "}",
+    api_put("/services/" ++ Sid ++ "/cron", Json, Opts).
+
+%% @doc Sync cron entries from /etc/crontabs/root (PUT /services/:id/cron with {"sync_crontab": true}).
+service_cron_sync(ServiceId) -> service_cron_sync(ServiceId, #{}).
+service_cron_sync(ServiceId, Opts) ->
+    Sid = rid(ServiceId),
+    MuPart = encode_max_unattended_lib(maps:get(max_unattended, Opts, undefined)),
+    Json = "{\"sync_crontab\":true" ++ MuPart ++ "}",
+    api_put("/services/" ++ Sid ++ "/cron", Json, Opts).
+
+%% @doc Remove all cron entries for a service (DELETE /services/:id/cron).
+service_cron_clear(ServiceId) -> service_cron_clear(ServiceId, #{}).
+service_cron_clear(ServiceId, Opts) ->
+    Sid = rid(ServiceId),
+    api_delete("/services/" ++ Sid ++ "/cron", Opts).
+
+encode_max_unattended_lib(undefined) -> "";
+encode_max_unattended_lib(V) when is_integer(V), V >= 1, V =< 100 ->
+    ",\"max_unattended\":" ++ integer_to_list(V);
+encode_max_unattended_lib(Other) ->
+    erlang:error({invalid_max_unattended, Other}).
+
 %% @doc Redeploy a service.
 service_redeploy(ServiceId) -> service_redeploy(ServiceId, undefined, #{}).
 service_redeploy(ServiceId, Bootstrap) -> service_redeploy(ServiceId, Bootstrap, #{}).
@@ -1097,6 +1147,11 @@ api_patch(Endpoint, Json, Opts) ->
     check_clock_drift_error(Result),
     Result.
 
+api_put(Endpoint, Json, Opts) ->
+    Result = signed_curl(get_api_keys_from_opts(Opts), "PUT", Endpoint, Json, #{}),
+    check_clock_drift_error(Result),
+    Result.
+
 api_put_text(Endpoint, Body, Opts) ->
     Result = signed_curl(get_api_keys_from_opts(Opts), "PUT", Endpoint, Body,
                          #{content_type => "text/plain", curl_args => " -w '\\n%{http_code}'",
@@ -1272,7 +1327,7 @@ dispatch([]) ->
     io:format("  --account N    Use accounts.csv row N (bypasses env vars)~n"),
     io:format("  --os OS        Target OS: linux (default) or freebsd (execute, session, service)~n"),
     io:format("Session options: --list, --kill ID, --freeze ID, --unfreeze ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --tmux, --screen, --snapshot ID, --restore ID~n"),
-    io:format("Service options: --list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID, --lock ID, --unlock ID, --show-freeze-page ID, --no-show-freeze-page ID, --auto-unfreeze ID, --no-auto-unfreeze ID, --add-domain ID --domains DOMAINS, --remove-domain ID --domains DOMAINS, --set-domains ID --domains DOMAINS, --fork ID [--name NAME] [--ports PORTS] [-v|--vcpu N] [-n|--network MODE] [--no-start] [--json], --dump-bootstrap ID [FILE], --dump-file FILE, --name NAME~n"),
+    io:format("Service options: --list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID, --lock ID, --unlock ID, --show-freeze-page ID, --no-show-freeze-page ID, --auto-unfreeze ID, --no-auto-unfreeze ID, --add-domain ID --domains DOMAINS, --remove-domain ID --domains DOMAINS, --set-domains ID --domains DOMAINS, --fork ID [--name NAME] [--ports PORTS] [-v|--vcpu N] [-n|--network MODE] [--no-start] [--json], --cron ID [--json], --cron-set ID \"SCHEDULE\" \"COMMAND\" [--max-unattended N] [--json], --cron-sync ID [--max-unattended N] [--json], --cron-clear ID [--json], --dump-bootstrap ID [FILE], --dump-file FILE, --name NAME~n"),
     io:format("Snapshot options: --list, --info ID, --delete ID, --restore ID, --lock ID, --unlock ID, --clone ID --type TYPE~n"),
     halt(1);
 
@@ -1280,17 +1335,43 @@ dispatch(["session" | Rest]) ->
     session_command(Rest);
 
 dispatch(["service" | Rest]) ->
-    HasFork = lists:any(fun(A) -> A =:= "--fork" orelse lists:prefix("--fork=", A) end, Rest),
-    HasNoStart = lists:member("--no-start", Rest),
-    case HasNoStart andalso not HasFork of
+    Counts = scan_service_fork_cron_flags(Rest, #{
+        fork => 0,
+        cron => 0,
+        cron_set => 0,
+        cron_sync => 0,
+        cron_clear => 0,
+        no_start => false,
+        max_unattended => false
+    }),
+    ForkN = maps:get(fork, Counts),
+    CronN = maps:get(cron, Counts),
+    CronSetN = maps:get(cron_set, Counts),
+    CronSyncN = maps:get(cron_sync, Counts),
+    CronClearN = maps:get(cron_clear, Counts),
+    Total = ForkN + CronN + CronSetN + CronSyncN + CronClearN,
+    case Total > 1 of
+        true ->
+            io:format(standard_error, "\033[31mError: use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear\033[0m~n", []),
+            halt(1);
+        false -> ok
+    end,
+    case maps:get(max_unattended, Counts) andalso CronSetN =:= 0 andalso CronSyncN =:= 0 of
+        true ->
+            io:format(standard_error, "\033[31mError: --max-unattended applies to --cron-set or --cron-sync\033[0m~n", []),
+            halt(1);
+        false -> ok
+    end,
+    case maps:get(no_start, Counts) andalso ForkN =:= 0 of
         true ->
             io:format(standard_error, "\033[31mError: --no-start applies to --fork\033[0m~n", []),
             halt(1);
         false -> ok
     end,
-    case HasFork of
-        true -> cli_service_fork(Rest);
-        false -> service_command(Rest)
+    if
+        ForkN > 0 -> cli_service_fork(Rest);
+        CronN + CronSetN + CronSyncN + CronClearN > 0 -> cli_service_cron(Rest);
+        true -> service_command(Rest)
     end;
 
 dispatch(["snapshot" | Rest]) ->
@@ -4096,6 +4177,285 @@ parse_service_fork_args(["--json" | Rest], Acc) ->
     parse_service_fork_args(Rest, Acc#{json => true});
 parse_service_fork_args([_ | Rest], Acc) ->
     parse_service_fork_args(Rest, Acc).
+
+scan_service_fork_cron_flags([], Acc) -> Acc;
+scan_service_fork_cron_flags(["--" | _], Acc) -> Acc;
+scan_service_fork_cron_flags(["--fork" | Rest], Acc) ->
+    Next = case Rest of [_ | Tail] -> Tail; [] -> [] end,
+    scan_service_fork_cron_flags(Next, Acc#{fork => maps:get(fork, Acc) + 1});
+scan_service_fork_cron_flags(["--fork=" ++ _ | Rest], Acc) ->
+    scan_service_fork_cron_flags(Rest, Acc#{fork => maps:get(fork, Acc) + 1});
+scan_service_fork_cron_flags(["--no-start" | Rest], Acc) ->
+    scan_service_fork_cron_flags(Rest, Acc#{no_start => true});
+scan_service_fork_cron_flags(["--cron" | Rest], Acc) ->
+    Next = case Rest of [_ | Tail] -> Tail; [] -> [] end,
+    scan_service_fork_cron_flags(Next, Acc#{cron => maps:get(cron, Acc) + 1});
+scan_service_fork_cron_flags(["--cron=" ++ _ | Rest], Acc) ->
+    scan_service_fork_cron_flags(Rest, Acc#{cron => maps:get(cron, Acc) + 1});
+scan_service_fork_cron_flags(["--cron-set" | Rest], Acc) ->
+    Next = case Rest of [_, _, _ | Tail] -> Tail; _ -> [] end,
+    scan_service_fork_cron_flags(Next, Acc#{cron_set => maps:get(cron_set, Acc) + 1});
+scan_service_fork_cron_flags(["--cron-set=" ++ _ | Rest], Acc) ->
+    Next = case Rest of [_, _ | Tail] -> Tail; _ -> [] end,
+    scan_service_fork_cron_flags(Next, Acc#{cron_set => maps:get(cron_set, Acc) + 1});
+scan_service_fork_cron_flags(["--cron-sync" | Rest], Acc) ->
+    Next = case Rest of [_ | Tail] -> Tail; [] -> [] end,
+    scan_service_fork_cron_flags(Next, Acc#{cron_sync => maps:get(cron_sync, Acc) + 1});
+scan_service_fork_cron_flags(["--cron-sync=" ++ _ | Rest], Acc) ->
+    scan_service_fork_cron_flags(Rest, Acc#{cron_sync => maps:get(cron_sync, Acc) + 1});
+scan_service_fork_cron_flags(["--cron-clear" | Rest], Acc) ->
+    Next = case Rest of [_ | Tail] -> Tail; [] -> [] end,
+    scan_service_fork_cron_flags(Next, Acc#{cron_clear => maps:get(cron_clear, Acc) + 1});
+scan_service_fork_cron_flags(["--cron-clear=" ++ _ | Rest], Acc) ->
+    scan_service_fork_cron_flags(Rest, Acc#{cron_clear => maps:get(cron_clear, Acc) + 1});
+scan_service_fork_cron_flags(["--max-unattended" | Rest], Acc) ->
+    Next = case Rest of [_ | Tail] -> Tail; [] -> [] end,
+    scan_service_fork_cron_flags(Next, Acc#{max_unattended => true});
+scan_service_fork_cron_flags(["--max-unattended=" ++ _ | Rest], Acc) ->
+    scan_service_fork_cron_flags(Rest, Acc#{max_unattended => true});
+scan_service_fork_cron_flags([_ | Rest], Acc) ->
+    scan_service_fork_cron_flags(Rest, Acc).
+
+cli_service_cron(Args) ->
+    Opts = parse_service_cron_args(Args, #{
+        action => undefined,
+        service_id => undefined,
+        schedule => undefined,
+        command => undefined,
+        max_unattended => undefined,
+        json => false
+    }),
+    ServiceId = maps:get(service_id, Opts),
+    Sid = rid(ServiceId),
+    MuPart = case maps:get(max_unattended, Opts) of
+        undefined -> "";
+        N -> ",\"max_unattended\":" ++ integer_to_list(N)
+    end,
+    JsonOut = maps:get(json, Opts),
+    case maps:get(action, Opts) of
+        cron ->
+            ApiKey = get_api_key(),
+            Response = curl_get(ApiKey, "/services/" ++ Sid ++ "/cron"),
+            case JsonOut of
+                true -> io:format("~s~n", [Response]);
+                false -> print_cron_state(Response, ServiceId)
+            end;
+        cron_set ->
+            Sched = maps:get(schedule, Opts),
+            Cmd = maps:get(command, Opts),
+            case Sched =:= undefined orelse Sched =:= "" orelse Cmd =:= undefined orelse Cmd =:= "" of
+                true ->
+                    io:format(standard_error, "\033[31mError: --cron-set needs a non-empty schedule and command\033[0m~n", []),
+                    halt(1);
+                false -> ok
+            end,
+            Json = "{\"entries\":[{\"schedule\":\"" ++ escape_json(Sched) ++
+                   "\",\"command\":\"" ++ escape_json(Cmd) ++ "\"}]" ++ MuPart ++ "}",
+            ApiKey = get_api_key(),
+            TmpFile = write_temp_file(Json),
+            Response = curl_put(ApiKey, "/services/" ++ Sid ++ "/cron", TmpFile),
+            file:delete(TmpFile),
+            case JsonOut of
+                true -> io:format("~s~n", [Response]);
+                false ->
+                    io:format("\033[32mCron updated\033[0m~n"),
+                    print_cron_state(Response, ServiceId)
+            end;
+        cron_sync ->
+            Json = "{\"sync_crontab\":true" ++ MuPart ++ "}",
+            ApiKey = get_api_key(),
+            TmpFile = write_temp_file(Json),
+            Response = curl_put(ApiKey, "/services/" ++ Sid ++ "/cron", TmpFile),
+            file:delete(TmpFile),
+            case JsonOut of
+                true -> io:format("~s~n", [Response]);
+                false ->
+                    io:format("\033[32mCron updated\033[0m~n"),
+                    print_cron_state(Response, ServiceId)
+            end;
+        cron_clear ->
+            ApiKey = get_api_key(),
+            Response = curl_delete(ApiKey, "/services/" ++ Sid ++ "/cron"),
+            case JsonOut of
+                true -> io:format("~s~n", [Response]);
+                false -> io:format("\033[32mCron cleared for ~s\033[0m~n", [ServiceId])
+            end
+    end.
+
+parse_cli_max_unattended(Raw) ->
+    AllDigits = Raw =/= "" andalso lists:all(fun(C) -> C >= $0 andalso C =< $9 end, Raw),
+    case AllDigits of
+        true ->
+            N = list_to_integer(Raw),
+            if
+                N >= 1, N =< 100 -> N;
+                true ->
+                    io:format(standard_error, "\033[31mError: --max-unattended must be an integer between 1 and 100 (got '~s')\033[0m~n", [Raw]),
+                    halt(1)
+            end;
+        false ->
+            io:format(standard_error, "\033[31mError: --max-unattended must be an integer between 1 and 100 (got '~s')\033[0m~n", [Raw]),
+            halt(1)
+    end.
+
+parse_service_cron_args([], Acc) ->
+    Acc;
+parse_service_cron_args(["--cron", Id | Rest], Acc) ->
+    case Id of
+        "" ->
+            io:format(standard_error, "\033[31mError: --cron requires a service ID\033[0m~n", []),
+            halt(1);
+        [$- | _] ->
+            io:format(standard_error, "\033[31mError: --cron requires a service ID\033[0m~n", []),
+            halt(1);
+        _ ->
+            parse_service_cron_args(Rest, Acc#{action => cron, service_id => Id})
+    end;
+parse_service_cron_args(["--cron"], _Acc) ->
+    io:format(standard_error, "\033[31mError: --cron requires a service ID\033[0m~n", []),
+    halt(1);
+parse_service_cron_args(["--cron=" ++ Id | Rest], Acc) ->
+    case Id of
+        "" ->
+            io:format(standard_error, "\033[31mError: --cron requires a service ID\033[0m~n", []),
+            halt(1);
+        [$- | _] ->
+            io:format(standard_error, "\033[31mError: --cron requires a service ID\033[0m~n", []),
+            halt(1);
+        _ ->
+            parse_service_cron_args(Rest, Acc#{action => cron, service_id => Id})
+    end;
+parse_service_cron_args(["--cron-set", Id, Sched, Cmd | Rest], Acc) ->
+    case Id of
+        "" ->
+            io:format(standard_error, "\033[31mError: --cron-set requires ID, SCHEDULE, and COMMAND\033[0m~n", []),
+            halt(1);
+        [$- | _] ->
+            io:format(standard_error, "\033[31mError: --cron-set requires ID, SCHEDULE, and COMMAND\033[0m~n", []),
+            halt(1);
+        _ ->
+            parse_service_cron_args(Rest, Acc#{action => cron_set, service_id => Id, schedule => Sched, command => Cmd})
+    end;
+parse_service_cron_args(["--cron-set" | _], _Acc) ->
+    io:format(standard_error, "\033[31mError: --cron-set requires ID, SCHEDULE, and COMMAND\033[0m~n", []),
+    halt(1);
+parse_service_cron_args(["--cron-set=" ++ Id, Sched, Cmd | Rest], Acc) ->
+    case Id of
+        "" ->
+            io:format(standard_error, "\033[31mError: --cron-set requires ID, SCHEDULE, and COMMAND\033[0m~n", []),
+            halt(1);
+        [$- | _] ->
+            io:format(standard_error, "\033[31mError: --cron-set requires ID, SCHEDULE, and COMMAND\033[0m~n", []),
+            halt(1);
+        _ ->
+            parse_service_cron_args(Rest, Acc#{action => cron_set, service_id => Id, schedule => Sched, command => Cmd})
+    end;
+parse_service_cron_args(["--cron-set=" ++ _ | _], _Acc) ->
+    io:format(standard_error, "\033[31mError: --cron-set requires ID, SCHEDULE, and COMMAND\033[0m~n", []),
+    halt(1);
+parse_service_cron_args(["--cron-sync", Id | Rest], Acc) ->
+    case Id of
+        "" ->
+            io:format(standard_error, "\033[31mError: --cron-sync requires a service ID\033[0m~n", []),
+            halt(1);
+        [$- | _] ->
+            io:format(standard_error, "\033[31mError: --cron-sync requires a service ID\033[0m~n", []),
+            halt(1);
+        _ ->
+            parse_service_cron_args(Rest, Acc#{action => cron_sync, service_id => Id})
+    end;
+parse_service_cron_args(["--cron-sync"], _Acc) ->
+    io:format(standard_error, "\033[31mError: --cron-sync requires a service ID\033[0m~n", []),
+    halt(1);
+parse_service_cron_args(["--cron-sync=" ++ Id | Rest], Acc) ->
+    case Id of
+        "" ->
+            io:format(standard_error, "\033[31mError: --cron-sync requires a service ID\033[0m~n", []),
+            halt(1);
+        [$- | _] ->
+            io:format(standard_error, "\033[31mError: --cron-sync requires a service ID\033[0m~n", []),
+            halt(1);
+        _ ->
+            parse_service_cron_args(Rest, Acc#{action => cron_sync, service_id => Id})
+    end;
+parse_service_cron_args(["--cron-clear", Id | Rest], Acc) ->
+    case Id of
+        "" ->
+            io:format(standard_error, "\033[31mError: --cron-clear requires a service ID\033[0m~n", []),
+            halt(1);
+        [$- | _] ->
+            io:format(standard_error, "\033[31mError: --cron-clear requires a service ID\033[0m~n", []),
+            halt(1);
+        _ ->
+            parse_service_cron_args(Rest, Acc#{action => cron_clear, service_id => Id})
+    end;
+parse_service_cron_args(["--cron-clear"], _Acc) ->
+    io:format(standard_error, "\033[31mError: --cron-clear requires a service ID\033[0m~n", []),
+    halt(1);
+parse_service_cron_args(["--cron-clear=" ++ Id | Rest], Acc) ->
+    case Id of
+        "" ->
+            io:format(standard_error, "\033[31mError: --cron-clear requires a service ID\033[0m~n", []),
+            halt(1);
+        [$- | _] ->
+            io:format(standard_error, "\033[31mError: --cron-clear requires a service ID\033[0m~n", []),
+            halt(1);
+        _ ->
+            parse_service_cron_args(Rest, Acc#{action => cron_clear, service_id => Id})
+    end;
+parse_service_cron_args(["--max-unattended", Raw | Rest], Acc) ->
+    N = parse_cli_max_unattended(Raw),
+    parse_service_cron_args(Rest, Acc#{max_unattended => N});
+parse_service_cron_args(["--max-unattended"], _Acc) ->
+    io:format(standard_error, "\033[31mError: --max-unattended requires an integer between 1 and 100\033[0m~n", []),
+    halt(1);
+parse_service_cron_args(["--max-unattended=" ++ Raw | Rest], Acc) ->
+    N = parse_cli_max_unattended(Raw),
+    parse_service_cron_args(Rest, Acc#{max_unattended => N});
+parse_service_cron_args(["--json" | Rest], Acc) ->
+    parse_service_cron_args(Rest, Acc#{json => true});
+parse_service_cron_args([_ | Rest], Acc) ->
+    parse_service_cron_args(Rest, Acc).
+
+print_cron_state(Response, ServiceId) ->
+    io:format("Cron for ~s~n", [ServiceId]),
+    case re:run(Response, "\"paused\"\\s*:\\s*(true|false)", [{capture, [1], list}]) of
+        {match, ["true"]} ->
+            Why0 = extract_json_field(Response, "pause_reason"),
+            Why = case Why0 of "" -> extract_json_field(Response, "paused_reason"); _ -> Why0 end,
+            case Why of
+                "" -> io:format("  Paused: yes~n");
+                _ -> io:format("  Paused: yes (~s)~n", [Why])
+            end;
+        {match, ["false"]} ->
+            io:format("  Paused: no~n");
+        nomatch ->
+            ok
+    end,
+    RunsMatch = re:run(Response, "\"unattended_runs\"\\s*:\\s*([0-9]+)", [{capture, [1], list}]),
+    MaxMatch = re:run(Response, "\"max_unattended\"\\s*:\\s*([0-9]+)", [{capture, [1], list}]),
+    case {RunsMatch, MaxMatch} of
+        {nomatch, nomatch} -> ok;
+        _ ->
+            RunsStr = case RunsMatch of {match, [R]} -> R; nomatch -> "0" end,
+            MaxStr = case MaxMatch of {match, [M]} -> M; nomatch -> "N/A" end,
+            io:format("  Unattended runs: ~s/~s~n", [RunsStr, MaxStr])
+    end,
+    Next0 = extract_json_field(Response, "next_run_at"),
+    Next = case Next0 of "" -> extract_json_field(Response, "next_run"); _ -> Next0 end,
+    io:format("  Next run: ~s~n", [case Next of "" -> "N/A"; _ -> Next end]),
+    case re:run(Response, "\\{[^{}]*\"schedule\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)*\"[^{}]*\\}", [global, {capture, all, list}]) of
+        {match, Matches} ->
+            io:format("  Entries:~n"),
+            lists:foreach(fun([Obj]) ->
+                Sched0 = extract_json_field(Obj, "schedule"),
+                Sched = case Sched0 of "" -> "?"; _ -> Sched0 end,
+                Cmd = extract_json_field(Obj, "command"),
+                io:format("    ~-16s ~s~n", [Sched, Cmd])
+            end, Matches);
+        nomatch ->
+            io:format("  Entries: none~n")
+    end.
 
 cli_service_domains_update(Args, Flag, WireKey) ->
     {ServiceId, HasDomains, DomainsRaw} = parse_service_domains_args(Args, Flag, undefined, false, ""),

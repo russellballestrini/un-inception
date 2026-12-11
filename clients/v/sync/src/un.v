@@ -1747,6 +1747,247 @@ fn cmd_service_fork(service_id string, name string, ports string, ports_set bool
 	}
 }
 
+struct CronEntry {
+	schedule    string
+	command     string
+	next_run_at string
+}
+
+struct CronRun {
+	started_at  string
+	ran_at      string
+	at          string
+	status      string
+	exit_code   int
+	duration_ms int
+	ms          int
+	command     string
+}
+
+struct CronState {
+	paused          bool
+	pause_reason    string
+	paused_reason   string
+	unattended_runs int
+	max_unattended  int
+	next_run_at     string
+	next_run        string
+	entries         []CronEntry
+	recent_runs     []CronRun
+	runs            []CronRun
+}
+
+struct CronWrapper {
+	cron            CronState
+	paused          bool
+	pause_reason    string
+	paused_reason   string
+	unattended_runs int
+	max_unattended  int
+	next_run_at     string
+	next_run        string
+	entries         []CronEntry
+	recent_runs     []CronRun
+	runs            []CronRun
+}
+
+fn validate_max_unattended_v(max_unattended int) {
+	if max_unattended >= 0 && (max_unattended < 1 || max_unattended > 100) {
+		eprintln('${red}Error: max_unattended must be between 1 and 100 (got ${max_unattended})${reset}')
+		exit(1)
+	}
+}
+
+fn build_cron_set_body(schedule string, command string, max_unattended int) string {
+	if schedule == '' || command == '' {
+		eprintln('${red}Error: --cron-set needs a non-empty schedule and command${reset}')
+		exit(1)
+	}
+	validate_max_unattended_v(max_unattended)
+	mut body := '{"entries":[{"schedule":"${escape_json(schedule)}","command":"${escape_json(command)}"}]'
+	if max_unattended >= 1 {
+		body += ',"max_unattended":${max_unattended}'
+	}
+	body += '}'
+	return body
+}
+
+fn build_cron_sync_body(max_unattended int) string {
+	validate_max_unattended_v(max_unattended)
+	mut body := '{"sync_crontab":true'
+	if max_unattended >= 1 {
+		body += ',"max_unattended":${max_unattended}'
+	}
+	body += '}'
+	return body
+}
+
+fn service_cron_get(service_id string, pub_key string, secret_key string) string {
+	require_path_ids([service_id])
+	endpoint := '/services/${service_id}/cron'
+	sig_prefix := signed_shell_prefix('GET', endpoint, '', secret_key)
+	cmd := sig_prefix + curl_base('GET', endpoint, pub_key)
+	return exec_curl(cmd)
+}
+
+fn service_cron_set(service_id string, schedule string, command string, max_unattended int, pub_key string, secret_key string) string {
+	require_path_ids([service_id])
+	body := build_cron_set_body(schedule, command, max_unattended)
+	endpoint := '/services/${service_id}/cron'
+	sig_prefix := signed_shell_prefix('PUT', endpoint, body, secret_key)
+	cmd := sig_prefix + curl_base('PUT', endpoint, pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
+	return exec_curl_body(cmd, body)
+}
+
+fn service_cron_sync(service_id string, max_unattended int, pub_key string, secret_key string) string {
+	require_path_ids([service_id])
+	body := build_cron_sync_body(max_unattended)
+	endpoint := '/services/${service_id}/cron'
+	sig_prefix := signed_shell_prefix('PUT', endpoint, body, secret_key)
+	cmd := sig_prefix + curl_base('PUT', endpoint, pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
+	return exec_curl_body(cmd, body)
+}
+
+fn service_cron_clear(service_id string, pub_key string, secret_key string) string {
+	require_path_ids([service_id])
+	endpoint := '/services/${service_id}/cron'
+	sig_prefix := signed_shell_prefix('DELETE', endpoint, '', secret_key)
+	cmd := sig_prefix + curl_base('DELETE', endpoint, pub_key)
+	return exec_curl(cmd)
+}
+
+fn print_service_cron_state(resp string, service_id string, updated bool) {
+	if updated {
+		println('${green}Cron updated${reset}')
+	}
+	w := vjson.decode[CronWrapper](resp) or {
+		println('Cron for ${service_id}')
+		return
+	}
+	use_nested := resp.contains('"cron"') && (w.cron.entries.len > 0 || w.cron.next_run_at != '' || w.cron.next_run != '' || w.cron.max_unattended > 0 || w.cron.paused)
+	if updated && !use_nested && !resp.contains('"entries"') {
+		return
+	}
+	println('Cron for ${service_id}')
+	paused := if use_nested { w.cron.paused } else { w.paused }
+	if resp.contains('"paused"') {
+		if paused {
+			mut why := if use_nested { w.cron.pause_reason } else { w.pause_reason }
+			if why == '' {
+				why = if use_nested { w.cron.paused_reason } else { w.paused_reason }
+			}
+			if why != '' {
+				println('  Paused: yes (${why})')
+			} else {
+				println('  Paused: yes')
+			}
+		} else {
+			println('  Paused: no')
+		}
+	}
+	if resp.contains('"unattended_runs"') || resp.contains('"max_unattended"') {
+		runs_n := if use_nested { w.cron.unattended_runs } else { w.unattended_runs }
+		max_n := if use_nested { w.cron.max_unattended } else { w.max_unattended }
+		max_str := if resp.contains('"max_unattended"') && max_n > 0 { '${max_n}' } else { 'N/A' }
+		println('  Unattended runs: ${runs_n}/${max_str}')
+	}
+	mut next_run := if use_nested { w.cron.next_run_at } else { w.next_run_at }
+	if next_run == '' {
+		next_run = if use_nested { w.cron.next_run } else { w.next_run }
+	}
+	println('  Next run: ' + if next_run != '' { next_run } else { 'N/A' })
+	entries := if use_nested { w.cron.entries } else { w.entries }
+	if entries.len > 0 {
+		println('  Entries:')
+		for e in entries {
+			sched := if e.schedule != '' { e.schedule } else { '?' }
+			if e.next_run_at != '' {
+				println('    ${sched}  ${e.command}   (next ${e.next_run_at})')
+			} else {
+				println('    ${sched}  ${e.command}')
+			}
+		}
+	} else {
+		println('  Entries: none')
+	}
+	mut recent := if use_nested { w.cron.recent_runs } else { w.recent_runs }
+	if recent.len == 0 {
+		recent = if use_nested { w.cron.runs } else { w.runs }
+	}
+	if recent.len > 0 {
+		println('  Recent runs:')
+		for r in recent {
+			mut at := r.started_at
+			if at == '' {
+				at = r.ran_at
+			}
+			if at == '' {
+				at = r.at
+			}
+			if at == '' {
+				at = '?'
+			}
+			mut line := '    ${at}'
+			if r.status != '' {
+				line += '  ${r.status}'
+			}
+			line += '  exit ${r.exit_code}'
+			dur := if r.duration_ms > 0 { r.duration_ms } else { r.ms }
+			if dur > 0 {
+				line += '  ${dur}ms'
+			}
+			if r.command != '' {
+				line += '  ${r.command}'
+			}
+			println(line)
+		}
+	}
+}
+
+fn cmd_service_cron_get(service_id string, json_out bool, api_key string) {
+	pub_key := public_key_for(api_key)
+	secret_key := get_secret_key()
+	resp := service_cron_get(service_id, pub_key, secret_key)
+	if json_out {
+		println(resp)
+		return
+	}
+	print_service_cron_state(resp, service_id, false)
+}
+
+fn cmd_service_cron_set(service_id string, schedule string, command string, max_unattended int, json_out bool, api_key string) {
+	pub_key := public_key_for(api_key)
+	secret_key := get_secret_key()
+	resp := service_cron_set(service_id, schedule, command, max_unattended, pub_key, secret_key)
+	if json_out {
+		println(resp)
+		return
+	}
+	print_service_cron_state(resp, service_id, true)
+}
+
+fn cmd_service_cron_sync(service_id string, max_unattended int, json_out bool, api_key string) {
+	pub_key := public_key_for(api_key)
+	secret_key := get_secret_key()
+	resp := service_cron_sync(service_id, max_unattended, pub_key, secret_key)
+	if json_out {
+		println(resp)
+		return
+	}
+	print_service_cron_state(resp, service_id, true)
+}
+
+fn cmd_service_cron_clear(service_id string, json_out bool, api_key string) {
+	pub_key := public_key_for(api_key)
+	secret_key := get_secret_key()
+	resp := service_cron_clear(service_id, pub_key, secret_key)
+	if json_out {
+		println(if resp != '' { resp } else { '{}' })
+		return
+	}
+	println('${green}Cron cleared for ${service_id}${reset}')
+}
+
 fn cmd_service(name string, ports string, service_type string, bootstrap string, bootstrap_file string, list bool, info string, logs string, tail string, sleep string, wake string, destroy string, lock_id string, unlock_id string, resize string, redeploy string, execute string, command string, dump_bootstrap string, dump_file string, network string, vcpu int, target_os string, input_files []string, input_files_path []string, svc_envs []string, svc_env_file string, unfreeze_on_demand bool, set_unfreeze_on_demand_id string, set_unfreeze_on_demand_enabled string, show_freeze_page_id string, show_freeze_page_enabled string, api_key string, domains string, add_domain_id string, remove_domain_id string, set_domains_id string, domains_set bool) {
 	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
@@ -3418,6 +3659,30 @@ fn parse_vcpu_arg(raw string) int {
 	return v
 }
 
+fn parse_max_unattended_arg(raw string) int {
+	if raw.len == 0 {
+		eprintln("${red}Error: --max-unattended must be an integer between 1 and 100 (got '')${reset}")
+		exit(1)
+	}
+	for ch in raw {
+		if ch < `0` || ch > `9` {
+			eprintln("${red}Error: --max-unattended must be an integer between 1 and 100 (got '${raw}')${reset}")
+			exit(1)
+		}
+	}
+	trimmed := raw.trim_left('0')
+	if trimmed.len == 0 || trimmed.len > 3 {
+		eprintln("${red}Error: --max-unattended must be an integer between 1 and 100 (got '${raw}')${reset}")
+		exit(1)
+	}
+	v := trimmed.int()
+	if v < 1 || v > 100 {
+		eprintln("${red}Error: --max-unattended must be an integer between 1 and 100 (got '${raw}')${reset}")
+		exit(1)
+	}
+	return v
+}
+
 fn main() {
 	raw_args, target_os := extract_os_flag(os.args)
 	mut args := raw_args.clone()
@@ -3493,6 +3758,10 @@ fn main() {
 		eprintln('  service --auto-unfreeze ID              Enable auto-unfreeze on HTTP request')
 		eprintln('  service --no-auto-unfreeze ID           Disable auto-unfreeze on HTTP request')
 		eprintln('  service --fork ID [--name N] [--ports P] [-v N] [-n MODE] [--no-start] [--json]  Fork a service')
+		eprintln('  service --cron ID [--json]               Show cron entries and run state')
+		eprintln('  service --cron-set ID "SCHED" "CMD" [--max-unattended N] [--json]  Set cron entry')
+		eprintln('  service --cron-sync ID [--max-unattended N] [--json]               Sync /etc/crontabs/root')
+		eprintln('  service --cron-clear ID [--json]         Remove all cron entries')
 		eprintln('')
 		eprintln('Image commands:')
 		eprintln('  image --list              List all images')
@@ -3511,10 +3780,19 @@ fn main() {
 		exit(1)
 	}
 
-	// Pre-validate service --fork / --no-start before credential resolution
+	// Pre-validate service --fork / --cron* / --no-start / --max-unattended before credential resolution
 	if args[1] == 'service' {
 		mut pre_fork := ''
 		mut pre_no_start := false
+		mut pre_cron := ''
+		mut pre_cron_set := false
+		mut pre_cron_set_id := ''
+		mut pre_cron_sched := ''
+		mut pre_cron_cmd := ''
+		mut pre_cron_sync := ''
+		mut pre_cron_clear := ''
+		mut pre_max_u := -1
+		mut pre_max_u_set := false
 		mut pre_ports := ''
 		mut pre_ports_set := false
 		mut pre_net := ''
@@ -3539,6 +3817,69 @@ fn main() {
 				pre_fork = val
 			} else if a == '--no-start' {
 				pre_no_start = true
+			} else if a == '--cron' {
+				if pi + 1 >= args.len || args[pi + 1].len == 0 || args[pi + 1].starts_with('-') {
+					eprintln('${red}Error: --cron requires a service ID${reset}')
+					exit(1)
+				}
+				pi++
+				pre_cron = args[pi]
+			} else if a.starts_with('--cron=') {
+				val := a['--cron='.len..]
+				if val.len == 0 {
+					eprintln('${red}Error: --cron requires a service ID${reset}')
+					exit(1)
+				}
+				pre_cron = val
+			} else if a == '--cron-set' {
+				if pi + 3 >= args.len {
+					eprintln('${red}Error: usage: un service --cron-set ID "SCHEDULE" "COMMAND" [--max-unattended N]${reset}')
+					exit(1)
+				}
+				pre_cron_set = true
+				pre_cron_set_id = args[pi + 1]
+				pre_cron_sched = args[pi + 2]
+				pre_cron_cmd = args[pi + 3]
+				pi += 3
+			} else if a == '--cron-sync' {
+				if pi + 1 >= args.len || args[pi + 1].len == 0 || args[pi + 1].starts_with('-') {
+					eprintln('${red}Error: --cron-sync requires a service ID${reset}')
+					exit(1)
+				}
+				pi++
+				pre_cron_sync = args[pi]
+			} else if a.starts_with('--cron-sync=') {
+				val := a['--cron-sync='.len..]
+				if val.len == 0 {
+					eprintln('${red}Error: --cron-sync requires a service ID${reset}')
+					exit(1)
+				}
+				pre_cron_sync = val
+			} else if a == '--cron-clear' {
+				if pi + 1 >= args.len || args[pi + 1].len == 0 || args[pi + 1].starts_with('-') {
+					eprintln('${red}Error: --cron-clear requires a service ID${reset}')
+					exit(1)
+				}
+				pi++
+				pre_cron_clear = args[pi]
+			} else if a.starts_with('--cron-clear=') {
+				val := a['--cron-clear='.len..]
+				if val.len == 0 {
+					eprintln('${red}Error: --cron-clear requires a service ID${reset}')
+					exit(1)
+				}
+				pre_cron_clear = val
+			} else if a == '--max-unattended' {
+				if pi + 1 >= args.len {
+					eprintln("${red}Error: --max-unattended must be an integer between 1 and 100 (got '')${reset}")
+					exit(1)
+				}
+				pi++
+				pre_max_u = parse_max_unattended_arg(args[pi])
+				pre_max_u_set = true
+			} else if a.starts_with('--max-unattended=') {
+				pre_max_u = parse_max_unattended_arg(a['--max-unattended='.len..])
+				pre_max_u_set = true
 			} else if a == '--ports' {
 				pre_ports = require_arg(args, pi, '--ports')
 				pre_ports_set = true
@@ -3561,6 +3902,30 @@ fn main() {
 			}
 			pi++
 		}
+		mut pre_actions := 0
+		if pre_fork != '' {
+			pre_actions++
+		}
+		if pre_cron != '' {
+			pre_actions++
+		}
+		if pre_cron_set {
+			pre_actions++
+		}
+		if pre_cron_sync != '' {
+			pre_actions++
+		}
+		if pre_cron_clear != '' {
+			pre_actions++
+		}
+		if pre_actions > 1 {
+			eprintln('${red}Error: use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear${reset}')
+			exit(1)
+		}
+		if pre_max_u_set && !pre_cron_set && pre_cron_sync == '' {
+			eprintln('${red}Error: --max-unattended applies to --cron-set or --cron-sync${reset}')
+			exit(1)
+		}
 		if pre_no_start && pre_fork == '' {
 			eprintln('${red}Error: --no-start applies to --fork${reset}')
 			exit(1)
@@ -3568,6 +3933,20 @@ fn main() {
 		if pre_fork != '' {
 			require_path_ids([pre_fork])
 			build_service_fork_body('', pre_ports, pre_ports_set, pre_vcpu, pre_net, pre_net_set, if pre_no_start { 0 } else { -1 })
+		}
+		if pre_cron != '' {
+			require_path_ids([pre_cron])
+		}
+		if pre_cron_set {
+			require_path_ids([pre_cron_set_id])
+			build_cron_set_body(pre_cron_sched, pre_cron_cmd, pre_max_u)
+		}
+		if pre_cron_sync != '' {
+			require_path_ids([pre_cron_sync])
+			build_cron_sync_body(pre_max_u)
+		}
+		if pre_cron_clear != '' {
+			require_path_ids([pre_cron_clear])
 		}
 	}
 
@@ -3784,6 +4163,15 @@ fn main() {
 		mut show_freeze_page_enabled := ''
 		mut fork_id := ''
 		mut no_start := false
+		mut cron_id := ''
+		mut do_cron_set := false
+		mut cron_set_id := ''
+		mut cron_schedule := ''
+		mut cron_command := ''
+		mut cron_sync_id := ''
+		mut cron_clear_id := ''
+		mut max_unattended := -1
+		mut max_unattended_set := false
 		mut service_json := false
 		mut ports_set := false
 		mut network_set := false
@@ -3832,6 +4220,50 @@ fn main() {
 					i++
 				}
 				'--no-start' { no_start = true }
+				'--cron' {
+					if i + 1 >= args.len || args[i + 1].len == 0 || args[i + 1].starts_with('-') {
+						eprintln('${red}Error: --cron requires a service ID${reset}')
+						exit(1)
+					}
+					cron_id = args[i + 1]
+					i++
+				}
+				'--cron-set' {
+					if i + 3 >= args.len {
+						eprintln('${red}Error: usage: un service --cron-set ID "SCHEDULE" "COMMAND" [--max-unattended N]${reset}')
+						exit(1)
+					}
+					do_cron_set = true
+					cron_set_id = args[i + 1]
+					cron_schedule = args[i + 2]
+					cron_command = args[i + 3]
+					i += 3
+				}
+				'--cron-sync' {
+					if i + 1 >= args.len || args[i + 1].len == 0 || args[i + 1].starts_with('-') {
+						eprintln('${red}Error: --cron-sync requires a service ID${reset}')
+						exit(1)
+					}
+					cron_sync_id = args[i + 1]
+					i++
+				}
+				'--cron-clear' {
+					if i + 1 >= args.len || args[i + 1].len == 0 || args[i + 1].starts_with('-') {
+						eprintln('${red}Error: --cron-clear requires a service ID${reset}')
+						exit(1)
+					}
+					cron_clear_id = args[i + 1]
+					i++
+				}
+				'--max-unattended' {
+					if i + 1 >= args.len {
+						eprintln("${red}Error: --max-unattended must be an integer between 1 and 100 (got '')${reset}")
+						exit(1)
+					}
+					max_unattended = parse_max_unattended_arg(args[i + 1])
+					max_unattended_set = true
+					i++
+				}
 				'--json' { service_json = true }
 				'--type' {
 					service_type = require_arg(args, i, '--type')
@@ -4053,6 +4485,30 @@ fn main() {
 							exit(1)
 						}
 						fork_id = val
+					} else if args[i].starts_with('--cron=') {
+						val := args[i]['--cron='.len..]
+						if val.len == 0 {
+							eprintln('${red}Error: --cron requires a service ID${reset}')
+							exit(1)
+						}
+						cron_id = val
+					} else if args[i].starts_with('--cron-sync=') {
+						val := args[i]['--cron-sync='.len..]
+						if val.len == 0 {
+							eprintln('${red}Error: --cron-sync requires a service ID${reset}')
+							exit(1)
+						}
+						cron_sync_id = val
+					} else if args[i].starts_with('--cron-clear=') {
+						val := args[i]['--cron-clear='.len..]
+						if val.len == 0 {
+							eprintln('${red}Error: --cron-clear requires a service ID${reset}')
+							exit(1)
+						}
+						cron_clear_id = val
+					} else if args[i].starts_with('--max-unattended=') {
+						max_unattended = parse_max_unattended_arg(args[i]['--max-unattended='.len..])
+						max_unattended_set = true
 					} else if args[i].starts_with('--ports=') {
 						ports = args[i]['--ports='.len..]
 						ports_set = true
@@ -4073,12 +4529,52 @@ fn main() {
 			return
 		}
 
+		mut fork_cron_actions := 0
+		if fork_id != '' {
+			fork_cron_actions++
+		}
+		if cron_id != '' {
+			fork_cron_actions++
+		}
+		if do_cron_set {
+			fork_cron_actions++
+		}
+		if cron_sync_id != '' {
+			fork_cron_actions++
+		}
+		if cron_clear_id != '' {
+			fork_cron_actions++
+		}
+		if fork_cron_actions > 1 {
+			eprintln('${red}Error: use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear${reset}')
+			exit(1)
+		}
+		if max_unattended_set && !do_cron_set && cron_sync_id == '' {
+			eprintln('${red}Error: --max-unattended applies to --cron-set or --cron-sync${reset}')
+			exit(1)
+		}
 		if no_start && fork_id == '' {
 			eprintln('${red}Error: --no-start applies to --fork${reset}')
 			exit(1)
 		}
 		if fork_id != '' {
 			cmd_service_fork(fork_id, name, ports, ports_set, vcpu, network, network_set, if no_start { 0 } else { -1 }, service_json, api_key)
+			return
+		}
+		if cron_id != '' {
+			cmd_service_cron_get(cron_id, service_json, api_key)
+			return
+		}
+		if do_cron_set {
+			cmd_service_cron_set(cron_set_id, cron_schedule, cron_command, max_unattended, service_json, api_key)
+			return
+		}
+		if cron_sync_id != '' {
+			cmd_service_cron_sync(cron_sync_id, max_unattended, service_json, api_key)
+			return
+		}
+		if cron_clear_id != '' {
+			cmd_service_cron_clear(cron_clear_id, service_json, api_key)
 			return
 		}
 

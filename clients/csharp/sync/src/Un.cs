@@ -1316,12 +1316,123 @@ class Un
         Environment.Exit(1);
     }
 
+    static void PrintServiceCronResult(string heading, Dictionary<string, object> result, bool asJson)
+    {
+        if (asJson)
+        {
+            Console.WriteLine(ToJson(result));
+            return;
+        }
+        Console.WriteLine($"{GREEN}{heading}{RESET}");
+        if (result.ContainsKey("service_id") && result["service_id"] != null) Console.WriteLine($"Service ID: {result["service_id"]}");
+        else if (result.ContainsKey("id") && result["id"] != null) Console.WriteLine($"Service ID: {result["id"]}");
+        if (result.ContainsKey("entries") && result["entries"] is List<object> entries)
+        {
+            if (entries.Count == 0) Console.WriteLine("Entries: (none)");
+            else
+            {
+                Console.WriteLine($"Entries ({entries.Count}):");
+                foreach (var item in entries)
+                {
+                    if (item is Dictionary<string, object> entryDict)
+                    {
+                        string sched = entryDict.ContainsKey("schedule") && entryDict["schedule"] != null ? entryDict["schedule"].ToString() : "";
+                        string cmd = entryDict.ContainsKey("command") && entryDict["command"] != null ? entryDict["command"].ToString() : "";
+                        Console.WriteLine($"  {sched}  {cmd}");
+                    }
+                    else
+                    {
+                        Console.WriteLine($"  {item}");
+                    }
+                }
+            }
+        }
+        if (result.ContainsKey("next_run") && result["next_run"] != null) Console.WriteLine($"Next run: {result["next_run"]}");
+        if (result.ContainsKey("unattended_runs") && result["unattended_runs"] != null) Console.WriteLine($"Unattended runs: {result["unattended_runs"]}");
+        if (result.ContainsKey("max_unattended") && result["max_unattended"] != null) Console.WriteLine($"Max unattended: {result["max_unattended"]}");
+        if (result.ContainsKey("paused") && result["paused"] != null) Console.WriteLine($"Paused: {result["paused"]}");
+        if (result.ContainsKey("status") && result["status"] != null) Console.WriteLine($"Status: {result["status"]}");
+        if (result.ContainsKey("message") && result["message"] != null) Console.WriteLine($"Message: {result["message"]}");
+    }
+
     static void CmdService(Args args)
     {
+        int forkCronCount = 0;
+        if (args.ServiceFork != null) forkCronCount++;
+        if (args.ServiceCron != null) forkCronCount++;
+        if (args.ServiceCronSet != null) forkCronCount++;
+        if (args.ServiceCronSync != null) forkCronCount++;
+        if (args.ServiceCronClear != null) forkCronCount++;
+        if (forkCronCount > 1)
+        {
+            Console.Error.WriteLine($"{RED}Error: --fork, --cron, --cron-set, --cron-sync, and --cron-clear are mutually exclusive{RESET}");
+            Environment.Exit(1);
+        }
+
+        int? parsedMaxUnattended = null;
+        if (args.ServiceMaxUnattended != null)
+        {
+            if (args.ServiceCronSet == null && args.ServiceCronSync == null)
+            {
+                Console.Error.WriteLine($"{RED}Error: --max-unattended applies only to --cron-set or --cron-sync{RESET}");
+                Environment.Exit(1);
+            }
+            string trimmedMax = args.ServiceMaxUnattended.Trim();
+            int maxVal;
+            if (!int.TryParse(trimmedMax, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out maxVal)
+                || maxVal < 1 || maxVal > 100)
+            {
+                Console.Error.WriteLine($"{RED}Error: --max-unattended must be an integer between 1 and 100{RESET}");
+                Environment.Exit(1);
+            }
+            parsedMaxUnattended = maxVal;
+        }
+
         if (args.ServiceNoStart && args.ServiceFork == null)
         {
             Console.Error.WriteLine($"{RED}Error: --no-start applies to --fork{RESET}");
             Environment.Exit(1);
+        }
+
+        if (args.ServiceCron != null || args.ServiceCronSet != null || args.ServiceCronSync != null || args.ServiceCronClear != null)
+        {
+            string targetId = args.ServiceCron ?? args.ServiceCronSet ?? args.ServiceCronSync ?? args.ServiceCronClear;
+            try
+            {
+                Un.Seg(targetId);
+                if (args.ServiceCronSet != null)
+                {
+                    if (string.IsNullOrWhiteSpace(args.ServiceCronSchedule) || string.IsNullOrWhiteSpace(args.ServiceCronCommand))
+                        throw new ArgumentException("Schedule and command are required");
+                }
+            }
+            catch (ArgumentException ex)
+            {
+                Console.Error.WriteLine($"{RED}Error: {ex.Message}{RESET}");
+                Environment.Exit(1);
+            }
+            var (cronPk, cronSk) = GetApiKeys(args.ApiKey, args.Account);
+            if (args.ServiceCron != null)
+            {
+                var res = Unsandbox.ServiceCronGet(args.ServiceCron, cronPk, cronSk);
+                PrintServiceCronResult("Service cron", res, args.LanguagesJson);
+            }
+            else if (args.ServiceCronSet != null)
+            {
+                var res = Unsandbox.ServiceCronSet(args.ServiceCronSet, args.ServiceCronSchedule, args.ServiceCronCommand, parsedMaxUnattended, cronPk, cronSk);
+                PrintServiceCronResult("Service cron updated", res, args.LanguagesJson);
+            }
+            else if (args.ServiceCronSync != null)
+            {
+                var res = Unsandbox.ServiceCronSync(args.ServiceCronSync, parsedMaxUnattended, cronPk, cronSk);
+                PrintServiceCronResult("Service cron synced", res, args.LanguagesJson);
+            }
+            else
+            {
+                var res = Unsandbox.ServiceCronClear(args.ServiceCronClear, cronPk, cronSk);
+                PrintServiceCronResult("Service cron cleared", res, args.LanguagesJson);
+            }
+            return;
         }
 
         if (args.ServiceFork != null)
@@ -2542,6 +2653,13 @@ class Un
         public string ServiceResize = null;
         public string ServiceFork = null;
         public bool ServiceNoStart = false;
+        public string ServiceCron = null;
+        public string ServiceCronSet = null;
+        public string ServiceCronSchedule = null;
+        public string ServiceCronCommand = null;
+        public string ServiceCronSync = null;
+        public string ServiceCronClear = null;
+        public string ServiceMaxUnattended = null;
         public string ServiceType = null;
         public string ServiceExecute = null;
         public string ServiceCommand = null;
@@ -2840,6 +2958,94 @@ class Un
                 result.ServiceFork = forkVal;
             }
             else if (arg == "--no-start") result.ServiceNoStart = true;
+            else if (arg == "--cron")
+            {
+                if (i + 1 >= args.Length || string.IsNullOrEmpty(args[i + 1]) || args[i + 1].StartsWith("-"))
+                {
+                    Console.Error.WriteLine($"{RED}Error: --cron requires a service ID{RESET}");
+                    Environment.Exit(1);
+                }
+                result.ServiceCron = args[++i];
+            }
+            else if (arg.StartsWith("--cron="))
+            {
+                string cronVal = arg.Substring("--cron=".Length);
+                if (string.IsNullOrEmpty(cronVal))
+                {
+                    Console.Error.WriteLine($"{RED}Error: --cron requires a service ID{RESET}");
+                    Environment.Exit(1);
+                }
+                result.ServiceCron = cronVal;
+            }
+            else if (arg == "--cron-set")
+            {
+                if (i + 3 >= args.Length || string.IsNullOrEmpty(args[i + 1]) || args[i + 1].StartsWith("-"))
+                {
+                    Console.Error.WriteLine($"{RED}Error: --cron-set requires ID, SCHEDULE, and COMMAND{RESET}");
+                    Environment.Exit(1);
+                }
+                result.ServiceCronSet = args[i + 1];
+                result.ServiceCronSchedule = args[i + 2];
+                result.ServiceCronCommand = args[i + 3];
+                i += 3;
+            }
+            else if (arg == "--cron-sync")
+            {
+                if (i + 1 >= args.Length || string.IsNullOrEmpty(args[i + 1]) || args[i + 1].StartsWith("-"))
+                {
+                    Console.Error.WriteLine($"{RED}Error: --cron-sync requires a service ID{RESET}");
+                    Environment.Exit(1);
+                }
+                result.ServiceCronSync = args[++i];
+            }
+            else if (arg.StartsWith("--cron-sync="))
+            {
+                string syncVal = arg.Substring("--cron-sync=".Length);
+                if (string.IsNullOrEmpty(syncVal))
+                {
+                    Console.Error.WriteLine($"{RED}Error: --cron-sync requires a service ID{RESET}");
+                    Environment.Exit(1);
+                }
+                result.ServiceCronSync = syncVal;
+            }
+            else if (arg == "--cron-clear")
+            {
+                if (i + 1 >= args.Length || string.IsNullOrEmpty(args[i + 1]) || args[i + 1].StartsWith("-"))
+                {
+                    Console.Error.WriteLine($"{RED}Error: --cron-clear requires a service ID{RESET}");
+                    Environment.Exit(1);
+                }
+                result.ServiceCronClear = args[++i];
+            }
+            else if (arg.StartsWith("--cron-clear="))
+            {
+                string clearVal = arg.Substring("--cron-clear=".Length);
+                if (string.IsNullOrEmpty(clearVal))
+                {
+                    Console.Error.WriteLine($"{RED}Error: --cron-clear requires a service ID{RESET}");
+                    Environment.Exit(1);
+                }
+                result.ServiceCronClear = clearVal;
+            }
+            else if (arg == "--max-unattended")
+            {
+                if (i + 1 >= args.Length || string.IsNullOrEmpty(args[i + 1]))
+                {
+                    Console.Error.WriteLine($"{RED}Error: --max-unattended requires an integer between 1 and 100{RESET}");
+                    Environment.Exit(1);
+                }
+                result.ServiceMaxUnattended = args[++i];
+            }
+            else if (arg.StartsWith("--max-unattended="))
+            {
+                string muVal = arg.Substring("--max-unattended=".Length);
+                if (string.IsNullOrEmpty(muVal))
+                {
+                    Console.Error.WriteLine($"{RED}Error: --max-unattended requires an integer between 1 and 100{RESET}");
+                    Environment.Exit(1);
+                }
+                result.ServiceMaxUnattended = muVal;
+            }
             else if (arg.StartsWith("--name=")) result.ServiceName = arg.Substring("--name=".Length);
             else if (arg.StartsWith("--ports=")) result.ServicePorts = arg.Substring("--ports=".Length);
             else if (arg.StartsWith("--network=")) result.Network = arg.Substring("--network=".Length);
@@ -3436,7 +3642,12 @@ Service options:
   --resize ID       Resize service (requires --vcpu N)
   --fork ID         Fork service into a new service
   --no-start        Create fork without starting it (with --fork)
-  --json            Output raw JSON (with --fork)
+  --cron ID         Get service cron configuration and recent runs
+  --cron-set ID SCHEDULE COMMAND  Set service cron entry
+  --cron-sync ID    Sync cron entries from /etc/crontabs/root
+  --cron-clear ID   Clear all cron entries for service
+  --max-unattended N  Max unattended cron runs 1-100 (with --cron-set/--cron-sync)
+  --json            Output raw JSON (with --fork/--cron*)
   --add-domain ID   Add custom domains (requires --domains)
   --remove-domain ID  Remove custom domains (requires --domains)
   --set-domains ID  Replace all custom domains (requires --domains)
@@ -4147,6 +4358,66 @@ public static class Unsandbox
         if (start.HasValue) payload["start"] = start.Value;
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         return ApiCall($"/services/{sid}/fork", "POST", payload, pk, sk);
+    }
+
+    private static int? ValidateMaxUnattended(int? maxUnattended)
+    {
+        if (!maxUnattended.HasValue) return null;
+        if (maxUnattended.Value < 1 || maxUnattended.Value > 100)
+            throw new ArgumentException("max_unattended must be an integer between 1 and 100", nameof(maxUnattended));
+        return maxUnattended.Value;
+    }
+
+    public static Dictionary<string, object> ServiceCronGet(string serviceId, string publicKey = null, string secretKey = null)
+    {
+        string sid = Un.Seg(serviceId);
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        return ApiCall($"/services/{sid}/cron", "GET", null, pk, sk);
+    }
+
+    public static Dictionary<string, object> ServiceCronSet(
+        string serviceId,
+        string schedule,
+        string command,
+        int? maxUnattended = null,
+        string publicKey = null,
+        string secretKey = null)
+    {
+        string sid = Un.Seg(serviceId);
+        if (string.IsNullOrWhiteSpace(schedule) || string.IsNullOrWhiteSpace(command))
+            throw new ArgumentException("Schedule and command are required");
+        int? validatedMax = ValidateMaxUnattended(maxUnattended);
+        var payload = new Dictionary<string, object>
+        {
+            ["entries"] = new List<Dictionary<string, object>>
+            {
+                new Dictionary<string, object> { ["schedule"] = schedule, ["command"] = command }
+            }
+        };
+        if (validatedMax.HasValue) payload["max_unattended"] = validatedMax.Value;
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        return ApiCall($"/services/{sid}/cron", "PUT", payload, pk, sk);
+    }
+
+    public static Dictionary<string, object> ServiceCronSync(
+        string serviceId,
+        int? maxUnattended = null,
+        string publicKey = null,
+        string secretKey = null)
+    {
+        string sid = Un.Seg(serviceId);
+        int? validatedMax = ValidateMaxUnattended(maxUnattended);
+        var payload = new Dictionary<string, object> { ["sync_crontab"] = true };
+        if (validatedMax.HasValue) payload["max_unattended"] = validatedMax.Value;
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        return ApiCall($"/services/{sid}/cron", "PUT", payload, pk, sk);
+    }
+
+    public static Dictionary<string, object> ServiceCronClear(string serviceId, string publicKey = null, string secretKey = null)
+    {
+        string sid = Un.Seg(serviceId);
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        return ApiCall($"/services/{sid}/cron", "DELETE", null, pk, sk);
     }
 
     public static Dictionary<string, object> ServiceFork(

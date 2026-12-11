@@ -2560,6 +2560,21 @@ def _fork_body(name=None, ports=None, vcpu=None, network=None, start=None) -> Di
     return body
 
 
+def _validate_max_unattended(max_unattended) -> Optional[int]:
+    """Validate optional max_unattended (strict int in 1..100, rejecting bool/float/out-of-range)."""
+    if max_unattended is None:
+        return None
+    if isinstance(max_unattended, bool) or not isinstance(max_unattended, int):
+        raise ValueError(
+            f"max_unattended must be an integer between 1 and 100 (got {max_unattended!r})"
+        )
+    if max_unattended < 1 or max_unattended > 100:
+        raise ValueError(
+            f"max_unattended must be between 1 and 100 (got {max_unattended})"
+        )
+    return max_unattended
+
+
 def _cron_set_body(schedule, command=None, max_unattended=None) -> Dict[str, Any]:
     """Body for PUT /services/{id}/cron. schedule may be a list of
     {"schedule", "command"} entries instead of a single schedule string."""
@@ -2577,16 +2592,18 @@ def _cron_set_body(schedule, command=None, max_unattended=None) -> Dict[str, Any
             raise ValueError("Schedule and command are required")
         entries = [{"schedule": schedule, "command": command}]
     body: Dict[str, Any] = {"entries": entries}
-    if max_unattended is not None and int(max_unattended) >= 0:
-        body["max_unattended"] = int(max_unattended)
+    mu = _validate_max_unattended(max_unattended)
+    if mu is not None:
+        body["max_unattended"] = mu
     return body
 
 
 def _cron_sync_body(max_unattended=None) -> Dict[str, Any]:
     """Body for PUT /services/{id}/cron that re-reads /etc/crontabs/root in the service."""
     body: Dict[str, Any] = {"sync_crontab": True}
-    if max_unattended is not None and int(max_unattended) >= 0:
-        body["max_unattended"] = int(max_unattended)
+    mu = _validate_max_unattended(max_unattended)
+    if mu is not None:
+        body["max_unattended"] = mu
     return body
 
 
@@ -2669,10 +2686,11 @@ async def service_cron_get(
     secret_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Get a service's cron entries (GET /services/{id}/cron)."""
+    sid = _validate_path_segment(service_id, "service_id")
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     return await _make_request(
         "GET",
-        f"/services/{_validate_path_segment(service_id, 'service_id')}/cron",
+        f"/services/{sid}/cron",
         public_key,
         secret_key,
     )
@@ -2693,11 +2711,12 @@ async def service_cron_set(
     "max_unattended" when given. schedule may instead be a list of
     {"schedule": ..., "command": ...} dicts (command is then ignored).
     """
+    sid = _validate_path_segment(service_id, "service_id")
     body = _cron_set_body(schedule, command, max_unattended)
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     return await _make_request(
         "PUT",
-        f"/services/{_validate_path_segment(service_id, 'service_id')}/cron",
+        f"/services/{sid}/cron",
         public_key,
         secret_key,
         body,
@@ -2712,11 +2731,12 @@ async def service_cron_sync(
 ) -> Dict[str, Any]:
     """Load cron entries from /etc/crontabs/root in the service
     (PUT /services/{id}/cron with {"sync_crontab": true})."""
+    sid = _validate_path_segment(service_id, "service_id")
     body = _cron_sync_body(max_unattended)
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     return await _make_request(
         "PUT",
-        f"/services/{_validate_path_segment(service_id, 'service_id')}/cron",
+        f"/services/{sid}/cron",
         public_key,
         secret_key,
         body,
@@ -2729,10 +2749,11 @@ async def service_cron_clear(
     secret_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Remove all of a service's cron entries (DELETE /services/{id}/cron)."""
+    sid = _validate_path_segment(service_id, "service_id")
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     return await _make_request(
         "DELETE",
-        f"/services/{_validate_path_segment(service_id, 'service_id')}/cron",
+        f"/services/{sid}/cron",
         public_key,
         secret_key,
     )
@@ -3948,6 +3969,78 @@ def _print_fork_result(result: Dict[str, Any], source_id: str, as_json: bool = F
         print(f"Fork time: {fork_ms} ms")
 
 
+def _print_cron_state(result: Dict[str, Any], service_id: str, as_json: bool = False, updated: bool = False) -> None:
+    """Print service cron state (raw JSON with --json, or human-readable summary)."""
+    if as_json:
+        print(json.dumps(result if result is not None else {}))
+        return
+    if updated:
+        print("Cron updated")
+    c = result.get("cron") if isinstance(result, dict) and isinstance(result.get("cron"), dict) else (result if isinstance(result, dict) else {})
+    if updated and "entries" not in c and "cron" not in (result if isinstance(result, dict) else {}):
+        return
+    print(f"Cron for {service_id}")
+    if "paused" in c and c.get("paused") is not None:
+        paused = bool(c.get("paused"))
+        why = c.get("pause_reason") or c.get("paused_reason")
+        if paused and why:
+            print(f"  Paused: yes ({why})")
+        else:
+            print(f"  Paused: {'yes' if paused else 'no'}")
+    runs = c.get("unattended_runs")
+    max_u = c.get("max_unattended")
+    if runs is not None or max_u is not None:
+        print(f"  Unattended runs: {0 if runs is None else runs}/{'N/A' if max_u is None else max_u}")
+    next_run = c.get("next_run_at") or c.get("next_run")
+    print(f"  Next run: {next_run if next_run else 'N/A'}")
+    entries = c.get("entries")
+    if isinstance(entries, list) and entries:
+        print("  Entries:")
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            sched = e.get("schedule") or "?"
+            cmd = e.get("command") or ""
+            enext = e.get("next_run_at")
+            line = f"    {sched:<16} {cmd}"
+            if enext:
+                line += f"   (next {enext})"
+            print(line)
+    else:
+        print("  Entries: none")
+    recent = c.get("recent_runs") if isinstance(c.get("recent_runs"), list) else c.get("runs")
+    if isinstance(recent, list) and recent:
+        print("  Recent runs:")
+        for e in recent:
+            if not isinstance(e, dict):
+                continue
+            at = e.get("started_at") or e.get("ran_at") or e.get("at") or "?"
+            parts = [f"    {at}"]
+            st = e.get("status")
+            if st is not None:
+                parts.append(str(st))
+            ex = e.get("exit_code")
+            if ex is not None:
+                parts.append(f"exit {ex}")
+            dur = e.get("duration_ms")
+            if dur is None:
+                dur = e.get("ms")
+            if dur is not None:
+                parts.append(f"{dur}ms")
+            cmd = e.get("command")
+            if cmd:
+                parts.append(str(cmd))
+            print("  ".join(parts))
+
+
+def _print_cron_clear(result: Any, service_id: str, as_json: bool = False) -> None:
+    """Print service cron clear result."""
+    if as_json:
+        print(json.dumps(result if result is not None else {}))
+        return
+    print(f"Cron cleared for {service_id}")
+
+
 def _build_parser(subcommands: bool = True) -> argparse.ArgumentParser:
     """Build the argument parser for the CLI.
 
@@ -4110,10 +4203,20 @@ Examples:
                                help="Create snapshot of service")
     service_group.add_argument("--fork", metavar="ID", nargs="?", const="",
                                help="Fork a service into a new service")
+    service_group.add_argument("--cron", metavar="ID", nargs="?", const="",
+                               help="Show cron entries and run state for a service")
+    service_group.add_argument("--cron-set", nargs=3, metavar=("ID", "SCHEDULE", "COMMAND"),
+                               help="Set a service's cron entry (ID SCHEDULE COMMAND)")
+    service_group.add_argument("--cron-sync", metavar="ID", nargs="?", const="",
+                               help="Sync cron entries from /etc/crontabs/root in a service")
+    service_group.add_argument("--cron-clear", metavar="ID", nargs="?", const="",
+                               help="Remove all cron entries from a service")
+    service_parser.add_argument("--max-unattended", metavar="N",
+                                help="Max unattended cron runs before auto-pause (1-100, with --cron-set/--cron-sync)")
     service_parser.add_argument("--no-start", action="store_true",
                                 help="Create forked service without starting it (with --fork)")
     service_parser.add_argument("--json", action="store_true",
-                                help="Output raw JSON response (with --fork)")
+                                help="Output raw JSON response (with --fork or --cron*)")
     service_parser.add_argument("--dump-file", metavar="FILE",
                                 help="Output file for --dump-bootstrap")
     service_parser.add_argument("--name", metavar="NAME",
@@ -4335,14 +4438,59 @@ async def _async_main():
         parser.print_help()
         sys.exit(2)
 
-    # Validate --fork / --no-start before credential lookup or network
+    # Validate --fork / --cron* / --no-start / --max-unattended before credential lookup or network
     if args.command == "service":
-        if getattr(args, "fork", None) is not None and not args.fork:
+        fork_val = getattr(args, "fork", None)
+        cron_val = getattr(args, "cron", None)
+        cron_set_val = getattr(args, "cron_set", None)
+        cron_sync_val = getattr(args, "cron_sync", None)
+        cron_clear_val = getattr(args, "cron_clear", None)
+        if fork_val is not None and not fork_val:
             print("Error: --fork requires a service ID", file=sys.stderr)
             sys.exit(2)
-        if getattr(args, "no_start", False) and not getattr(args, "fork", None):
+        if cron_val is not None and not cron_val:
+            print("Error: --cron requires a service ID", file=sys.stderr)
+            sys.exit(2)
+        if cron_sync_val is not None and not cron_sync_val:
+            print("Error: --cron-sync requires a service ID", file=sys.stderr)
+            sys.exit(2)
+        if cron_clear_val is not None and not cron_clear_val:
+            print("Error: --cron-clear requires a service ID", file=sys.stderr)
+            sys.exit(2)
+        if getattr(args, "no_start", False) and not fork_val:
             print("Error: --no-start applies to --fork", file=sys.stderr)
             sys.exit(2)
+        raw_max_u = getattr(args, "max_unattended", None)
+        if raw_max_u is not None:
+            if not cron_set_val and not cron_sync_val:
+                print("Error: --max-unattended applies to --cron-set or --cron-sync", file=sys.stderr)
+                sys.exit(2)
+            try:
+                raw_s = raw_max_u.strip() if isinstance(raw_max_u, str) else ""
+                digits = raw_s[1:] if raw_s[:1] in ("+", "-") else raw_s
+                if not digits or not all("0" <= ch <= "9" for ch in digits):
+                    raise ValueError(f"--max-unattended must be an integer between 1 and 100 (got {raw_max_u!r})")
+                args.max_unattended = _validate_max_unattended(int(raw_s))
+            except ValueError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                sys.exit(2)
+        if cron_set_val is not None:
+            if len(cron_set_val) != 3 or not cron_set_val[0]:
+                print('Error: usage: un service --cron-set ID "SCHEDULE" "COMMAND" [--max-unattended N]', file=sys.stderr)
+                sys.exit(2)
+            if not cron_set_val[1] or not cron_set_val[2]:
+                print("Error: --cron-set needs a non-empty schedule and command", file=sys.stderr)
+                sys.exit(2)
+        target_sid = (
+            fork_val or cron_val or cron_sync_val or cron_clear_val
+            or (cron_set_val[0] if cron_set_val else None)
+        )
+        if target_sid is not None:
+            try:
+                _validate_path_segment(target_sid, "service_id")
+            except ValueError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                sys.exit(2)
 
     # Resolve credentials
     try:
@@ -4866,6 +5014,31 @@ async def _handle_service_command(args, public_key: str, secret_key: str):
             secret_key=secret_key,
         )
         _print_fork_result(result, args.fork, as_json=bool(getattr(args, "json", False)))
+    elif getattr(args, "cron", None):
+        result = await service_cron_get(args.cron, public_key=public_key, secret_key=secret_key)
+        _print_cron_state(result, args.cron, as_json=bool(getattr(args, "json", False)))
+    elif getattr(args, "cron_set", None):
+        sid, sched, cmd = args.cron_set
+        result = await service_cron_set(
+            sid,
+            sched,
+            cmd,
+            max_unattended=getattr(args, "max_unattended", None),
+            public_key=public_key,
+            secret_key=secret_key,
+        )
+        _print_cron_state(result, sid, as_json=bool(getattr(args, "json", False)), updated=True)
+    elif getattr(args, "cron_sync", None):
+        result = await service_cron_sync(
+            args.cron_sync,
+            max_unattended=getattr(args, "max_unattended", None),
+            public_key=public_key,
+            secret_key=secret_key,
+        )
+        _print_cron_state(result, args.cron_sync, as_json=bool(getattr(args, "json", False)), updated=True)
+    elif getattr(args, "cron_clear", None):
+        result = await service_cron_clear(args.cron_clear, public_key=public_key, secret_key=secret_key)
+        _print_cron_clear(result, args.cron_clear, as_json=bool(getattr(args, "json", False)))
     elif args.name:
         # Create new service
         if not args.ports:

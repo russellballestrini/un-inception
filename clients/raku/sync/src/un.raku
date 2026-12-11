@@ -1656,6 +1656,88 @@ sub service-fork(
     return api-request("/services/{$sid}/fork", 'POST', :body-text($body-json), :$public-key, :$secret-key);
 }
 
+sub with-max-unattended(%payload, $max-unattended) {
+    if $max-unattended.defined {
+        if $max-unattended ~~ Bool || !($max-unattended ~~ Int) || $max-unattended < 1 || $max-unattended > 100 {
+            die X::AdHoc.new(message => "max_unattended must be an integer between 1 and 100");
+        }
+        %payload<max_unattended> = $max-unattended;
+    }
+    return %payload;
+}
+
+#| Get a service's cron entries (GET /services/{id}/cron)
+sub service-cron-get(
+    Str $service-id,
+    Str :$public-key,
+    Str :$secret-key
+) returns Hash is export {
+    my $sid = path-id($service-id);
+    return api-request("/services/{$sid}/cron", 'GET', :$public-key, :$secret-key);
+}
+
+#| Set a service's cron entries (PUT /services/{id}/cron)
+sub service-cron-set(
+    Str $service-id,
+    $schedule,
+    Str $command = '',
+    :$max-unattended,
+    Str :$public-key,
+    Str :$secret-key
+) returns Hash is export {
+    my $sid = path-id($service-id);
+    my @entries;
+    if $schedule ~~ Positional {
+        for $schedule.list -> $e {
+            unless $e ~~ Associative {
+                die X::AdHoc.new(message => "Schedule and command are required");
+            }
+            my $s = $e<schedule> // '';
+            my $c = $e<command> // '';
+            if ~$s eq '' || ~$c eq '' {
+                die X::AdHoc.new(message => "Schedule and command are required");
+            }
+            @entries.push({ schedule => ~$s, command => ~$c });
+        }
+    } else {
+        if !$schedule.defined || ~$schedule eq '' || $command eq '' {
+            die X::AdHoc.new(message => "Schedule and command are required");
+        }
+        @entries.push({ schedule => ~$schedule, command => $command });
+    }
+    if @entries.elems == 0 {
+        die X::AdHoc.new(message => "Schedule and command are required");
+    }
+    my %payload = entries => @entries;
+    with-max-unattended(%payload, $max-unattended);
+    my $body-json = to-json(%payload, :!pretty);
+    return api-request("/services/{$sid}/cron", 'PUT', :body-text($body-json), :$public-key, :$secret-key);
+}
+
+#| Sync cron entries from /etc/crontabs/root (PUT /services/{id}/cron with {"sync_crontab": true})
+sub service-cron-sync(
+    Str $service-id,
+    :$max-unattended,
+    Str :$public-key,
+    Str :$secret-key
+) returns Hash is export {
+    my $sid = path-id($service-id);
+    my %payload = sync_crontab => True;
+    with-max-unattended(%payload, $max-unattended);
+    my $body-json = to-json(%payload, :!pretty);
+    return api-request("/services/{$sid}/cron", 'PUT', :body-text($body-json), :$public-key, :$secret-key);
+}
+
+#| Remove all cron entries for a service (DELETE /services/{id}/cron)
+sub service-cron-clear(
+    Str $service-id,
+    Str :$public-key,
+    Str :$secret-key
+) returns Hash is export {
+    my $sid = path-id($service-id);
+    return api-request("/services/{$sid}/cron", 'DELETE', :$public-key, :$secret-key);
+}
+
 # ============================================================================
 # Snapshot Functions
 # ============================================================================
@@ -2623,6 +2705,13 @@ sub cmd-service(@args, Int :$account-index = -1) {
     my $hot = False;
     my $fork-id = '';
     my Bool $no-start = False;
+    my $cron-id = '';
+    my $cron-set-id = '';
+    my $cron-schedule = '';
+    my $cron-command = '';
+    my $cron-sync-id = '';
+    my $cron-clear-id = '';
+    my Int $max-unattended;
     my Bool $json-output = False;
     my $set-unfreeze-on-demand-id = '';
     my $set-unfreeze-on-demand-val = False;
@@ -2823,6 +2912,93 @@ sub cmd-service(@args, Int :$account-index = -1) {
             when '--no-start' {
                 $no-start = True;
             }
+            when '--cron' {
+                if $i + 1 >= @args.elems || !@args[$i + 1].defined || @args[$i + 1] eq '' || @args[$i + 1].starts-with('-') {
+                    note "{$RED}Error: --cron requires a service ID{$RESET}";
+                    exit 2;
+                }
+                $i++;
+                $cron-id = ~@args[$i];
+            }
+            when .starts-with('--cron=') {
+                my $val = .substr('--cron='.chars);
+                if $val eq '' {
+                    note "{$RED}Error: --cron requires a service ID{$RESET}";
+                    exit 2;
+                }
+                $cron-id = $val;
+            }
+            when '--cron-set' {
+                if $i + 3 >= @args.elems || !@args[$i + 1].defined || @args[$i + 1] eq '' || @args[$i + 1].starts-with('-') {
+                    note "{$RED}Error: --cron-set requires ID, SCHEDULE, and COMMAND{$RESET}";
+                    exit 2;
+                }
+                $cron-set-id = ~@args[++$i];
+                $cron-schedule = ~@args[++$i];
+                $cron-command = ~@args[++$i];
+            }
+            when .starts-with('--cron-set=') {
+                my $val = .substr('--cron-set='.chars);
+                if $val eq '' || $i + 2 >= @args.elems {
+                    note "{$RED}Error: --cron-set requires ID, SCHEDULE, and COMMAND{$RESET}";
+                    exit 2;
+                }
+                $cron-set-id = $val;
+                $cron-schedule = ~@args[++$i];
+                $cron-command = ~@args[++$i];
+            }
+            when '--cron-sync' {
+                if $i + 1 >= @args.elems || !@args[$i + 1].defined || @args[$i + 1] eq '' || @args[$i + 1].starts-with('-') {
+                    note "{$RED}Error: --cron-sync requires a service ID{$RESET}";
+                    exit 2;
+                }
+                $i++;
+                $cron-sync-id = ~@args[$i];
+            }
+            when .starts-with('--cron-sync=') {
+                my $val = .substr('--cron-sync='.chars);
+                if $val eq '' {
+                    note "{$RED}Error: --cron-sync requires a service ID{$RESET}";
+                    exit 2;
+                }
+                $cron-sync-id = $val;
+            }
+            when '--cron-clear' {
+                if $i + 1 >= @args.elems || !@args[$i + 1].defined || @args[$i + 1] eq '' || @args[$i + 1].starts-with('-') {
+                    note "{$RED}Error: --cron-clear requires a service ID{$RESET}";
+                    exit 2;
+                }
+                $i++;
+                $cron-clear-id = ~@args[$i];
+            }
+            when .starts-with('--cron-clear=') {
+                my $val = .substr('--cron-clear='.chars);
+                if $val eq '' {
+                    note "{$RED}Error: --cron-clear requires a service ID{$RESET}";
+                    exit 2;
+                }
+                $cron-clear-id = $val;
+            }
+            when '--max-unattended' {
+                if $i + 1 >= @args.elems || !@args[$i + 1].defined {
+                    note "{$RED}Error: --max-unattended requires an integer between 1 and 100{$RESET}";
+                    exit 2;
+                }
+                my Str $raw-mu = ~@args[++$i];
+                if !($raw-mu ~~ /^<[0..9]>+$/) || $raw-mu.Int < 1 || $raw-mu.Int > 100 {
+                    note "{$RED}Error: --max-unattended must be an integer between 1 and 100 (got '$raw-mu'){$RESET}";
+                    exit 2;
+                }
+                $max-unattended = $raw-mu.Int;
+            }
+            when .starts-with('--max-unattended=') {
+                my Str $raw-mu = .substr('--max-unattended='.chars);
+                if !($raw-mu ~~ /^<[0..9]>+$/) || $raw-mu.Int < 1 || $raw-mu.Int > 100 {
+                    note "{$RED}Error: --max-unattended must be an integer between 1 and 100 (got '$raw-mu'){$RESET}";
+                    exit 2;
+                }
+                $max-unattended = $raw-mu.Int;
+            }
             when '--json' {
                 $json-output = True;
             }
@@ -2973,9 +3149,35 @@ sub cmd-service(@args, Int :$account-index = -1) {
         $i++;
     }
 
+    my Int $fork-cron-count = ($fork-id ne '' ?? 1 !! 0)
+        + ($cron-id ne '' ?? 1 !! 0)
+        + ($cron-set-id ne '' ?? 1 !! 0)
+        + ($cron-sync-id ne '' ?? 1 !! 0)
+        + ($cron-clear-id ne '' ?? 1 !! 0);
+    if $fork-cron-count > 1 {
+        note "{$RED}Error: use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear{$RESET}";
+        exit 2;
+    }
+    if $max-unattended.defined && $cron-set-id eq '' && $cron-sync-id eq '' {
+        note "{$RED}Error: --max-unattended applies to --cron-set or --cron-sync{$RESET}";
+        exit 2;
+    }
     if $no-start && $fork-id eq '' {
         note "{$RED}Error: --no-start applies to --fork{$RESET}";
         exit 2;
+    }
+    if $cron-id ne '' {
+        cli-path-id($cron-id, 'service ID');
+    } elsif $cron-set-id ne '' {
+        cli-path-id($cron-set-id, 'service ID');
+        if $cron-schedule eq '' || $cron-command eq '' {
+            note "{$RED}Error: --cron-set needs a non-empty schedule and command{$RESET}";
+            exit 2;
+        }
+    } elsif $cron-sync-id ne '' {
+        cli-path-id($cron-sync-id, 'service ID');
+    } elsif $cron-clear-id ne '' {
+        cli-path-id($cron-clear-id, 'service ID');
     }
 
     my ($public-key, $secret-key) = get-credentials(:$account-index);
@@ -3275,6 +3477,83 @@ sub cmd-service(@args, Int :$account-index = -1) {
         say "URL: {%svc<url>}" if %svc<url>.defined && %svc<url> ne '';
         my $fork-ms = %svc<fork_ms> // %result<fork_ms>;
         say "Fork time: $fork-ms ms" if $fork-ms.defined;
+        return;
+    }
+
+    my sub print-cron-state(%res, Str $sid) {
+        my %c = (%res<cron> ~~ Hash) ?? %res<cron> !! %res;
+        say "Cron for $sid";
+        if %c<paused>:exists {
+            my Bool $p = ?%c<paused>;
+            my $why = %c<pause_reason> // %c<paused_reason> // '';
+            if $p && ~$why ne '' {
+                say "  Paused: yes ($why)";
+            } else {
+                say "  Paused: {$p ?? 'yes' !! 'no'}";
+            }
+        }
+        if (%c<unattended_runs>:exists) || (%c<max_unattended>:exists) {
+            my $runs = %c<unattended_runs> // 0;
+            my $max = %c<max_unattended> // 'N/A';
+            say "  Unattended runs: $runs/$max";
+        }
+        my $nxt = %c<next_run_at> // %c<next_run>;
+        say "  Next run: {($nxt.defined && ~$nxt ne '') ?? $nxt !! 'N/A'}";
+        my $entries = %c<entries>;
+        if $entries ~~ Positional && $entries.elems > 0 {
+            say "  Entries:";
+            for $entries.list -> $e {
+                next unless $e ~~ Associative;
+                my $sched = $e<schedule> // '?';
+                my $cmd = $e<command> // '';
+                my $enext = $e<next_run_at>;
+                my $suffix = ($enext.defined && ~$enext ne '') ?? "   (next $enext)" !! '';
+                say sprintf("    %-16s %s%s", ~$sched, ~$cmd, $suffix);
+            }
+        } else {
+            say "  Entries: none";
+        }
+    }
+
+    if $cron-id ne '' {
+        my %result = service-cron-get($cron-id, :$public-key, :$secret-key);
+        if $json-output {
+            say to-json(%result, :!pretty);
+        } else {
+            print-cron-state(%result, $cron-id);
+        }
+        return;
+    }
+
+    if $cron-set-id ne '' {
+        my %result = service-cron-set($cron-set-id, $cron-schedule, $cron-command, :$max-unattended, :$public-key, :$secret-key);
+        if $json-output {
+            say to-json(%result, :!pretty);
+        } else {
+            say "{$GREEN}Cron updated{$RESET}";
+            print-cron-state(%result, $cron-set-id);
+        }
+        return;
+    }
+
+    if $cron-sync-id ne '' {
+        my %result = service-cron-sync($cron-sync-id, :$max-unattended, :$public-key, :$secret-key);
+        if $json-output {
+            say to-json(%result, :!pretty);
+        } else {
+            say "{$GREEN}Cron updated{$RESET}";
+            print-cron-state(%result, $cron-sync-id);
+        }
+        return;
+    }
+
+    if $cron-clear-id ne '' {
+        my %result = service-cron-clear($cron-clear-id, :$public-key, :$secret-key);
+        if $json-output {
+            say to-json(%result, :!pretty);
+        } else {
+            say "{$GREEN}Cron cleared for $cron-clear-id{$RESET}";
+        }
         return;
     }
 
@@ -4235,7 +4514,12 @@ sub MAIN(*@args is copy) is export {
         note "  --set-unfreeze-on-demand ID true|false  Set unfreeze_on_demand for service";
         note "  --fork ID                   Fork a service into a new service (--name, --ports, -v, -n, --no-start, --json)";
         note "  --no-start                  Create forked service without starting it (with --fork)";
-        note "  --json                      Output raw JSON response (with --fork)";
+        note "  --cron ID                   Show cron schedule and entries";
+        note "  --cron-set ID \"SCHEDULE\" \"COMMAND\"  Replace entries with one schedule + command";
+        note "  --cron-sync ID              Sync cron entries from /etc/crontabs/root";
+        note "  --cron-clear ID             Remove all cron entries";
+        note "  --max-unattended N          Max unattended runs 1-100 (--cron-set/--cron-sync)";
+        note "  --json                      Output raw JSON response (with --fork/--cron*)";
         note "";
         note "Snapshot options:";
         note "  --list              List all snapshots";

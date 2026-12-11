@@ -1155,6 +1155,175 @@ service_fork(ServiceId, Name, Ports, HasPorts, Vcpu, Network, NoStart, AsJson) :
     ], Cmd),
     signed_shell(SecretKey, Cmd, 0).
 
+% Service cron (GET/PUT/DELETE /services/:id/cron)
+non_blank_prolog(Atom) :-
+    atom_string(Atom, Str),
+    split_string(Str, "", " \t\r\n", [Trimmed]),
+    Trimmed \= "".
+
+validate_max_unattended_prolog(RawAtom, NormAtom) :-
+    atom_string(RawAtom, RawStr),
+    split_string(RawStr, "", " \t\r\n", [Trimmed]),
+    Trimmed \= "",
+    string_codes(Trimmed, Codes),
+    Codes \= [],
+    length(Codes, Len), Len =< 3,
+    forall(member(C, Codes), (C >= 0'0, C =< 0'9)),
+    number_string(N, Trimmed),
+    integer(N), N >= 1, N =< 100,
+    number_string(N, NormStr),
+    atom_string(NormAtom, NormStr).
+
+service_cron_get(ServiceId, AsJson) :-
+    (   (ServiceId = '' ; sub_atom(ServiceId, 0, 1, _, '-'))
+    ->  write(user_error, '\x1b[31mError: --cron requires a service ID\x1b[0m\n'),
+        halt(1)
+    ;   true
+    ),
+    set_path_id(ServiceId),
+    (AsJson = true -> JsonVal = '1' ; JsonVal = '0'),
+    get_secret_key(SecretKey),
+    un_env(['UN_CRON_JSON'=JsonVal]),
+    atomic_list_concat([
+        'TIMESTAMP=$(date +%s); ',
+        'MESSAGE="$TIMESTAMP:GET:/services/$UN_ID/cron:"; ',
+        'SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); ',
+        'RESP=$(curl -s -w \'\\n%{http_code}\' -X GET "$UN_API/services/$UN_ID/cron" ',
+        '--un-auth) || exit 1; ',
+        'HTTP_CODE=$(printf "%s\\n" "$RESP" | tail -n1); ',
+        'RESP_BODY=$(printf "%s\\n" "$RESP" | sed \'$d\'); ',
+        'case "$HTTP_CODE" in ',
+        '2[0-9][0-9]) ',
+        'if [ "$UN_CRON_JSON" = "1" ]; then printf "%s\\n" "$RESP_BODY"; ',
+        'else printf "%s" "$RESP_BODY" | jq -r \'if (.entries // [] | length) == 0 then "No cron entries configured" else (.entries[] | "  \\(.schedule)  \\(.command)") end\' 2>/dev/null || printf "%s\\n" "$RESP_BODY"; fi ;; ',
+        '*) echo -e "\\x1b[31mError: HTTP $HTTP_CODE\\x1b[0m" >&2; ',
+        '[ -n "$RESP_BODY" ] && printf "%s\\n" "$RESP_BODY" >&2; exit 1 ;; ',
+        'esac'
+    ], Cmd),
+    signed_shell(SecretKey, Cmd, 0).
+
+service_cron_set(ServiceId, Schedule, Command, MaxUnattended, AsJson) :-
+    (   (ServiceId = '' ; sub_atom(ServiceId, 0, 1, _, '-'))
+    ->  write(user_error, '\x1b[31mError: --cron-set requires <service_id> <schedule> <command>\x1b[0m\n'),
+        halt(1)
+    ;   true
+    ),
+    (   non_blank_prolog(Schedule)
+    ->  true
+    ;   write(user_error, '\x1b[31mError: --cron-set schedule must not be empty\x1b[0m\n'),
+        halt(1)
+    ),
+    (   non_blank_prolog(Command)
+    ->  true
+    ;   write(user_error, '\x1b[31mError: --cron-set command must not be empty\x1b[0m\n'),
+        halt(1)
+    ),
+    (   MaxUnattended \= ''
+    ->  (   validate_max_unattended_prolog(MaxUnattended, NormMu)
+        ->  true
+        ;   format(user_error, '\x1b[31mError: --max-unattended requires an integer 1-100, got: ~w\x1b[0m~n', [MaxUnattended]),
+            halt(1)
+        )
+    ;   NormMu = ''
+    ),
+    set_path_id(ServiceId),
+    (AsJson = true -> JsonVal = '1' ; JsonVal = '0'),
+    get_secret_key(SecretKey),
+    un_env([
+        'UN_CRON_SCHED'=Schedule,
+        'UN_CRON_CMD'=Command,
+        'UN_MAX_UNATT'=NormMu,
+        'UN_CRON_JSON'=JsonVal
+    ]),
+    atomic_list_concat([
+        'BODY=$(jq -cn --arg s "$UN_CRON_SCHED" --arg c "$UN_CRON_CMD" --arg m "$UN_MAX_UNATT" ',
+        '\'{"entries":[{"schedule":$s,"command":$c}]} + (if $m != "" then {"max_unattended":($m|tonumber)} else {} end)\'); ',
+        'TIMESTAMP=$(date +%s); ',
+        'MESSAGE="$TIMESTAMP:PUT:/services/$UN_ID/cron:$BODY"; ',
+        'SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); ',
+        'RESP=$(curl -s -w \'\\n%{http_code}\' -X PUT "$UN_API/services/$UN_ID/cron" ',
+        '-H "Content-Type: application/json" --un-auth --un-body "$BODY") || exit 1; ',
+        'HTTP_CODE=$(printf "%s\\n" "$RESP" | tail -n1); ',
+        'RESP_BODY=$(printf "%s\\n" "$RESP" | sed \'$d\'); ',
+        'case "$HTTP_CODE" in ',
+        '2[0-9][0-9]) ',
+        'if [ "$UN_CRON_JSON" = "1" ]; then printf "%s\\n" "$RESP_BODY"; ',
+        'else echo -e "\\x1b[32mCron schedule updated: $UN_ID\\x1b[0m"; fi ;; ',
+        '*) echo -e "\\x1b[31mError: HTTP $HTTP_CODE\\x1b[0m" >&2; ',
+        '[ -n "$RESP_BODY" ] && printf "%s\\n" "$RESP_BODY" >&2; exit 1 ;; ',
+        'esac'
+    ], Cmd),
+    signed_shell(SecretKey, Cmd, 0).
+
+service_cron_sync(ServiceId, MaxUnattended, AsJson) :-
+    (   (ServiceId = '' ; sub_atom(ServiceId, 0, 1, _, '-'))
+    ->  write(user_error, '\x1b[31mError: --cron-sync requires a service ID\x1b[0m\n'),
+        halt(1)
+    ;   true
+    ),
+    (   MaxUnattended \= ''
+    ->  (   validate_max_unattended_prolog(MaxUnattended, NormMu)
+        ->  true
+        ;   format(user_error, '\x1b[31mError: --max-unattended requires an integer 1-100, got: ~w\x1b[0m~n', [MaxUnattended]),
+            halt(1)
+        )
+    ;   NormMu = ''
+    ),
+    set_path_id(ServiceId),
+    (AsJson = true -> JsonVal = '1' ; JsonVal = '0'),
+    get_secret_key(SecretKey),
+    un_env([
+        'UN_MAX_UNATT'=NormMu,
+        'UN_CRON_JSON'=JsonVal
+    ]),
+    atomic_list_concat([
+        'BODY=$(jq -cn --arg m "$UN_MAX_UNATT" ',
+        '\'{"sync_crontab":true} + (if $m != "" then {"max_unattended":($m|tonumber)} else {} end)\'); ',
+        'TIMESTAMP=$(date +%s); ',
+        'MESSAGE="$TIMESTAMP:PUT:/services/$UN_ID/cron:$BODY"; ',
+        'SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); ',
+        'RESP=$(curl -s -w \'\\n%{http_code}\' -X PUT "$UN_API/services/$UN_ID/cron" ',
+        '-H "Content-Type: application/json" --un-auth --un-body "$BODY") || exit 1; ',
+        'HTTP_CODE=$(printf "%s\\n" "$RESP" | tail -n1); ',
+        'RESP_BODY=$(printf "%s\\n" "$RESP" | sed \'$d\'); ',
+        'case "$HTTP_CODE" in ',
+        '2[0-9][0-9]) ',
+        'if [ "$UN_CRON_JSON" = "1" ]; then printf "%s\\n" "$RESP_BODY"; ',
+        'else echo -e "\\x1b[32mCrontab synced: $UN_ID\\x1b[0m"; fi ;; ',
+        '*) echo -e "\\x1b[31mError: HTTP $HTTP_CODE\\x1b[0m" >&2; ',
+        '[ -n "$RESP_BODY" ] && printf "%s\\n" "$RESP_BODY" >&2; exit 1 ;; ',
+        'esac'
+    ], Cmd),
+    signed_shell(SecretKey, Cmd, 0).
+
+service_cron_clear(ServiceId, AsJson) :-
+    (   (ServiceId = '' ; sub_atom(ServiceId, 0, 1, _, '-'))
+    ->  write(user_error, '\x1b[31mError: --cron-clear requires a service ID\x1b[0m\n'),
+        halt(1)
+    ;   true
+    ),
+    set_path_id(ServiceId),
+    (AsJson = true -> JsonVal = '1' ; JsonVal = '0'),
+    get_secret_key(SecretKey),
+    un_env(['UN_CRON_JSON'=JsonVal]),
+    atomic_list_concat([
+        'TIMESTAMP=$(date +%s); ',
+        'MESSAGE="$TIMESTAMP:DELETE:/services/$UN_ID/cron:"; ',
+        'SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); ',
+        'RESP=$(curl -s -w \'\\n%{http_code}\' -X DELETE "$UN_API/services/$UN_ID/cron" ',
+        '--un-auth) || exit 1; ',
+        'HTTP_CODE=$(printf "%s\\n" "$RESP" | tail -n1); ',
+        'RESP_BODY=$(printf "%s\\n" "$RESP" | sed \'$d\'); ',
+        'case "$HTTP_CODE" in ',
+        '2[0-9][0-9]) ',
+        'if [ "$UN_CRON_JSON" = "1" ]; then printf "%s\\n" "$RESP_BODY"; ',
+        'else echo -e "\\x1b[32mCron schedule cleared: $UN_ID\\x1b[0m"; fi ;; ',
+        '*) echo -e "\\x1b[31mError: HTTP $HTTP_CODE\\x1b[0m" >&2; ',
+        '[ -n "$RESP_BODY" ] && printf "%s\\n" "$RESP_BODY" >&2; exit 1 ;; ',
+        'esac'
+    ], Cmd),
+    signed_shell(SecretKey, Cmd, 0).
+
 % Service env status
 service_env_status(ServiceId) :-
     get_secret_key(SecretKey),
@@ -1819,11 +1988,49 @@ handle_service(['env', Action, ServiceId|Rest]) :-
     parse_env_args(Rest, '', '', Envs, EnvFile),
     handle_env_action(Action, ServiceId, Envs, EnvFile).
 handle_service(Args) :-
+    (   memberchk('--fork', Args)
+    ;   (member(A, Args), sub_atom(A, 0, 7, _, '--fork='))
+    ),
+    (   memberchk('--cron', Args)
+    ;   memberchk('--cron-set', Args)
+    ;   memberchk('--cron-sync', Args)
+    ;   memberchk('--cron-clear', Args)
+    ), !,
+    write(user_error, '\x1b[31mError: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified\x1b[0m\n'),
+    halt(1).
+handle_service(Args) :-
     memberchk('--no-start', Args),
     \+ memberchk('--fork', Args),
     \+ (member(A, Args), sub_atom(A, 0, 7, _, '--fork=')), !,
     write(user_error, '\x1b[31mError: --no-start applies to --fork\x1b[0m\n'),
     halt(1).
+handle_service(Args) :-
+    (   memberchk('--max-unattended', Args)
+    ;   (member(M, Args), sub_atom(M, 0, 17, _, '--max-unattended='))
+    ),
+    \+ memberchk('--cron-set', Args),
+    \+ memberchk('--cron-sync', Args), !,
+    write(user_error, '\x1b[31mError: --max-unattended applies only to --cron-set or --cron-sync\x1b[0m\n'),
+    halt(1).
+handle_service(Args) :-
+    (   memberchk('--cron', Args)
+    ;   memberchk('--cron-set', Args)
+    ;   memberchk('--cron-sync', Args)
+    ;   memberchk('--cron-clear', Args)
+    ), !,
+    parse_service_cron_args(Args, none, '', '', '', '', false, false,
+        Mode, ServiceId, Sched, Cmd, MaxUnatt, HasMu, AsJson),
+    (   HasMu = true, Mode \= set, Mode \= sync
+    ->  write(user_error, '\x1b[31mError: --max-unattended applies only to --cron-set or --cron-sync\x1b[0m\n'),
+        halt(1)
+    ;   true
+    ),
+    (   Mode = get -> or_halt(service_cron_get(ServiceId, AsJson))
+    ;   Mode = set -> or_halt(service_cron_set(ServiceId, Sched, Cmd, MaxUnatt, AsJson))
+    ;   Mode = sync -> or_halt(service_cron_sync(ServiceId, MaxUnatt, AsJson))
+    ;   Mode = clear -> or_halt(service_cron_clear(ServiceId, AsJson))
+    ;   write(user_error, '\x1b[31mError: invalid cron option\x1b[0m\n'), halt(1)
+    ).
 handle_service(Args) :-
     (   memberchk('--fork', Args)
     ;   (member(A, Args), sub_atom(A, 0, 7, _, '--fork='))
@@ -1906,6 +2113,93 @@ parse_service_fork_args([_|Rest], Sid, Name, Ports, HasPorts, Vcpu, Net, NoStart
         SidOut, NameOut, PortsOut, HasPortsOut, VcpuOut, NetOut, NoStartOut, AsJsonOut) :-
     parse_service_fork_args(Rest, Sid, Name, Ports, HasPorts, Vcpu, Net, NoStart, AsJson,
         SidOut, NameOut, PortsOut, HasPortsOut, VcpuOut, NetOut, NoStartOut, AsJsonOut).
+
+parse_service_cron_args([], Mode, Sid, Sched, Cmd, Mu, HasMu, AsJson,
+        Mode, Sid, Sched, Cmd, Mu, HasMu, AsJson).
+parse_service_cron_args(['--cron'|Rest], Mode, _, Sched, Cmd, Mu, HasMu, AsJson,
+        ModeOut, SidOut, SchedOut, CmdOut, MuOut, HasMuOut, AsJsonOut) :-
+    !,
+    (   Mode \= none
+    ->  write(user_error, '\x1b[31mError: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified\x1b[0m\n'),
+        halt(1)
+    ;   true
+    ),
+    (   Rest = [Id|Tail], Id \= '', \+ sub_atom(Id, 0, 1, _, '-')
+    ->  parse_service_cron_args(Tail, get, Id, Sched, Cmd, Mu, HasMu, AsJson,
+            ModeOut, SidOut, SchedOut, CmdOut, MuOut, HasMuOut, AsJsonOut)
+    ;   write(user_error, '\x1b[31mError: --cron requires a service ID\x1b[0m\n'),
+        halt(1)
+    ).
+parse_service_cron_args(['--cron-set'|Rest], Mode, _, _, _, Mu, HasMu, AsJson,
+        ModeOut, SidOut, SchedOut, CmdOut, MuOut, HasMuOut, AsJsonOut) :-
+    !,
+    (   Mode \= none
+    ->  write(user_error, '\x1b[31mError: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified\x1b[0m\n'),
+        halt(1)
+    ;   true
+    ),
+    (   Rest = [Id, S, C|Tail], Id \= '', \+ sub_atom(Id, 0, 1, _, '-')
+    ->  parse_service_cron_args(Tail, set, Id, S, C, Mu, HasMu, AsJson,
+            ModeOut, SidOut, SchedOut, CmdOut, MuOut, HasMuOut, AsJsonOut)
+    ;   write(user_error, '\x1b[31mError: --cron-set requires <service_id> <schedule> <command>\x1b[0m\n'),
+        halt(1)
+    ).
+parse_service_cron_args(['--cron-sync'|Rest], Mode, _, Sched, Cmd, Mu, HasMu, AsJson,
+        ModeOut, SidOut, SchedOut, CmdOut, MuOut, HasMuOut, AsJsonOut) :-
+    !,
+    (   Mode \= none
+    ->  write(user_error, '\x1b[31mError: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified\x1b[0m\n'),
+        halt(1)
+    ;   true
+    ),
+    (   Rest = [Id|Tail], Id \= '', \+ sub_atom(Id, 0, 1, _, '-')
+    ->  parse_service_cron_args(Tail, sync, Id, Sched, Cmd, Mu, HasMu, AsJson,
+            ModeOut, SidOut, SchedOut, CmdOut, MuOut, HasMuOut, AsJsonOut)
+    ;   write(user_error, '\x1b[31mError: --cron-sync requires a service ID\x1b[0m\n'),
+        halt(1)
+    ).
+parse_service_cron_args(['--cron-clear'|Rest], Mode, _, Sched, Cmd, Mu, HasMu, AsJson,
+        ModeOut, SidOut, SchedOut, CmdOut, MuOut, HasMuOut, AsJsonOut) :-
+    !,
+    (   Mode \= none
+    ->  write(user_error, '\x1b[31mError: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified\x1b[0m\n'),
+        halt(1)
+    ;   true
+    ),
+    (   Rest = [Id|Tail], Id \= '', \+ sub_atom(Id, 0, 1, _, '-')
+    ->  parse_service_cron_args(Tail, clear, Id, Sched, Cmd, Mu, HasMu, AsJson,
+            ModeOut, SidOut, SchedOut, CmdOut, MuOut, HasMuOut, AsJsonOut)
+    ;   write(user_error, '\x1b[31mError: --cron-clear requires a service ID\x1b[0m\n'),
+        halt(1)
+    ).
+parse_service_cron_args(['--max-unattended'|Rest], Mode, Sid, Sched, Cmd, _, _, AsJson,
+        ModeOut, SidOut, SchedOut, CmdOut, MuOut, HasMuOut, AsJsonOut) :-
+    !,
+    (   Rest = [Val|Tail], Val \= ''
+    ->  parse_service_cron_args(Tail, Mode, Sid, Sched, Cmd, Val, true, AsJson,
+            ModeOut, SidOut, SchedOut, CmdOut, MuOut, HasMuOut, AsJsonOut)
+    ;   write(user_error, '\x1b[31mError: --max-unattended requires an integer 1-100\x1b[0m\n'),
+        halt(1)
+    ).
+parse_service_cron_args([Arg|Rest], Mode, Sid, Sched, Cmd, _, _, AsJson,
+        ModeOut, SidOut, SchedOut, CmdOut, MuOut, HasMuOut, AsJsonOut) :-
+    sub_atom(Arg, 0, 17, _, '--max-unattended='), !,
+    sub_atom(Arg, 17, _, 0, Val),
+    (   Val \= ''
+    ->  parse_service_cron_args(Rest, Mode, Sid, Sched, Cmd, Val, true, AsJson,
+            ModeOut, SidOut, SchedOut, CmdOut, MuOut, HasMuOut, AsJsonOut)
+    ;   write(user_error, '\x1b[31mError: --max-unattended requires an integer 1-100\x1b[0m\n'),
+        halt(1)
+    ).
+parse_service_cron_args(['--json'|Rest], Mode, Sid, Sched, Cmd, Mu, HasMu, _,
+        ModeOut, SidOut, SchedOut, CmdOut, MuOut, HasMuOut, AsJsonOut) :-
+    !,
+    parse_service_cron_args(Rest, Mode, Sid, Sched, Cmd, Mu, HasMu, true,
+        ModeOut, SidOut, SchedOut, CmdOut, MuOut, HasMuOut, AsJsonOut).
+parse_service_cron_args([_|Rest], Mode, Sid, Sched, Cmd, Mu, HasMu, AsJson,
+        ModeOut, SidOut, SchedOut, CmdOut, MuOut, HasMuOut, AsJsonOut) :-
+    parse_service_cron_args(Rest, Mode, Sid, Sched, Cmd, Mu, HasMu, AsJson,
+        ModeOut, SidOut, SchedOut, CmdOut, MuOut, HasMuOut, AsJsonOut).
 
 parse_service_domains_args([], Flag, WireKey, ServiceId, HasDomains, DomainsRaw, Flag, WireKey, ServiceId, HasDomains, DomainsRaw).
 parse_service_domains_args([Opt|Rest], _, _, _, HasDomains, DomainsRaw, FlagOut, WireKeyOut, ServiceIdOut, HasDomainsOut, DomainsRawOut) :-
@@ -2359,6 +2653,11 @@ main(Argv) :-
         write(user_error, '  --no-show-freeze-page ID              Hide freeze page when frozen\n'),
         write(user_error, '  --fork ID                             Fork service (--name, --ports, -v/--vcpu, -n/--network, --no-start, --json)\n'),
         write(user_error, '  --no-start                            Create forked service without starting it (with --fork)\n'),
+        write(user_error, '  --cron ID                             Show service cron schedule (optional: --json)\n'),
+        write(user_error, '  --cron-set ID SCHEDULE COMMAND        Set service cron entry (--max-unattended N, --json)\n'),
+        write(user_error, '  --cron-sync ID                        Sync crontab from service (--max-unattended N, --json)\n'),
+        write(user_error, '  --cron-clear ID                       Clear service cron schedule (optional: --json)\n'),
+        write(user_error, '  --max-unattended N                    Max consecutive unattended cron wakes 1-100\n'),
         write(user_error, '  --json                                Output raw JSON response\n'),
         write(user_error, '  --auto-unfreeze ID                    Enable auto-unfreeze on HTTP request\n'),
         write(user_error, '  --no-auto-unfreeze ID                 Disable auto-unfreeze on HTTP request\n'),

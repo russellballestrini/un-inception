@@ -655,6 +655,122 @@ function Invoke-ServiceFork {
     return Invoke-Api -Endpoint "/services/$ServiceId/fork" -Method "POST" -Body $body
 }
 
+function Test-CronMaxUnattended {
+    param($MaxUnattended)
+    if ($null -eq $MaxUnattended) { return $null }
+    if ($MaxUnattended -is [bool] -or -not ($MaxUnattended -is [int] -or $MaxUnattended -is [long])) {
+        throw "max_unattended must be an integer between 1 and 100"
+    }
+    $val = [int]$MaxUnattended
+    if ($val -lt 1 -or $val -gt 100) {
+        throw "max_unattended must be an integer between 1 and 100"
+    }
+    return $val
+}
+
+function Invoke-ServiceCronGet {
+    param([string]$ServiceId)
+
+    $sid = Assert-PathId $ServiceId
+    return Invoke-Api -Endpoint "/services/$sid/cron" -Method "GET"
+}
+
+function Invoke-ServiceCronSet {
+    param(
+        [string]$ServiceId,
+        $Schedule,
+        [string]$Command = $null,
+        $MaxUnattended = $null
+    )
+
+    $sid = Assert-PathId $ServiceId
+    $entryList = @()
+    if ($Schedule -is [System.Collections.IEnumerable] -and -not ($Schedule -is [string])) {
+        foreach ($e in $Schedule) {
+            $s = if ($e -is [hashtable]) { $e["schedule"] } else { $e.schedule }
+            $c = if ($e -is [hashtable]) { $e["command"] } else { $e.command }
+            if ([string]::IsNullOrEmpty("$s") -or [string]::IsNullOrEmpty("$c")) {
+                throw "Schedule and command are required"
+            }
+            $entryList += @{ schedule = "$s"; command = "$c" }
+        }
+    } else {
+        if ([string]::IsNullOrEmpty("$Schedule") -or [string]::IsNullOrEmpty("$Command")) {
+            throw "Schedule and command are required"
+        }
+        $entryList += @{ schedule = "$Schedule"; command = "$Command" }
+    }
+    if ($entryList.Count -eq 0) {
+        throw "Schedule and command are required"
+    }
+    $payload = [ordered]@{ entries = @($entryList) }
+    $mu = Test-CronMaxUnattended $MaxUnattended
+    if ($null -ne $mu) {
+        $payload["max_unattended"] = $mu
+    }
+    $body = $payload | ConvertTo-Json -Depth 10 -Compress
+    return Invoke-Api -Endpoint "/services/$sid/cron" -Method "PUT" -Body $body
+}
+
+function Invoke-ServiceCronSync {
+    param(
+        [string]$ServiceId,
+        $MaxUnattended = $null
+    )
+
+    $sid = Assert-PathId $ServiceId
+    $payload = [ordered]@{ sync_crontab = $true }
+    $mu = Test-CronMaxUnattended $MaxUnattended
+    if ($null -ne $mu) {
+        $payload["max_unattended"] = $mu
+    }
+    $body = $payload | ConvertTo-Json -Depth 10 -Compress
+    return Invoke-Api -Endpoint "/services/$sid/cron" -Method "PUT" -Body $body
+}
+
+function Invoke-ServiceCronClear {
+    param([string]$ServiceId)
+
+    $sid = Assert-PathId $ServiceId
+    return Invoke-Api -Endpoint "/services/$sid/cron" -Method "DELETE"
+}
+
+function Write-CronState {
+    param($Result, [string]$ServiceId)
+
+    $c = if ($null -ne $Result -and $null -ne $Result.cron) { $Result.cron } else { $Result }
+    Write-Host "Cron for $ServiceId"
+    if ($null -ne $c -and $null -ne $c.paused) {
+        $paused = [bool]$c.paused
+        $why = if ($c.pause_reason) { "$($c.pause_reason)" } elseif ($c.paused_reason) { "$($c.paused_reason)" } else { "" }
+        if ($paused -and -not [string]::IsNullOrEmpty($why)) {
+            Write-Host "  Paused: yes ($why)"
+        } else {
+            Write-Host "  Paused: $(if ($paused) { 'yes' } else { 'no' })"
+        }
+    }
+    if ($null -ne $c -and ($null -ne $c.unattended_runs -or $null -ne $c.max_unattended)) {
+        $runs = if ($null -ne $c.unattended_runs) { $c.unattended_runs } else { 0 }
+        $maxU = if ($null -ne $c.max_unattended) { $c.max_unattended } else { "N/A" }
+        Write-Host "  Unattended runs: $runs/$maxU"
+    }
+    $nxt = if ($null -ne $c -and $c.next_run_at) { "$($c.next_run_at)" } elseif ($null -ne $c -and $c.next_run) { "$($c.next_run)" } else { "N/A" }
+    Write-Host "  Next run: $nxt"
+    $entries = if ($null -ne $c -and $null -ne $c.entries) { @($c.entries) } else { @() }
+    if ($entries.Count -gt 0) {
+        Write-Host "  Entries:"
+        foreach ($e in $entries) {
+            if ($null -eq $e) { continue }
+            $sched = if ($e.schedule) { "$($e.schedule)" } else { "?" }
+            $ecmd = if ($e.command) { "$($e.command)" } else { "" }
+            $enext = if ($e.next_run_at) { "   (next $($e.next_run_at))" } else { "" }
+            Write-Host ("    {0,-16} {1}{2}" -f $sched, $ecmd, $enext)
+        }
+    } else {
+        Write-Host "  Entries: none"
+    }
+}
+
 function Invoke-ServiceEnvStatus {
     param($ServiceId)
 
@@ -2230,24 +2346,71 @@ function Invoke-Service {
         return
     }
 
-    # Check --fork / --no-start before any network/auth or --name service creation
-    $hasForkFlag = $false
+    # Check --fork / --no-start / --cron* / --max-unattended before any network/auth or --name service creation
+    $forkCount = 0
+    $cronCount = 0
+    $cronSetCount = 0
+    $cronSyncCount = 0
+    $cronClearCount = 0
     $hasNoStartFlag = $false
+    $hasMaxUnattendedFlag = $false
     for ($fi = 0; $fi -lt $CmdArgs.Count; $fi++) {
         $fa = "$($CmdArgs[$fi])"
-        if ($fa -ceq "--fork" -or $fa.StartsWith("--fork=")) {
-            $hasForkFlag = $true
+        if ($fa -ceq "--") {
+            break
+        } elseif ($fa -ceq "--fork") {
+            $forkCount++
+            if (($fi + 1) -lt $CmdArgs.Count) { $fi++ }
+        } elseif ($fa.StartsWith("--fork=")) {
+            $forkCount++
         } elseif ($fa -ceq "--no-start") {
             $hasNoStartFlag = $true
+        } elseif ($fa -ceq "--cron") {
+            $cronCount++
+            if (($fi + 1) -lt $CmdArgs.Count) { $fi++ }
+        } elseif ($fa.StartsWith("--cron=")) {
+            $cronCount++
+        } elseif ($fa -ceq "--cron-set") {
+            $cronSetCount++
+            if (($fi + 3) -lt $CmdArgs.Count) { $fi += 3 } else { break }
+        } elseif ($fa.StartsWith("--cron-set=")) {
+            $cronSetCount++
+            if (($fi + 2) -lt $CmdArgs.Count) { $fi += 2 } else { break }
+        } elseif ($fa -ceq "--cron-sync") {
+            $cronSyncCount++
+            if (($fi + 1) -lt $CmdArgs.Count) { $fi++ }
+        } elseif ($fa.StartsWith("--cron-sync=")) {
+            $cronSyncCount++
+        } elseif ($fa -ceq "--cron-clear") {
+            $cronClearCount++
+            if (($fi + 1) -lt $CmdArgs.Count) { $fi++ }
+        } elseif ($fa.StartsWith("--cron-clear=")) {
+            $cronClearCount++
+        } elseif ($fa -ceq "--max-unattended") {
+            $hasMaxUnattendedFlag = $true
+            if (($fi + 1) -lt $CmdArgs.Count) { $fi++ }
+        } elseif ($fa.StartsWith("--max-unattended=")) {
+            $hasMaxUnattendedFlag = $true
         }
     }
 
-    if ($hasNoStartFlag -and -not $hasForkFlag) {
+    $forkCronTotal = $forkCount + $cronCount + $cronSetCount + $cronSyncCount + $cronClearCount
+    if ($forkCronTotal -gt 1) {
+        [Console]::Error.WriteLine("Error: use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear")
+        exit 1
+    }
+
+    if ($hasMaxUnattendedFlag -and $cronSetCount -eq 0 -and $cronSyncCount -eq 0) {
+        [Console]::Error.WriteLine("Error: --max-unattended applies to --cron-set or --cron-sync")
+        exit 1
+    }
+
+    if ($hasNoStartFlag -and $forkCount -eq 0) {
         [Console]::Error.WriteLine("Error: --no-start applies to --fork")
         exit 1
     }
 
-    if ($hasForkFlag) {
+    if ($forkCount -gt 0) {
         $forkId = $null
         $forkName = $null
         $forkPorts = $null
@@ -2366,6 +2529,171 @@ function Invoke-Service {
             if ($result.forked_from) { Write-Host "Forked from: $($result.forked_from)" }
             if ($result.status) { Write-Host "Status: $($result.status)" }
             if ($result.url) { Write-Host "URL: $($result.url)" }
+        }
+        return
+    }
+
+    if (($cronCount + $cronSetCount + $cronSyncCount + $cronClearCount) -gt 0) {
+        $cronAction = $null
+        $cronServiceId = $null
+        $cronSchedule = $null
+        $cronCommand = $null
+        $cronMaxUnattended = $null
+        $cronJson = $false
+
+        for ($idx = 0; $idx -lt $CmdArgs.Count; $idx++) {
+            $tok = "$($CmdArgs[$idx])"
+            if ($tok -ceq "--cron") {
+                if (($idx + 1) -ge $CmdArgs.Count) {
+                    [Console]::Error.WriteLine("Error: --cron requires a service ID")
+                    exit 1
+                }
+                $nextId = "$($CmdArgs[$idx + 1])"
+                if ([string]::IsNullOrEmpty($nextId) -or $nextId.StartsWith("-")) {
+                    [Console]::Error.WriteLine("Error: --cron requires a service ID")
+                    exit 1
+                }
+                $cronAction = "cron"
+                $cronServiceId = $nextId
+                $idx += 1
+            } elseif ($tok.StartsWith("--cron=")) {
+                $val = $tok.Substring(7)
+                if ([string]::IsNullOrEmpty($val) -or $val.StartsWith("-")) {
+                    [Console]::Error.WriteLine("Error: --cron requires a service ID")
+                    exit 1
+                }
+                $cronAction = "cron"
+                $cronServiceId = $val
+            } elseif ($tok -ceq "--cron-set") {
+                if (($idx + 3) -ge $CmdArgs.Count) {
+                    [Console]::Error.WriteLine("Error: --cron-set requires ID, SCHEDULE, and COMMAND")
+                    exit 1
+                }
+                $nextId = "$($CmdArgs[$idx + 1])"
+                if ([string]::IsNullOrEmpty($nextId) -or $nextId.StartsWith("-")) {
+                    [Console]::Error.WriteLine("Error: --cron-set requires ID, SCHEDULE, and COMMAND")
+                    exit 1
+                }
+                $cronAction = "cron_set"
+                $cronServiceId = $nextId
+                $cronSchedule = "$($CmdArgs[$idx + 2])"
+                $cronCommand = "$($CmdArgs[$idx + 3])"
+                $idx += 3
+            } elseif ($tok.StartsWith("--cron-set=")) {
+                $val = $tok.Substring(11)
+                if ([string]::IsNullOrEmpty($val) -or $val.StartsWith("-") -or ($idx + 2) -ge $CmdArgs.Count) {
+                    [Console]::Error.WriteLine("Error: --cron-set requires ID, SCHEDULE, and COMMAND")
+                    exit 1
+                }
+                $cronAction = "cron_set"
+                $cronServiceId = $val
+                $cronSchedule = "$($CmdArgs[$idx + 1])"
+                $cronCommand = "$($CmdArgs[$idx + 2])"
+                $idx += 2
+            } elseif ($tok -ceq "--cron-sync") {
+                if (($idx + 1) -ge $CmdArgs.Count) {
+                    [Console]::Error.WriteLine("Error: --cron-sync requires a service ID")
+                    exit 1
+                }
+                $nextId = "$($CmdArgs[$idx + 1])"
+                if ([string]::IsNullOrEmpty($nextId) -or $nextId.StartsWith("-")) {
+                    [Console]::Error.WriteLine("Error: --cron-sync requires a service ID")
+                    exit 1
+                }
+                $cronAction = "cron_sync"
+                $cronServiceId = $nextId
+                $idx += 1
+            } elseif ($tok.StartsWith("--cron-sync=")) {
+                $val = $tok.Substring(12)
+                if ([string]::IsNullOrEmpty($val) -or $val.StartsWith("-")) {
+                    [Console]::Error.WriteLine("Error: --cron-sync requires a service ID")
+                    exit 1
+                }
+                $cronAction = "cron_sync"
+                $cronServiceId = $val
+            } elseif ($tok -ceq "--cron-clear") {
+                if (($idx + 1) -ge $CmdArgs.Count) {
+                    [Console]::Error.WriteLine("Error: --cron-clear requires a service ID")
+                    exit 1
+                }
+                $nextId = "$($CmdArgs[$idx + 1])"
+                if ([string]::IsNullOrEmpty($nextId) -or $nextId.StartsWith("-")) {
+                    [Console]::Error.WriteLine("Error: --cron-clear requires a service ID")
+                    exit 1
+                }
+                $cronAction = "cron_clear"
+                $cronServiceId = $nextId
+                $idx += 1
+            } elseif ($tok.StartsWith("--cron-clear=")) {
+                $val = $tok.Substring(13)
+                if ([string]::IsNullOrEmpty($val) -or $val.StartsWith("-")) {
+                    [Console]::Error.WriteLine("Error: --cron-clear requires a service ID")
+                    exit 1
+                }
+                $cronAction = "cron_clear"
+                $cronServiceId = $val
+            } elseif ($tok -ceq "--max-unattended") {
+                if (($idx + 1) -ge $CmdArgs.Count) {
+                    [Console]::Error.WriteLine("Error: --max-unattended requires an integer between 1 and 100")
+                    exit 1
+                }
+                $idx += 1
+                $muRaw = "$($CmdArgs[$idx])"
+                if ($muRaw -notmatch '^[0-9]+\z' -or [int]$muRaw -lt 1 -or [int]$muRaw -gt 100) {
+                    [Console]::Error.WriteLine("Error: --max-unattended must be an integer between 1 and 100 (got '$muRaw')")
+                    exit 1
+                }
+                $cronMaxUnattended = [int]$muRaw
+            } elseif ($tok.StartsWith("--max-unattended=")) {
+                $muRaw = $tok.Substring(17)
+                if ($muRaw -notmatch '^[0-9]+\z' -or [int]$muRaw -lt 1 -or [int]$muRaw -gt 100) {
+                    [Console]::Error.WriteLine("Error: --max-unattended must be an integer between 1 and 100 (got '$muRaw')")
+                    exit 1
+                }
+                $cronMaxUnattended = [int]$muRaw
+            } elseif ($tok -ceq "--json") {
+                $cronJson = $true
+            }
+        }
+
+        try {
+            $null = Assert-PathId $cronServiceId
+        } catch {
+            [Console]::Error.WriteLine("Error: $_")
+            exit 1
+        }
+
+        if ($cronAction -ceq "cron_set") {
+            if ([string]::IsNullOrEmpty($cronSchedule) -or [string]::IsNullOrEmpty($cronCommand)) {
+                [Console]::Error.WriteLine("Error: --cron-set needs a non-empty schedule and command")
+                exit 1
+            }
+        }
+
+        try {
+            if ($cronAction -ceq "cron") {
+                $result = Invoke-ServiceCronGet -ServiceId $cronServiceId
+            } elseif ($cronAction -ceq "cron_set") {
+                $result = Invoke-ServiceCronSet -ServiceId $cronServiceId -Schedule $cronSchedule -Command $cronCommand -MaxUnattended $cronMaxUnattended
+            } elseif ($cronAction -ceq "cron_sync") {
+                $result = Invoke-ServiceCronSync -ServiceId $cronServiceId -MaxUnattended $cronMaxUnattended
+            } else {
+                $result = Invoke-ServiceCronClear -ServiceId $cronServiceId
+            }
+        } catch {
+            [Console]::Error.WriteLine("Error: $_")
+            exit 1
+        }
+
+        if ($cronJson) {
+            $result | ConvertTo-Json -Depth 10 -Compress
+        } elseif ($cronAction -ceq "cron") {
+            Write-CronState -Result $result -ServiceId $cronServiceId
+        } elseif ($cronAction -ceq "cron_clear") {
+            Write-Host "`e[32mCron cleared for $cronServiceId`e[0m"
+        } else {
+            Write-Host "`e[32mCron updated`e[0m"
+            Write-CronState -Result $result -ServiceId $cronServiceId
         }
         return
     }
@@ -3401,7 +3729,12 @@ Service options:
   --resize ID          Resize service (requires --vcpu or -v)
   --fork ID            Fork service into a new service
   --no-start           Create fork without starting it (with --fork)
-  --json               Output raw JSON (with --fork)
+  --cron ID            Show service cron schedule and entries
+  --cron-set ID "SCHEDULE" "COMMAND"  Replace cron entries
+  --cron-sync ID       Sync cron entries from /etc/crontabs/root
+  --cron-clear ID      Remove all service cron entries
+  --max-unattended N   Max unattended runs 1-100 (--cron-set/--cron-sync)
+  --json               Output raw JSON (with --fork/--cron*)
   --set-unfreeze-on-demand ID true|false  Enable/disable unfreeze-on-demand
   --show-freeze-page ID      Show freeze page when service is frozen
   --no-show-freeze-page ID   Hide freeze page when service is frozen

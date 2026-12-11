@@ -124,6 +124,16 @@
        01  WS-FORK-NO-START    PIC X VALUE "N".
        01  WS-FORK-JSON        PIC X VALUE "N".
        01  WS-FORK-PORTS-SET   PIC X VALUE "N".
+       01  WS-CRON-MODE        PIC X(8).
+       01  WS-CRON-SCHED       PIC X(256).
+       01  WS-CRON-CMD         PIC X(2048).
+       01  WS-MAX-UNATT        PIC X(16).
+       01  WS-MAX-UNATT-SET    PIC X VALUE "N".
+       01  WS-MU-POS           PIC 9(4) VALUE 0.
+       01  WS-MU-LEN           PIC 9(4) VALUE 0.
+       01  WS-MU-CH            PIC X.
+       01  WS-MU-BAD           PIC X VALUE "N".
+       01  WS-MU-NUM           PIC 9(8) VALUE 0.
        01  WS-ARG-EOF          PIC X VALUE "N".
        01  WS-TYPE             PIC X(32).
        01  WS-SHELL            PIC X(32).
@@ -481,6 +491,12 @@
                DISPLAY "       un.cob service [options]" UPON SYSERR
                DISPLAY "         --fork ID [--name NAME] [--ports P] "
                    "[-v N] [-n MODE] [--no-start] [--json]" UPON SYSERR
+               DISPLAY "         --cron ID [--json]" UPON SYSERR
+               DISPLAY "         --cron-set ID SCHEDULE COMMAND "
+                   "[--max-unattended N] [--json]" UPON SYSERR
+               DISPLAY "         --cron-sync ID [--max-unattended N] "
+                   "[--json]" UPON SYSERR
+               DISPLAY "         --cron-clear ID [--json]" UPON SYSERR
                DISPLAY "       un.cob key [--buy-credit | --rotate [--otp CODE]]"
                DISPLAY "         --buy-credit: open portal to buy credit"
                    UPON SYSERR
@@ -1054,6 +1070,11 @@
            MOVE "N" TO WS-FORK-NO-START.
            MOVE "N" TO WS-FORK-JSON.
            MOVE "N" TO WS-FORK-PORTS-SET.
+           MOVE SPACES TO WS-CRON-MODE.
+           MOVE SPACES TO WS-CRON-SCHED.
+           MOVE SPACES TO WS-CRON-CMD.
+           MOVE SPACES TO WS-MAX-UNATT.
+           MOVE "N" TO WS-MAX-UNATT-SET.
            MOVE 0 TO WS-VCPU.
 
       *> Parse service arguments
@@ -1061,18 +1082,33 @@
            ACCEPT WS-ARG2 FROM ARGUMENT-VALUE
                ON EXCEPTION MOVE SPACES TO WS-ARG2
            END-ACCEPT.
-      *> Leading -n/--network, --no-start, or --json may precede action
+      *> Leading -n/--network, --no-start, --json, or --max-unattended
            PERFORM UNTIL WS-ARG2 NOT = "-n"
                AND WS-ARG2 NOT = "--network"
                AND WS-ARG2 NOT = "--no-start"
                AND WS-ARG2 NOT = "--json"
+               AND WS-ARG2 NOT = "--max-unattended"
                IF WS-ARG2 = "-n" OR WS-ARG2 = "--network"
                    PERFORM PARSE-NETWORK-FLAG
                ELSE IF WS-ARG2 = "--no-start"
                    MOVE "Y" TO WS-FORK-NO-START
                ELSE IF WS-ARG2 = "--json"
                    MOVE "Y" TO WS-FORK-JSON
-               END-IF END-IF END-IF
+               ELSE IF WS-ARG2 = "--max-unattended"
+                   MOVE "N" TO WS-ARG-EOF
+                   MOVE SPACES TO WS-MAX-UNATT
+                   ACCEPT WS-MAX-UNATT FROM ARGUMENT-VALUE
+                       ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+                   END-ACCEPT
+                   IF WS-ARG-EOF = "Y" OR WS-MAX-UNATT = SPACES
+                       DISPLAY "Error: --max-unattended requires an "
+                           "integer 1-100" UPON SYSERR
+                       MOVE 2 TO RETURN-CODE
+                       STOP RUN
+                   END-IF
+                   PERFORM VALIDATE-MAX-UNATTENDED
+                   MOVE "Y" TO WS-MAX-UNATT-SET
+               END-IF END-IF END-IF END-IF
                MOVE SPACES TO WS-ARG2
                ACCEPT WS-ARG2 FROM ARGUMENT-VALUE
                    ON EXCEPTION MOVE SPACES TO WS-ARG2
@@ -1080,6 +1116,12 @@
            END-PERFORM.
 
            IF WS-ARG2 = "--fork"
+               IF WS-MAX-UNATT-SET = "Y"
+                   DISPLAY "Error: --max-unattended applies only to "
+                       "--cron-set or --cron-sync" UPON SYSERR
+                   MOVE 2 TO RETURN-CODE
+                   STOP RUN
+               END-IF
                MOVE SPACES TO WS-ID
                MOVE "N" TO WS-ARG-EOF
                ACCEPT WS-ID FROM ARGUMENT-VALUE
@@ -1100,9 +1142,142 @@
                EXIT PARAGRAPH
            END-IF.
 
+           IF WS-ARG2 = "--cron" OR WS-ARG2 = "--cron-set"
+               OR WS-ARG2 = "--cron-sync" OR WS-ARG2 = "--cron-clear"
+               IF WS-FORK-NO-START = "Y"
+                   DISPLAY "Error: --no-start applies to --fork"
+                       UPON SYSERR
+                   MOVE 2 TO RETURN-CODE
+                   STOP RUN
+               END-IF
+               IF WS-ARG2 = "--cron"
+                   MOVE SPACES TO WS-ID
+                   MOVE "N" TO WS-ARG-EOF
+                   ACCEPT WS-ID FROM ARGUMENT-VALUE
+                       ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+                   END-ACCEPT
+                   IF WS-ARG-EOF = "Y" OR WS-ID = SPACES
+                       OR WS-ID(1:1) = "-"
+                       DISPLAY "Error: --cron requires a service ID"
+                           UPON SYSERR
+                       MOVE 2 TO RETURN-CODE
+                       STOP RUN
+                   END-IF
+                   MOVE "get" TO WS-CRON-MODE
+               ELSE IF WS-ARG2 = "--cron-set"
+                   MOVE SPACES TO WS-ID
+                   MOVE SPACES TO WS-CRON-SCHED
+                   MOVE SPACES TO WS-CRON-CMD
+                   MOVE "N" TO WS-ARG-EOF
+                   ACCEPT WS-ID FROM ARGUMENT-VALUE
+                       ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+                   END-ACCEPT
+                   IF WS-ARG-EOF = "Y" OR WS-ID = SPACES
+                       OR WS-ID(1:1) = "-"
+                       DISPLAY "Error: --cron-set requires "
+                           "<service_id> <schedule> <command>"
+                           UPON SYSERR
+                       MOVE 2 TO RETURN-CODE
+                       STOP RUN
+                   END-IF
+                   MOVE "N" TO WS-ARG-EOF
+                   ACCEPT WS-CRON-SCHED FROM ARGUMENT-VALUE
+                       ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+                   END-ACCEPT
+                   IF WS-ARG-EOF = "Y"
+                       DISPLAY "Error: --cron-set requires "
+                           "<service_id> <schedule> <command>"
+                           UPON SYSERR
+                       MOVE 2 TO RETURN-CODE
+                       STOP RUN
+                   END-IF
+                   MOVE "N" TO WS-ARG-EOF
+                   ACCEPT WS-CRON-CMD FROM ARGUMENT-VALUE
+                       ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+                   END-ACCEPT
+                   IF WS-ARG-EOF = "Y"
+                       DISPLAY "Error: --cron-set requires "
+                           "<service_id> <schedule> <command>"
+                           UPON SYSERR
+                       MOVE 2 TO RETURN-CODE
+                       STOP RUN
+                   END-IF
+                   IF FUNCTION TRIM(WS-CRON-SCHED) = SPACES
+                       DISPLAY "Error: --cron-set schedule must not "
+                           "be empty" UPON SYSERR
+                       MOVE 2 TO RETURN-CODE
+                       STOP RUN
+                   END-IF
+                   IF FUNCTION TRIM(WS-CRON-CMD) = SPACES
+                       DISPLAY "Error: --cron-set command must not "
+                           "be empty" UPON SYSERR
+                       MOVE 2 TO RETURN-CODE
+                       STOP RUN
+                   END-IF
+                   MOVE "set" TO WS-CRON-MODE
+               ELSE IF WS-ARG2 = "--cron-sync"
+                   MOVE SPACES TO WS-ID
+                   MOVE "N" TO WS-ARG-EOF
+                   ACCEPT WS-ID FROM ARGUMENT-VALUE
+                       ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+                   END-ACCEPT
+                   IF WS-ARG-EOF = "Y" OR WS-ID = SPACES
+                       OR WS-ID(1:1) = "-"
+                       DISPLAY "Error: --cron-sync requires a "
+                           "service ID" UPON SYSERR
+                       MOVE 2 TO RETURN-CODE
+                       STOP RUN
+                   END-IF
+                   MOVE "sync" TO WS-CRON-MODE
+               ELSE
+                   MOVE SPACES TO WS-ID
+                   MOVE "N" TO WS-ARG-EOF
+                   ACCEPT WS-ID FROM ARGUMENT-VALUE
+                       ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+                   END-ACCEPT
+                   IF WS-ARG-EOF = "Y" OR WS-ID = SPACES
+                       OR WS-ID(1:1) = "-"
+                       DISPLAY "Error: --cron-clear requires a "
+                           "service ID" UPON SYSERR
+                       MOVE 2 TO RETURN-CODE
+                       STOP RUN
+                   END-IF
+                   MOVE "clear" TO WS-CRON-MODE
+               END-IF END-IF END-IF
+               PERFORM PARSE-SERVICE-CRON-ARGS
+               IF WS-MAX-UNATT-SET = "Y"
+                   AND WS-CRON-MODE NOT = "set"
+                   AND WS-CRON-MODE NOT = "sync"
+                   DISPLAY "Error: --max-unattended applies only to "
+                       "--cron-set or --cron-sync" UPON SYSERR
+                   MOVE 2 TO RETURN-CODE
+                   STOP RUN
+               END-IF
+               MOVE WS-ID TO WS-PID-VAL
+               PERFORM VALIDATE-PATH-ID
+               PERFORM GET-CREDENTIALS
+               IF WS-CRON-MODE = "get"
+                   PERFORM SERVICE-CRON-GET
+               ELSE IF WS-CRON-MODE = "set"
+                   PERFORM SERVICE-CRON-SET
+               ELSE IF WS-CRON-MODE = "sync"
+                   PERFORM SERVICE-CRON-SYNC
+               ELSE
+                   PERFORM SERVICE-CRON-CLEAR
+               END-IF END-IF END-IF
+               EXIT PARAGRAPH
+           END-IF.
+
            IF WS-FORK-NO-START = "Y"
                DISPLAY "Error: --no-start applies to --fork"
                    UPON SYSERR
+               MOVE 2 TO RETURN-CODE
+               STOP RUN
+           END-IF.
+
+           IF WS-MAX-UNATT-SET = "Y"
+               DISPLAY "Error: --max-unattended applies only to "
+                   "--cron-set or --cron-sync" UPON SYSERR
                MOVE 2 TO RETURN-CODE
                STOP RUN
            END-IF.
@@ -1140,6 +1315,12 @@
                IF WS-ARG3 = "--no-start"
                    DISPLAY "Error: --no-start applies to --fork"
                        UPON SYSERR
+                   MOVE 2 TO RETURN-CODE
+                   STOP RUN
+               END-IF
+               IF WS-ARG3 = "--max-unattended"
+                   DISPLAY "Error: --max-unattended applies only to "
+                       "--cron-set or --cron-sync" UPON SYSERR
                    MOVE 2 TO RETURN-CODE
                    STOP RUN
                END-IF
@@ -1312,6 +1493,9 @@
                DISPLAY "Error: Use --list, --info, --logs, --tail, "
                    "--freeze, --unfreeze, --destroy, --lock, --unlock, "
                    "--snapshot, --fork ID [--no-start] [--json], "
+                   "--cron ID, --cron-set ID SCHED CMD, "
+                   "--cron-sync ID, --cron-clear ID, "
+                   "--max-unattended N, "
                    "--redeploy, --execute, "
                    "--dump-bootstrap, --resize, "
                    "--add-domain, --remove-domain, --set-domains, "
@@ -2211,8 +2395,21 @@
                    MOVE "Y" TO WS-FORK-NO-START
                ELSE IF WS-ARG3 = "--json"
                    MOVE "Y" TO WS-FORK-JSON
+               ELSE IF WS-ARG3 = "--max-unattended"
+                   DISPLAY "Error: --max-unattended applies only to "
+                       "--cron-set or --cron-sync" UPON SYSERR
+                   MOVE 2 TO RETURN-CODE
+                   STOP RUN
+               ELSE IF WS-ARG3 = "--cron" OR WS-ARG3 = "--cron-set"
+                   OR WS-ARG3 = "--cron-sync" OR WS-ARG3 = "--cron-clear"
+                   DISPLAY "Error: only one of --fork, --cron, "
+                       "--cron-set, --cron-sync, --cron-clear may "
+                       "be specified" UPON SYSERR
+                   MOVE 2 TO RETURN-CODE
+                   STOP RUN
                END-IF END-IF END-IF END-IF END-IF END-IF END-IF END-IF
-               END-IF END-IF END-IF END-IF END-IF END-IF END-IF
+               END-IF END-IF END-IF END-IF END-IF END-IF END-IF END-IF
+               END-IF
       *> One END-IF per ELSE IF above, so this ACCEPT runs every pass.
       *> Past our last argument ACCEPT leaves WS-ARG3 unchanged: clear it
       *> so our loop ends instead of re-reading our last flag forever
@@ -2978,7 +3175,20 @@
                    MOVE "Y" TO WS-FORK-NO-START
                ELSE IF WS-ARG3 = "--json"
                    MOVE "Y" TO WS-FORK-JSON
-               END-IF END-IF END-IF END-IF END-IF END-IF
+               ELSE IF WS-ARG3 = "--max-unattended"
+                   DISPLAY "Error: --max-unattended applies only to "
+                       "--cron-set or --cron-sync" UPON SYSERR
+                   MOVE 2 TO RETURN-CODE
+                   STOP RUN
+               ELSE IF WS-ARG3 = "--fork" OR WS-ARG3 = "--cron"
+                   OR WS-ARG3 = "--cron-set" OR WS-ARG3 = "--cron-sync"
+                   OR WS-ARG3 = "--cron-clear"
+                   DISPLAY "Error: only one of --fork, --cron, "
+                       "--cron-set, --cron-sync, --cron-clear may "
+                       "be specified" UPON SYSERR
+                   MOVE 2 TO RETURN-CODE
+                   STOP RUN
+               END-IF END-IF END-IF END-IF END-IF END-IF END-IF END-IF
                MOVE "N" TO WS-ARG-EOF
                MOVE SPACES TO WS-ARG3
                ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
@@ -3053,6 +3263,192 @@
                "(if ($s.fork_ms // .fork_ms) != null then "
                """Fork time: \($s.fork_ms // .fork_ms) ms"" else empty end)"
                "] | .[]'; fi"
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+           PERFORM RUN-SYSTEM-CMD.
+
+       VALIDATE-MAX-UNATTENDED.
+           MOVE "N" TO WS-MU-BAD.
+           MOVE FUNCTION LENGTH(FUNCTION TRIM(WS-MAX-UNATT))
+               TO WS-MU-LEN.
+           IF WS-MU-LEN < 1 OR WS-MU-LEN > 3
+               MOVE "Y" TO WS-MU-BAD
+           ELSE
+               PERFORM VARYING WS-MU-POS FROM 1 BY 1
+                   UNTIL WS-MU-POS > WS-MU-LEN OR WS-MU-BAD = "Y"
+                   MOVE FUNCTION TRIM(WS-MAX-UNATT)(WS-MU-POS:1)
+                       TO WS-MU-CH
+                   IF WS-MU-CH < "0" OR WS-MU-CH > "9"
+                       MOVE "Y" TO WS-MU-BAD
+                   END-IF
+               END-PERFORM
+           END-IF.
+           IF WS-MU-BAD = "N"
+               MOVE FUNCTION NUMVAL(FUNCTION TRIM(WS-MAX-UNATT))
+                   TO WS-MU-NUM
+               IF WS-MU-NUM < 1 OR WS-MU-NUM > 100
+                   MOVE "Y" TO WS-MU-BAD
+               END-IF
+           END-IF.
+           IF WS-MU-BAD = "Y"
+               DISPLAY "Error: --max-unattended requires an integer "
+                   "1-100, got: " FUNCTION TRIM(WS-MAX-UNATT)
+                   UPON SYSERR
+               MOVE 2 TO RETURN-CODE
+               STOP RUN
+           END-IF.
+
+       PARSE-SERVICE-CRON-ARGS.
+           MOVE "N" TO WS-ARG-EOF.
+           MOVE SPACES TO WS-ARG3.
+           ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
+               ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+           END-ACCEPT.
+           PERFORM UNTIL WS-ARG-EOF = "Y"
+               IF WS-ARG3 = "--json"
+                   MOVE "Y" TO WS-FORK-JSON
+               ELSE IF WS-ARG3 = "--max-unattended"
+                   MOVE "N" TO WS-ARG-EOF
+                   MOVE SPACES TO WS-MAX-UNATT
+                   ACCEPT WS-MAX-UNATT FROM ARGUMENT-VALUE
+                       ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+                   END-ACCEPT
+                   IF WS-ARG-EOF = "Y" OR WS-MAX-UNATT = SPACES
+                       DISPLAY "Error: --max-unattended requires an "
+                           "integer 1-100" UPON SYSERR
+                       MOVE 2 TO RETURN-CODE
+                       STOP RUN
+                   END-IF
+                   PERFORM VALIDATE-MAX-UNATTENDED
+                   MOVE "Y" TO WS-MAX-UNATT-SET
+               ELSE IF WS-ARG3 = "--no-start"
+                   DISPLAY "Error: --no-start applies to --fork"
+                       UPON SYSERR
+                   MOVE 2 TO RETURN-CODE
+                   STOP RUN
+               ELSE IF WS-ARG3 = "--fork" OR WS-ARG3 = "--cron"
+                   OR WS-ARG3 = "--cron-set" OR WS-ARG3 = "--cron-sync"
+                   OR WS-ARG3 = "--cron-clear"
+                   DISPLAY "Error: only one of --fork, --cron, "
+                       "--cron-set, --cron-sync, --cron-clear may "
+                       "be specified" UPON SYSERR
+                   MOVE 2 TO RETURN-CODE
+                   STOP RUN
+               END-IF END-IF END-IF END-IF
+               MOVE "N" TO WS-ARG-EOF
+               MOVE SPACES TO WS-ARG3
+               ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE "Y" TO WS-ARG-EOF
+               END-ACCEPT
+           END-PERFORM.
+
+       SERVICE-CRON-GET.
+           DISPLAY "UN_FORK_JSON" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-FORK-JSON UPON ENVIRONMENT-VALUE.
+           MOVE SPACES TO WS-CURL-CMD.
+           STRING "ID=$(printf %s ""$UN_ID"" | sed 's/ *$//'); "
+               "TS=$(date +%s); "
+               "SIG=$(printf %s ""$TS:GET:/services/$ID/cron:"" "
+               "| sh -c ""$UNSB_HMAC""); "
+               "RESP=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X GET "
+               """$UN_API/services/$ID/cron"") || exit 1; "
+               "if [ ""$UN_FORK_JSON"" = ""Y"" ]; then "
+               "printf '%s\n' ""$RESP""; "
+               "else printf %s ""$RESP"" | jq -r "
+               "'if (.entries // [] | length) == 0 then "
+               """No cron entries configured"" "
+               "else (.entries[] | ""  \(.schedule)  \(.command)"") "
+               "end' 2>/dev/null || printf '%s\n' ""$RESP""; fi"
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+           PERFORM RUN-SYSTEM-CMD.
+
+       SERVICE-CRON-SET.
+           DISPLAY "UN_CRON_SCHED" UPON ENVIRONMENT-NAME.
+           DISPLAY FUNCTION TRIM(WS-CRON-SCHED)
+               UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_CRON_CMD" UPON ENVIRONMENT-NAME.
+           DISPLAY FUNCTION TRIM(WS-CRON-CMD) UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_MAX_UNATT" UPON ENVIRONMENT-NAME.
+           IF WS-MAX-UNATT-SET = "Y"
+               DISPLAY FUNCTION TRIM(WS-MAX-UNATT)
+                   UPON ENVIRONMENT-VALUE
+           ELSE
+               DISPLAY "" UPON ENVIRONMENT-VALUE
+           END-IF.
+           DISPLAY "UN_FORK_JSON" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-FORK-JSON UPON ENVIRONMENT-VALUE.
+           MOVE SPACES TO WS-CURL-CMD.
+           STRING "ID=$(printf %s ""$UN_ID"" | sed 's/ *$//'); "
+               "BODY=$(jq -cn --arg s ""$UN_CRON_SCHED"" "
+               "--arg c ""$UN_CRON_CMD"" "
+               "'{""entries"":[{""schedule"":$s,""command"":$c}]}'); "
+               "if [ -n ""$UN_MAX_UNATT"" ]; then "
+               "BODY=$(printf %s ""$BODY"" | jq -c "
+               "--argjson m ""$UN_MAX_UNATT"" "
+               "'. + {""max_unattended"":$m}'); fi; "
+               "TS=$(date +%s); "
+               "SIG=$(printf %s ""$TS:PUT:/services/$ID/cron:$BODY"" "
+               "| sh -c ""$UNSB_HMAC""); "
+               "RESP=$(printf %s ""$BODY"" | UNSB_TS=""$TS"" "
+               "UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" _ -X PUT "
+               """$UN_API/services/$ID/cron"" "
+               "-H 'Content-Type: application/json' --data-binary @-) "
+               "|| exit 1; "
+               "if [ ""$UN_FORK_JSON"" = ""Y"" ]; then "
+               "printf '%s\n' ""$RESP""; "
+               "else printf 'Cron schedule updated: %s\n' ""$ID""; fi"
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+           PERFORM RUN-SYSTEM-CMD.
+
+       SERVICE-CRON-SYNC.
+           DISPLAY "UN_MAX_UNATT" UPON ENVIRONMENT-NAME.
+           IF WS-MAX-UNATT-SET = "Y"
+               DISPLAY FUNCTION TRIM(WS-MAX-UNATT)
+                   UPON ENVIRONMENT-VALUE
+           ELSE
+               DISPLAY "" UPON ENVIRONMENT-VALUE
+           END-IF.
+           DISPLAY "UN_FORK_JSON" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-FORK-JSON UPON ENVIRONMENT-VALUE.
+           MOVE SPACES TO WS-CURL-CMD.
+           STRING "ID=$(printf %s ""$UN_ID"" | sed 's/ *$//'); "
+               "BODY='{""sync_crontab"":true}'; "
+               "if [ -n ""$UN_MAX_UNATT"" ]; then "
+               "BODY=$(printf %s ""$BODY"" | jq -c "
+               "--argjson m ""$UN_MAX_UNATT"" "
+               "'. + {""max_unattended"":$m}'); fi; "
+               "TS=$(date +%s); "
+               "SIG=$(printf %s ""$TS:PUT:/services/$ID/cron:$BODY"" "
+               "| sh -c ""$UNSB_HMAC""); "
+               "RESP=$(printf %s ""$BODY"" | UNSB_TS=""$TS"" "
+               "UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" _ -X PUT "
+               """$UN_API/services/$ID/cron"" "
+               "-H 'Content-Type: application/json' --data-binary @-) "
+               "|| exit 1; "
+               "if [ ""$UN_FORK_JSON"" = ""Y"" ]; then "
+               "printf '%s\n' ""$RESP""; "
+               "else printf 'Crontab synced: %s\n' ""$ID""; fi"
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+           PERFORM RUN-SYSTEM-CMD.
+
+       SERVICE-CRON-CLEAR.
+           DISPLAY "UN_FORK_JSON" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-FORK-JSON UPON ENVIRONMENT-VALUE.
+           MOVE SPACES TO WS-CURL-CMD.
+           STRING "ID=$(printf %s ""$UN_ID"" | sed 's/ *$//'); "
+               "TS=$(date +%s); "
+               "SIG=$(printf %s ""$TS:DELETE:/services/$ID/cron:"" "
+               "| sh -c ""$UNSB_HMAC""); "
+               "RESP=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X DELETE "
+               """$UN_API/services/$ID/cron"") || exit 1; "
+               "if [ ""$UN_FORK_JSON"" = ""Y"" ]; then "
+               "printf '%s\n' ""$RESP""; "
+               "else printf 'Cron schedule cleared: %s\n' ""$ID""; fi"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
            PERFORM RUN-SYSTEM-CMD.

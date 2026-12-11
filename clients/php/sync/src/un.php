@@ -1779,7 +1779,7 @@ class Unsandbox {
      * @return array Updated cron state
      * @throws \InvalidArgumentException Missing schedule or command
      */
-    public function serviceCronSet(string $serviceId, $schedule, ?string $command = null, ?int $maxUnattended = null, ?string $publicKey = null, ?string $secretKey = null): array {
+    public function serviceCronSet(string $serviceId, $schedule, ?string $command = null, $maxUnattended = null, ?string $publicKey = null, ?string $secretKey = null): array {
         $sid = self::validatePathSegment($serviceId, 'serviceId');
         $body = self::buildCronSetBody($schedule, $command, $maxUnattended);
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
@@ -1792,7 +1792,7 @@ class Unsandbox {
      *
      * @return array Updated cron state
      */
-    public function serviceCronSync(string $serviceId, ?int $maxUnattended = null, ?string $publicKey = null, ?string $secretKey = null): array {
+    public function serviceCronSync(string $serviceId, $maxUnattended = null, ?string $publicKey = null, ?string $secretKey = null): array {
         $sid = self::validatePathSegment($serviceId, 'serviceId');
         $body = self::withMaxUnattended(['sync_crontab' => true], $maxUnattended);
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
@@ -1882,7 +1882,7 @@ class Unsandbox {
     /**
      * Body for PUT /services/{id}/cron (single entry or list of entries).
      */
-    public static function buildCronSetBody($schedule, ?string $command = null, ?int $maxUnattended = null): array {
+    public static function buildCronSetBody($schedule, ?string $command = null, $maxUnattended = null): array {
         $entries = [];
         if (is_array($schedule)) {
             foreach ($schedule as $e) {
@@ -1906,10 +1906,13 @@ class Unsandbox {
     }
 
     /**
-     * Add "max_unattended" to a cron body when given (>= 0).
+     * Add "max_unattended" to a cron body when given (integer 1..100).
      */
-    private static function withMaxUnattended(array $body, ?int $maxUnattended): array {
-        if ($maxUnattended !== null && $maxUnattended >= 0) {
+    private static function withMaxUnattended(array $body, $maxUnattended): array {
+        if ($maxUnattended !== null) {
+            if (!is_int($maxUnattended) || $maxUnattended < 1 || $maxUnattended > 100) {
+                throw new \InvalidArgumentException('max_unattended must be an integer between 1 and 100');
+            }
             $body['max_unattended'] = $maxUnattended;
         }
         return $body;
@@ -3905,6 +3908,19 @@ HELP;
         // Parse service-specific options
         $serviceOpts = $this->cliParseServiceOptions($args);
 
+        $forkCronCount = ($serviceOpts['fork'] !== null ? 1 : 0)
+            + ($serviceOpts['cron'] !== null ? 1 : 0)
+            + ($serviceOpts['cron_set'] !== null ? 1 : 0)
+            + ($serviceOpts['cron_sync'] !== null ? 1 : 0)
+            + ($serviceOpts['cron_clear'] !== null ? 1 : 0);
+        if ($forkCronCount > 1) {
+            $this->cliError('use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear');
+            exit(2);
+        }
+        if ($serviceOpts['max_unattended'] !== null && $serviceOpts['cron_set'] === null && $serviceOpts['cron_sync'] === null) {
+            $this->cliError('--max-unattended applies to --cron-set or --cron-sync');
+            exit(2);
+        }
         if ($serviceOpts['no_start'] && $serviceOpts['fork'] === null) {
             $this->cliError('--no-start applies to --fork');
             exit(2);
@@ -3947,6 +3963,79 @@ HELP;
                 echo json_encode($result, JSON_UNESCAPED_SLASHES) . "\n";
             } else {
                 $this->cliPrintServiceInfo($result);
+            }
+            return;
+        }
+
+        if ($serviceOpts['cron'] !== null) {
+            try {
+                self::validatePathSegment($serviceOpts['cron'], 'serviceId');
+            } catch (\InvalidArgumentException $e) {
+                $this->cliError($e->getMessage());
+                exit(2);
+            }
+            $result = $this->serviceCronGet($serviceOpts['cron']);
+            if ($serviceOpts['json']) {
+                echo json_encode($result, JSON_UNESCAPED_SLASHES) . "\n";
+            } else {
+                $this->cliPrintCronState($result, $serviceOpts['cron']);
+            }
+            return;
+        }
+
+        if ($serviceOpts['cron_set'] !== null) {
+            if ($serviceOpts['cron_schedule'] === null || $serviceOpts['cron_schedule'] === ''
+                || $serviceOpts['cron_command'] === null || $serviceOpts['cron_command'] === '') {
+                $this->cliError('--cron-set needs a non-empty schedule and command');
+                exit(2);
+            }
+            try {
+                self::validatePathSegment($serviceOpts['cron_set'], 'serviceId');
+                self::buildCronSetBody($serviceOpts['cron_schedule'], $serviceOpts['cron_command'], $serviceOpts['max_unattended']);
+            } catch (\InvalidArgumentException $e) {
+                $this->cliError($e->getMessage());
+                exit(2);
+            }
+            $result = $this->serviceCronSet($serviceOpts['cron_set'], $serviceOpts['cron_schedule'], $serviceOpts['cron_command'], $serviceOpts['max_unattended']);
+            if ($serviceOpts['json']) {
+                echo json_encode($result, JSON_UNESCAPED_SLASHES) . "\n";
+            } else {
+                echo "Cron updated\n";
+                $this->cliPrintCronState($result, $serviceOpts['cron_set']);
+            }
+            return;
+        }
+
+        if ($serviceOpts['cron_sync'] !== null) {
+            try {
+                self::validatePathSegment($serviceOpts['cron_sync'], 'serviceId');
+                self::withMaxUnattended(['sync_crontab' => true], $serviceOpts['max_unattended']);
+            } catch (\InvalidArgumentException $e) {
+                $this->cliError($e->getMessage());
+                exit(2);
+            }
+            $result = $this->serviceCronSync($serviceOpts['cron_sync'], $serviceOpts['max_unattended']);
+            if ($serviceOpts['json']) {
+                echo json_encode($result, JSON_UNESCAPED_SLASHES) . "\n";
+            } else {
+                echo "Cron updated\n";
+                $this->cliPrintCronState($result, $serviceOpts['cron_sync']);
+            }
+            return;
+        }
+
+        if ($serviceOpts['cron_clear'] !== null) {
+            try {
+                self::validatePathSegment($serviceOpts['cron_clear'], 'serviceId');
+            } catch (\InvalidArgumentException $e) {
+                $this->cliError($e->getMessage());
+                exit(2);
+            }
+            $result = $this->serviceCronClear($serviceOpts['cron_clear']);
+            if ($serviceOpts['json']) {
+                echo json_encode($result, JSON_UNESCAPED_SLASHES) . "\n";
+            } else {
+                echo "Cron cleared for " . $serviceOpts['cron_clear'] . "\n";
             }
             return;
         }
@@ -4325,6 +4414,13 @@ HELP;
             'list' => false,
             'fork' => null,
             'no_start' => false,
+            'cron' => null,
+            'cron_set' => null,
+            'cron_schedule' => null,
+            'cron_command' => null,
+            'cron_sync' => null,
+            'cron_clear' => null,
+            'max_unattended' => null,
             'json' => false,
             'name' => null,
             'ports' => null,
@@ -4395,6 +4491,80 @@ HELP;
                 $opts['fork'] = $val;
             } elseif ($arg === '--no-start') {
                 $opts['no_start'] = true;
+            } elseif ($arg === '--cron') {
+                if ($i + 1 >= count($args) || $args[$i + 1] === '' || $args[$i + 1][0] === '-') {
+                    $this->cliError('--cron requires a service ID');
+                    exit(2);
+                }
+                $i++;
+                $opts['cron'] = $args[$i];
+            } elseif (strpos($arg, '--cron=') === 0) {
+                $val = substr($arg, strlen('--cron='));
+                if ($val === '') {
+                    $this->cliError('--cron requires a service ID');
+                    exit(2);
+                }
+                $opts['cron'] = $val;
+            } elseif ($arg === '--cron-set') {
+                if ($i + 3 >= count($args) || $args[$i + 1] === '' || $args[$i + 1][0] === '-') {
+                    $this->cliError('--cron-set requires ID, SCHEDULE, and COMMAND');
+                    exit(2);
+                }
+                $opts['cron_set'] = $args[++$i];
+                $opts['cron_schedule'] = $args[++$i];
+                $opts['cron_command'] = $args[++$i];
+            } elseif (strpos($arg, '--cron-set=') === 0) {
+                $val = substr($arg, strlen('--cron-set='));
+                if ($val === '' || $i + 2 >= count($args)) {
+                    $this->cliError('--cron-set requires ID, SCHEDULE, and COMMAND');
+                    exit(2);
+                }
+                $opts['cron_set'] = $val;
+                $opts['cron_schedule'] = $args[++$i];
+                $opts['cron_command'] = $args[++$i];
+            } elseif ($arg === '--cron-sync') {
+                if ($i + 1 >= count($args) || $args[$i + 1] === '' || $args[$i + 1][0] === '-') {
+                    $this->cliError('--cron-sync requires a service ID');
+                    exit(2);
+                }
+                $i++;
+                $opts['cron_sync'] = $args[$i];
+            } elseif (strpos($arg, '--cron-sync=') === 0) {
+                $val = substr($arg, strlen('--cron-sync='));
+                if ($val === '') {
+                    $this->cliError('--cron-sync requires a service ID');
+                    exit(2);
+                }
+                $opts['cron_sync'] = $val;
+            } elseif ($arg === '--cron-clear') {
+                if ($i + 1 >= count($args) || $args[$i + 1] === '' || $args[$i + 1][0] === '-') {
+                    $this->cliError('--cron-clear requires a service ID');
+                    exit(2);
+                }
+                $i++;
+                $opts['cron_clear'] = $args[$i];
+            } elseif (strpos($arg, '--cron-clear=') === 0) {
+                $val = substr($arg, strlen('--cron-clear='));
+                if ($val === '') {
+                    $this->cliError('--cron-clear requires a service ID');
+                    exit(2);
+                }
+                $opts['cron_clear'] = $val;
+            } elseif ($arg === '--max-unattended' || strpos($arg, '--max-unattended=') === 0) {
+                if ($arg === '--max-unattended') {
+                    if ($i + 1 >= count($args)) {
+                        $this->cliError('--max-unattended requires an integer between 1 and 100');
+                        exit(2);
+                    }
+                    $val = $args[++$i];
+                } else {
+                    $val = substr($arg, strlen('--max-unattended='));
+                }
+                if (!preg_match('/^\d+$/', $val) || (int)$val < 1 || (int)$val > 100) {
+                    $this->cliError("--max-unattended must be an integer between 1 and 100 (got '{$val}')");
+                    exit(2);
+                }
+                $opts['max_unattended'] = (int)$val;
             } elseif ($arg === '--json') {
                 $opts['json'] = true;
             } elseif ($arg === '--domains') {
@@ -5482,6 +5652,46 @@ HELP;
     }
 
     /**
+     * Print service cron state.
+     *
+     * @param array $result Cron API response
+     * @param string $serviceId Service ID
+     */
+    private function cliPrintCronState(array $result, string $serviceId): void {
+        $c = (isset($result['cron']) && is_array($result['cron'])) ? $result['cron'] : $result;
+        echo "Cron for {$serviceId}\n";
+        if (array_key_exists('paused', $c)) {
+            $paused = !empty($c['paused']);
+            $why = $c['pause_reason'] ?? $c['paused_reason'] ?? '';
+            if ($paused && is_string($why) && $why !== '') {
+                echo "  Paused: yes ({$why})\n";
+            } else {
+                echo "  Paused: " . ($paused ? 'yes' : 'no') . "\n";
+            }
+        }
+        if (array_key_exists('unattended_runs', $c) || array_key_exists('max_unattended', $c)) {
+            $runs = $c['unattended_runs'] ?? 0;
+            $max = $c['max_unattended'] ?? 'N/A';
+            echo "  Unattended runs: {$runs}/{$max}\n";
+        }
+        $next = $c['next_run_at'] ?? $c['next_run'] ?? 'N/A';
+        echo "  Next run: " . ($next !== null && $next !== '' ? $next : 'N/A') . "\n";
+        $entries = $c['entries'] ?? [];
+        if (is_array($entries) && count($entries) > 0) {
+            echo "  Entries:\n";
+            foreach ($entries as $e) {
+                if (!is_array($e)) continue;
+                $sched = $e['schedule'] ?? '?';
+                $cmd = $e['command'] ?? '';
+                $enext = $e['next_run_at'] ?? null;
+                printf("    %-16s %s%s\n", $sched, $cmd, ($enext ? "   (next {$enext})" : ''));
+            }
+        } else {
+            echo "  Entries: none\n";
+        }
+    }
+
+    /**
      * Print snapshot information.
      *
      * @param array $snapshot Snapshot data
@@ -5604,7 +5814,13 @@ SERVICE OPTIONS:
     --resize ID             Resize service (with --vcpu)
     --fork ID               Fork service into a new service
     --no-start              Create fork without starting it (with --fork)
-    --json                  Output raw JSON (with --fork)
+    --cron ID               Show cron schedule and entries
+    --cron-set ID "SCHEDULE" "COMMAND"
+                            Replace cron entries with one schedule + command
+    --cron-sync ID          Sync cron entries from /etc/crontabs/root
+    --cron-clear ID         Remove all cron entries
+    --max-unattended N      Max unattended runs 1-100 (--cron-set/--cron-sync)
+    --json                  Output raw JSON (with --fork/--cron*)
     --redeploy ID           Re-run bootstrap (supports -f/-F for input files)
     --execute ID 'cmd'      Execute command in service
     --dump-bootstrap ID [FILE]

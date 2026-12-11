@@ -577,6 +577,13 @@ let cli_fork_id : string option ref = ref None
 let cli_fork_no_start : bool ref = ref false
 let cli_fork_json : bool ref = ref false
 
+(** `service --cron*` CLI state *)
+let cli_cron_mode : string option ref = ref None
+let cli_cron_id : string option ref = ref None
+let cli_cron_schedule : string option ref = ref None
+let cli_cron_command : string option ref = ref None
+let cli_max_unattended : int option ref = ref None
+
 (** `session|service --snapshot ID [--snapshot-name N] [--hot]`: live
     snapshot creation; --hot sends "hot": true (no freeze while snapshotting) *)
 let cli_snapshot_id : string option ref = ref None
@@ -1068,6 +1075,16 @@ let api_delete ?public_key ?secret_key endpoint =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "DELETE" endpoint "" in
   let (status, output) = curl_request ~config:auth_headers (Printf.sprintf " -X DELETE %s" (Filename.quote (api_base ^ endpoint))) in
+  check_clock_drift output;
+  check_http_status status output;
+  output
+
+(** Make authenticated PUT JSON request to API *)
+let api_put_json ?public_key ?secret_key endpoint json =
+  let (pk, sk) = get_credentials ?public_key ?secret_key () in
+  let auth_headers = build_auth_headers pk sk "PUT" endpoint json in
+  let (status, output) = curl_request ~config:auth_headers ~data:json
+    (Printf.sprintf " -X PUT %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ endpoint))) in
   check_clock_drift output;
   check_http_status status output;
   output
@@ -1760,6 +1777,47 @@ let service_fork ?public_key ?secret_key service_id ?name ?ports ?vcpu ?network 
   let json = "{" ^ String.concat "," (List.rev !parts) ^ "}" in
   api_post ?public_key ?secret_key (Printf.sprintf "/services/%s/fork" sid) json
 
+(** Validate max_unattended value (1..100) *)
+let validate_max_unattended n =
+  if n < 1 || n > 100 then
+    invalid_arg (Printf.sprintf "Invalid max_unattended: %d (expected integer 1-100)" n);
+  n
+
+(** Get service cron configuration (GET /services/:id/cron) *)
+let service_cron_get ?public_key ?secret_key service_id =
+  let sid = validate_resource_id service_id in
+  api_get ?public_key ?secret_key (Printf.sprintf "/services/%s/cron" sid)
+
+(** Set service cron entry (PUT /services/:id/cron) *)
+let service_cron_set ?public_key ?secret_key service_id schedule command ?max_unattended () =
+  let sid = validate_resource_id service_id in
+  if String.trim schedule = "" then
+    invalid_arg "Invalid cron schedule: must not be empty";
+  if String.trim command = "" then
+    invalid_arg "Invalid cron command: must not be empty";
+  let max_part = match max_unattended with
+    | Some n -> Printf.sprintf ",\"max_unattended\":%d" (validate_max_unattended n)
+    | None -> ""
+  in
+  let json = Printf.sprintf "{\"entries\":[{\"schedule\":\"%s\",\"command\":\"%s\"}]%s}"
+    (escape_json schedule) (escape_json command) max_part in
+  api_put_json ?public_key ?secret_key (Printf.sprintf "/services/%s/cron" sid) json
+
+(** Sync service crontab (PUT /services/:id/cron) *)
+let service_cron_sync ?public_key ?secret_key service_id ?max_unattended () =
+  let sid = validate_resource_id service_id in
+  let max_part = match max_unattended with
+    | Some n -> Printf.sprintf ",\"max_unattended\":%d" (validate_max_unattended n)
+    | None -> ""
+  in
+  let json = Printf.sprintf "{\"sync_crontab\":true%s}" max_part in
+  api_put_json ?public_key ?secret_key (Printf.sprintf "/services/%s/cron" sid) json
+
+(** Clear service cron configuration (DELETE /services/:id/cron) *)
+let service_cron_clear ?public_key ?secret_key service_id =
+  let sid = validate_resource_id service_id in
+  api_delete ?public_key ?secret_key (Printf.sprintf "/services/%s/cron" sid)
+
 (** Redeploy a service *)
 let service_redeploy ?public_key ?secret_key service_id ?bootstrap () =
   let bootstrap_json = match bootstrap with Some b -> Printf.sprintf "\"bootstrap\":\"%s\"" (escape_json b) | None -> "" in
@@ -2206,6 +2264,10 @@ let curl_get api_key endpoint =
 let curl_delete api_key endpoint =
   let (public_key, secret_key) = get_api_keys () in
   api_delete ~public_key ~secret_key endpoint
+
+let curl_put_json _api_key endpoint json =
+  let (public_key, secret_key) = get_api_keys () in
+  api_put_json ~public_key ~secret_key endpoint json
 
 let curl_put_text endpoint body =
   let (public_key, secret_key) = get_api_keys () in
@@ -3068,6 +3130,76 @@ let cli_service_fork sid name ports vcpu network no_start as_json =
     (match extract_json_value response "url" with Some v -> Printf.printf "URL: %s\n" (unescape_json v) | None -> ());
     (match extract_json_value response "status" with Some v -> Printf.printf "Status: %s\n" (unescape_json v) | None -> ())
   end
+
+let parse_max_unattended_cli v =
+  let len = String.length v in
+  let all_digits = len > 0 && (
+    let ok = ref true in
+    for i = 0 to len - 1 do
+      if v.[i] < '0' || v.[i] > '9' then ok := false
+    done;
+    !ok
+  ) in
+  let n = if all_digits then (try int_of_string v with _ -> -1) else -1 in
+  if n < 1 || n > 100 then begin
+    Printf.fprintf stderr "%sError: --max-unattended requires an integer 1-100, got: %s%s\n" red v reset;
+    exit 1
+  end;
+  n
+
+let cli_service_cron mode sid sched cmd max_unattended as_json =
+  let safe_sid = cli_resource_id sid in
+  let endpoint = "/services/" ^ safe_sid ^ "/cron" in
+  match mode with
+  | "get" ->
+    let api_key = get_api_key () in
+    let response = curl_get api_key endpoint in
+    if as_json then Printf.printf "%s\n" response
+    else begin
+      if Str.string_match (Str.regexp ".*\"entries\"[ \t]*:[ \t]*\\[\\]") response 0 then
+        Printf.printf "No cron entries configured for service: %s\n" sid
+      else
+        Printf.printf "%s\n" response
+    end
+  | "set" ->
+    let s = match sched with Some x -> x | None -> "" in
+    let c = match cmd with Some x -> x | None -> "" in
+    if String.trim s = "" then begin
+      Printf.fprintf stderr "%sError: --cron-set schedule must not be empty%s\n" red reset;
+      exit 1
+    end;
+    if String.trim c = "" then begin
+      Printf.fprintf stderr "%sError: --cron-set command must not be empty%s\n" red reset;
+      exit 1
+    end;
+    let max_part = match max_unattended with
+      | Some n -> Printf.sprintf ",\"max_unattended\":%d" n
+      | None -> ""
+    in
+    let json = Printf.sprintf "{\"entries\":[{\"schedule\":\"%s\",\"command\":\"%s\"}]%s}"
+      (escape_json s) (escape_json c) max_part in
+    let api_key = get_api_key () in
+    let response = curl_put_json api_key endpoint json in
+    if as_json then Printf.printf "%s\n" response
+    else Printf.printf "%sCron schedule updated: %s%s\n" green sid reset
+  | "sync" ->
+    let max_part = match max_unattended with
+      | Some n -> Printf.sprintf ",\"max_unattended\":%d" n
+      | None -> ""
+    in
+    let json = Printf.sprintf "{\"sync_crontab\":true%s}" max_part in
+    let api_key = get_api_key () in
+    let response = curl_put_json api_key endpoint json in
+    if as_json then Printf.printf "%s\n" response
+    else Printf.printf "%sCrontab synced: %s%s\n" green sid reset
+  | "clear" ->
+    let api_key = get_api_key () in
+    let response = curl_delete api_key endpoint in
+    if as_json then Printf.printf "%s\n" response
+    else Printf.printf "%sCron schedule cleared: %s%s\n" green sid reset
+  | _ ->
+    Printf.fprintf stderr "%sError: unknown cron mode%s\n" red reset;
+    exit 1
 
 (* Service command *)
 let service_command action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand input_files envs env_file =
@@ -4084,7 +4216,7 @@ let main () =
     Printf.printf "  --account N    Use accounts.csv row N (bypasses env vars)\n";
     Printf.printf "  --os OS        Target OS: linux (default) or freebsd (execute, session, service)\n\n";
     Printf.printf "Session options: --list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --tmux, --screen, --snapshot ID\n";
-    Printf.printf "Service options: --list, --info ID, --logs ID, --tail ID, --name, --ports, --domains, --add-domain ID, --remove-domain ID, --set-domains ID, --show-freeze-page ID, --no-show-freeze-page ID, --auto-unfreeze ID, --no-auto-unfreeze ID, --fork ID [--name NAME] [--ports PORTS] [-v|--vcpu N] [-n|--network MODE] [--no-start] [--json], --bootstrap, --bootstrap-file, --dump-bootstrap ID [FILE], --dump-file FILE, -e KEY=VALUE, --env-file FILE\n";
+    Printf.printf "Service options: --list, --info ID, --logs ID, --tail ID, --name, --ports, --domains, --add-domain ID, --remove-domain ID, --set-domains ID, --show-freeze-page ID, --no-show-freeze-page ID, --auto-unfreeze ID, --no-auto-unfreeze ID, --fork ID [--name NAME] [--ports PORTS] [-v|--vcpu N] [-n|--network MODE] [--no-start] [--json], --cron ID [--json], --cron-set ID SCHEDULE COMMAND [--max-unattended N] [--json], --cron-sync ID [--max-unattended N] [--json], --cron-clear ID [--json], --bootstrap, --bootstrap-file, --dump-bootstrap ID [FILE], --dump-file FILE, -e KEY=VALUE, --env-file FILE\n";
     Printf.printf "Service env commands: status, set, export, delete\n";
     Printf.printf "Image options: --list, --owned, --shared, --public, --info ID, --delete ID,\n";
     Printf.printf "               --lock ID, --unlock ID, --publish ID --source-type TYPE,\n";
@@ -4173,23 +4305,31 @@ let main () =
           Printf.fprintf stderr "%sError: --no-start applies to --fork%s\n" red reset;
           exit 1
         end;
-        (match !cli_fork_id with
-         | Some fid ->
-           cli_service_fork fid name ports vcpu network !cli_fork_no_start !cli_fork_json
-         | None ->
-           (match !cli_snapshot_id with
-            | Some id -> cli_snapshot_create "service" id
+        if !cli_max_unattended <> None && (!cli_cron_mode <> Some "set" && !cli_cron_mode <> Some "sync") then begin
+          Printf.fprintf stderr "%sError: --max-unattended applies only to --cron-set or --cron-sync%s\n" red reset;
+          exit 1
+        end;
+        (match !cli_cron_mode, !cli_cron_id with
+         | Some cmode, Some cid ->
+           cli_service_cron cmode cid !cli_cron_schedule !cli_cron_command !cli_max_unattended !cli_fork_json
+         | _ ->
+           (match !cli_fork_id with
+            | Some fid ->
+              cli_service_fork fid name ports vcpu network !cli_fork_no_start !cli_fork_json
             | None ->
-              if (action = "add_domain" || action = "remove_domain" || action = "set_domains") && !cli_service_domains = None then begin
-                let flag = match action with
-                  | "add_domain" -> "--add-domain"
-                  | "remove_domain" -> "--remove-domain"
-                  | _ -> "--set-domains"
-                in
-                Printf.fprintf stderr "%sError: --domains required with %s%s\n" red flag reset;
-                exit 1
-              end;
-              service_command action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand input_files envs env_file))
+              (match !cli_snapshot_id with
+               | Some id -> cli_snapshot_create "service" id
+               | None ->
+                 if (action = "add_domain" || action = "remove_domain" || action = "set_domains") && !cli_service_domains = None then begin
+                   let flag = match action with
+                     | "add_domain" -> "--add-domain"
+                     | "remove_domain" -> "--remove-domain"
+                     | _ -> "--set-domains"
+                   in
+                   Printf.fprintf stderr "%sError: --domains required with %s%s\n" red flag reset;
+                   exit 1
+                 end;
+                 service_command action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand input_files envs env_file)))
       | "--snapshot" :: id :: rest -> cli_snapshot_id := Some id; parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--snapshot-name" :: n :: rest -> cli_snapshot_name := Some n; parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--hot" :: rest -> cli_snapshot_hot := true; parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
@@ -4291,10 +4431,74 @@ let main () =
         Printf.fprintf stderr "%sError: --no-auto-unfreeze requires a service ID%s\n" red reset;
         exit 1
       | "--fork" :: id :: rest when String.length id > 0 && id.[0] <> '-' ->
+        if !cli_fork_id <> None || !cli_cron_mode <> None then begin
+          Printf.fprintf stderr "%sError: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified%s\n" red reset;
+          exit 1
+        end;
         cli_fork_id := Some id;
         parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--fork" :: _ ->
         Printf.fprintf stderr "%sError: --fork requires a service ID%s\n" red reset;
+        exit 1
+      | "--cron" :: id :: rest when String.length id > 0 && id.[0] <> '-' ->
+        if !cli_fork_id <> None || !cli_cron_mode <> None then begin
+          Printf.fprintf stderr "%sError: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified%s\n" red reset;
+          exit 1
+        end;
+        cli_cron_mode := Some "get";
+        cli_cron_id := Some id;
+        parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--cron" :: _ ->
+        Printf.fprintf stderr "%sError: --cron requires a service ID%s\n" red reset;
+        exit 1
+      | "--cron-set" :: id :: sched :: cmd :: rest when String.length id > 0 && id.[0] <> '-' ->
+        if !cli_fork_id <> None || !cli_cron_mode <> None then begin
+          Printf.fprintf stderr "%sError: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified%s\n" red reset;
+          exit 1
+        end;
+        if String.trim sched = "" then begin
+          Printf.fprintf stderr "%sError: --cron-set schedule must not be empty%s\n" red reset;
+          exit 1
+        end;
+        if String.trim cmd = "" then begin
+          Printf.fprintf stderr "%sError: --cron-set command must not be empty%s\n" red reset;
+          exit 1
+        end;
+        cli_cron_mode := Some "set";
+        cli_cron_id := Some id;
+        cli_cron_schedule := Some sched;
+        cli_cron_command := Some cmd;
+        parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--cron-set" :: _ ->
+        Printf.fprintf stderr "%sError: --cron-set requires <service_id> <schedule> <command>%s\n" red reset;
+        exit 1
+      | "--cron-sync" :: id :: rest when String.length id > 0 && id.[0] <> '-' ->
+        if !cli_fork_id <> None || !cli_cron_mode <> None then begin
+          Printf.fprintf stderr "%sError: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified%s\n" red reset;
+          exit 1
+        end;
+        cli_cron_mode := Some "sync";
+        cli_cron_id := Some id;
+        parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--cron-sync" :: _ ->
+        Printf.fprintf stderr "%sError: --cron-sync requires a service ID%s\n" red reset;
+        exit 1
+      | "--cron-clear" :: id :: rest when String.length id > 0 && id.[0] <> '-' ->
+        if !cli_fork_id <> None || !cli_cron_mode <> None then begin
+          Printf.fprintf stderr "%sError: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified%s\n" red reset;
+          exit 1
+        end;
+        cli_cron_mode := Some "clear";
+        cli_cron_id := Some id;
+        parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--cron-clear" :: _ ->
+        Printf.fprintf stderr "%sError: --cron-clear requires a service ID%s\n" red reset;
+        exit 1
+      | "--max-unattended" :: v :: rest ->
+        cli_max_unattended := Some (parse_max_unattended_cli v);
+        parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--max-unattended" :: [] ->
+        Printf.fprintf stderr "%sError: --max-unattended requires an integer 1-100%s\n" red reset;
         exit 1
       | "--no-start" :: rest ->
         cli_fork_no_start := true;

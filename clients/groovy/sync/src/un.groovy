@@ -1675,6 +1675,103 @@ def serviceFork(String serviceId, Map options = [:]) {
 }
 
 /**
+ * Validate max_unattended is null or an integer in 1..100.
+ */
+def validateMaxUnattended(def maxUnattended) {
+    if (maxUnattended == null) return null
+    if (maxUnattended instanceof Boolean) {
+        throw new IllegalArgumentException("max_unattended must be an integer between 1 and 100")
+    }
+    int parsed
+    if (maxUnattended instanceof Integer || maxUnattended instanceof Long) {
+        parsed = ((Number) maxUnattended).intValue()
+    } else if (maxUnattended instanceof String) {
+        String trimmed = maxUnattended.trim()
+        if (!(trimmed ==~ /^[0-9]+$/)) {
+            throw new IllegalArgumentException("max_unattended must be an integer between 1 and 100")
+        }
+        try {
+            parsed = Integer.parseInt(trimmed)
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("max_unattended must be an integer between 1 and 100")
+        }
+    } else {
+        throw new IllegalArgumentException("max_unattended must be an integer between 1 and 100")
+    }
+    if (parsed < 1 || parsed > 100) {
+        throw new IllegalArgumentException("max_unattended must be an integer between 1 and 100")
+    }
+    return parsed
+}
+
+/**
+ * Get a service's cron configuration and recent runs (GET /services/{id}/cron).
+ */
+def serviceCronGet(String serviceId, Map options = [:]) {
+    def sid = pathId(serviceId, 'service ID')
+    def (publicKey, secretKey) = getCredentials(
+        options.publicKey,
+        options.secretKey,
+        options.accountIndex != null ? options.accountIndex : -1
+    )
+    return apiRequest("/services/${sid}/cron", 'GET', null, publicKey, secretKey)
+}
+
+/**
+ * Replace a service's cron entries with one schedule + command (PUT /services/{id}/cron).
+ */
+def serviceCronSet(String serviceId, String schedule, String command, Map options = [:]) {
+    def sid = pathId(serviceId, 'service ID')
+    if (schedule == null || schedule.trim().isEmpty() || command == null || command.trim().isEmpty()) {
+        throw new IllegalArgumentException("Schedule and command are required")
+    }
+    def rawMax = options.containsKey('max_unattended') ? options.max_unattended : options.maxUnattended
+    def validatedMax = validateMaxUnattended(rawMax)
+    def payload = [entries: [[schedule: schedule, command: command]]]
+    if (validatedMax != null) {
+        payload.max_unattended = validatedMax
+    }
+    def (publicKey, secretKey) = getCredentials(
+        options.publicKey,
+        options.secretKey,
+        options.accountIndex != null ? options.accountIndex : -1
+    )
+    return apiRequest("/services/${sid}/cron", 'PUT', payload, publicKey, secretKey)
+}
+
+/**
+ * Sync cron entries from /etc/crontabs/root in the service (PUT /services/{id}/cron).
+ */
+def serviceCronSync(String serviceId, Map options = [:]) {
+    def sid = pathId(serviceId, 'service ID')
+    def rawMax = options.containsKey('max_unattended') ? options.max_unattended : options.maxUnattended
+    def validatedMax = validateMaxUnattended(rawMax)
+    def payload = [sync_crontab: true]
+    if (validatedMax != null) {
+        payload.max_unattended = validatedMax
+    }
+    def (publicKey, secretKey) = getCredentials(
+        options.publicKey,
+        options.secretKey,
+        options.accountIndex != null ? options.accountIndex : -1
+    )
+    return apiRequest("/services/${sid}/cron", 'PUT', payload, publicKey, secretKey)
+}
+
+/**
+ * Remove all cron entries from a service (DELETE /services/{id}/cron).
+ */
+def serviceCronClear(String serviceId, Map options = [:]) {
+    def sid = pathId(serviceId, 'service ID')
+    def (publicKey, secretKey) = getCredentials(
+        options.publicKey,
+        options.secretKey,
+        options.accountIndex != null ? options.accountIndex : -1
+    )
+    return apiRequest("/services/${sid}/cron", 'DELETE', null, publicKey, secretKey)
+}
+
+/**
  * Update a service's custom domains (PUT /services/{id}/domains).
  *
  * @param action "custom_domains" (replace), "add" (merge), or "remove" (subtract)
@@ -2600,6 +2697,13 @@ class Args {
     String serviceResize = null
     String serviceFork = null
     Boolean serviceNoStart = false
+    String serviceCron = null
+    String serviceCronSet = null
+    String serviceCronSchedule = null
+    String serviceCronCommand = null
+    String serviceCronSync = null
+    String serviceCronClear = null
+    String serviceMaxUnattended = null
     String serviceSetUnfreezeOnDemand = null
     String serviceUnfreezeOnDemandValue = null
     String serviceSetShowFreezePage = null
@@ -3456,10 +3560,100 @@ def cmdKey(args) {
     println("Time Remaining: ${remaining}")
 }
 
+def printServiceCronResult(String heading, def output, boolean asJson) {
+    if (asJson) {
+        println(JsonOutput.toJson(output))
+        return
+    }
+    println("${GREEN}${heading}${RESET}")
+    if (output instanceof Map) {
+        def sid = firstId(output, ['service_id', 'id'])
+        if (sid != null) println("Service ID: ${sid}")
+        if (output.entries instanceof List) {
+            if (output.entries.isEmpty()) {
+                println("Entries: (none)")
+            } else {
+                println("Entries (${output.entries.size()}):")
+                output.entries.each { item ->
+                    if (item instanceof Map) {
+                        println("  ${item.schedule ?: ''}  ${item.command ?: ''}")
+                    } else {
+                        println("  ${item}")
+                    }
+                }
+            }
+        }
+        if (output.next_run != null) println("Next run: ${output.next_run}")
+        if (output.unattended_runs != null) println("Unattended runs: ${output.unattended_runs}")
+        if (output.max_unattended != null) println("Max unattended: ${output.max_unattended}")
+        if (output.paused != null) println("Paused: ${output.paused}")
+        if (output.status != null) println("Status: ${output.status}")
+        if (output.message != null) println("Message: ${output.message}")
+    }
+}
+
 def cmdService(args) {
+    int forkCronCount = 0
+    if (args.serviceFork != null) forkCronCount++
+    if (args.serviceCron != null) forkCronCount++
+    if (args.serviceCronSet != null) forkCronCount++
+    if (args.serviceCronSync != null) forkCronCount++
+    if (args.serviceCronClear != null) forkCronCount++
+    if (forkCronCount > 1) {
+        System.err.println("${RED}Error: --fork, --cron, --cron-set, --cron-sync, and --cron-clear are mutually exclusive${RESET}")
+        System.exit(1)
+    }
+
+    Integer parsedMaxUnattended = null
+    if (args.serviceMaxUnattended != null) {
+        if (args.serviceCronSet == null && args.serviceCronSync == null) {
+            System.err.println("${RED}Error: --max-unattended applies only to --cron-set or --cron-sync${RESET}")
+            System.exit(1)
+        }
+        try {
+            parsedMaxUnattended = validateMaxUnattended(args.serviceMaxUnattended)
+        } catch (IllegalArgumentException e) {
+            System.err.println("${RED}Error: ${e.message}${RESET}")
+            System.exit(1)
+        }
+    }
+
     if (args.serviceNoStart && !args.serviceFork) {
         System.err.println("${RED}Error: --no-start applies to --fork${RESET}")
         System.exit(1)
+    }
+
+    if (args.serviceCron != null || args.serviceCronSet != null || args.serviceCronSync != null || args.serviceCronClear != null) {
+        def targetId = args.serviceCron ?: (args.serviceCronSet ?: (args.serviceCronSync ?: args.serviceCronClear))
+        try {
+            pathId(targetId, 'service ID')
+            if (args.serviceCronSet != null) {
+                if (args.serviceCronSchedule == null || args.serviceCronSchedule.trim().isEmpty()
+                    || args.serviceCronCommand == null || args.serviceCronCommand.trim().isEmpty()) {
+                    throw new IllegalArgumentException("Schedule and command are required")
+                }
+            }
+        } catch (IllegalArgumentException e) {
+            System.err.println("${RED}Error: ${e.message}${RESET}")
+            System.exit(1)
+        }
+        def (publicKey, secretKey) = getApiKeys(args.apiKey, args.accountIndex ?: -1)
+        def cronOpts = [publicKey: publicKey, secretKey: secretKey]
+        if (parsedMaxUnattended != null) cronOpts.max_unattended = parsedMaxUnattended
+        if (args.serviceCron != null) {
+            def output = serviceCronGet(args.serviceCron, cronOpts)
+            printServiceCronResult("Service cron", output, args.jsonOutput)
+        } else if (args.serviceCronSet != null) {
+            def output = serviceCronSet(args.serviceCronSet, args.serviceCronSchedule, args.serviceCronCommand, cronOpts)
+            printServiceCronResult("Service cron updated", output, args.jsonOutput)
+        } else if (args.serviceCronSync != null) {
+            def output = serviceCronSync(args.serviceCronSync, cronOpts)
+            printServiceCronResult("Service cron synced", output, args.jsonOutput)
+        } else {
+            def output = serviceCronClear(args.serviceCronClear, cronOpts)
+            printServiceCronResult("Service cron cleared", output, args.jsonOutput)
+        }
+        return
     }
 
     if (args.serviceFork != null) {
@@ -4112,6 +4306,44 @@ def parseArgs(argv) {
             case '--no-start':
                 args.serviceNoStart = true
                 break
+            case '--cron':
+                if (i + 1 >= argv.size() || !argv[i + 1] || argv[i + 1].startsWith('-')) {
+                    System.err.println("${RED}Error: --cron requires a service ID${RESET}")
+                    System.exit(1)
+                }
+                args.serviceCron = argv[++i]
+                break
+            case '--cron-set':
+                if (i + 3 >= argv.size() || !argv[i + 1] || argv[i + 1].startsWith('-')) {
+                    System.err.println("${RED}Error: --cron-set requires ID, SCHEDULE, and COMMAND${RESET}")
+                    System.exit(1)
+                }
+                args.serviceCronSet = argv[i + 1]
+                args.serviceCronSchedule = argv[i + 2]
+                args.serviceCronCommand = argv[i + 3]
+                i += 3
+                break
+            case '--cron-sync':
+                if (i + 1 >= argv.size() || !argv[i + 1] || argv[i + 1].startsWith('-')) {
+                    System.err.println("${RED}Error: --cron-sync requires a service ID${RESET}")
+                    System.exit(1)
+                }
+                args.serviceCronSync = argv[++i]
+                break
+            case '--cron-clear':
+                if (i + 1 >= argv.size() || !argv[i + 1] || argv[i + 1].startsWith('-')) {
+                    System.err.println("${RED}Error: --cron-clear requires a service ID${RESET}")
+                    System.exit(1)
+                }
+                args.serviceCronClear = argv[++i]
+                break
+            case '--max-unattended':
+                if (i + 1 >= argv.size() || argv[i + 1] == '') {
+                    System.err.println("${RED}Error: --max-unattended requires an integer between 1 and 100${RESET}")
+                    System.exit(1)
+                }
+                args.serviceMaxUnattended = argv[++i]
+                break
             case '--add-domain':
                 args.serviceAddDomain = requireArg(curFlag)
                 break
@@ -4192,6 +4424,34 @@ def parseArgs(argv) {
                         System.exit(1)
                     }
                     args.serviceFork = v
+                } else if (curFlag.startsWith('--cron=')) {
+                    def v = curFlag.substring('--cron='.length())
+                    if (!v) {
+                        System.err.println("${RED}Error: --cron requires a service ID${RESET}")
+                        System.exit(1)
+                    }
+                    args.serviceCron = v
+                } else if (curFlag.startsWith('--cron-sync=')) {
+                    def v = curFlag.substring('--cron-sync='.length())
+                    if (!v) {
+                        System.err.println("${RED}Error: --cron-sync requires a service ID${RESET}")
+                        System.exit(1)
+                    }
+                    args.serviceCronSync = v
+                } else if (curFlag.startsWith('--cron-clear=')) {
+                    def v = curFlag.substring('--cron-clear='.length())
+                    if (!v) {
+                        System.err.println("${RED}Error: --cron-clear requires a service ID${RESET}")
+                        System.exit(1)
+                    }
+                    args.serviceCronClear = v
+                } else if (curFlag.startsWith('--max-unattended=')) {
+                    def v = curFlag.substring('--max-unattended='.length())
+                    if (!v) {
+                        System.err.println("${RED}Error: --max-unattended requires an integer between 1 and 100${RESET}")
+                        System.exit(1)
+                    }
+                    args.serviceMaxUnattended = v
                 } else if (curFlag.startsWith('--name=')) {
                     def v = curFlag.substring('--name='.length())
                     if (args.command == 'snapshot') args.snapshotName = v
@@ -4292,7 +4552,12 @@ Service options:
   --resize ID         Resize service (requires --vcpu N)
   --fork ID           Fork service into a new service
   --no-start          Create fork without starting it (with --fork)
-  --json              Output raw JSON (with --fork)
+  --cron ID           Get service cron configuration and recent runs
+  --cron-set ID SCHEDULE COMMAND  Set service cron entry
+  --cron-sync ID      Sync cron entries from /etc/crontabs/root
+  --cron-clear ID     Clear all cron entries for service
+  --max-unattended N  Max unattended cron runs 1-100 (with --cron-set/--cron-sync)
+  --json              Output raw JSON (with --fork/--cron*)
   --add-domain ID     Add custom domains (requires --domains)
   --remove-domain ID  Remove custom domains (requires --domains)
   --set-domains ID    Replace all custom domains (requires --domains)

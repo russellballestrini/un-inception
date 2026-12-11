@@ -1694,6 +1694,14 @@ func serviceForkBody(opts *ServiceForkOptions) map[string]interface{} {
 	return data
 }
 
+// validateMaxUnattended validates max_unattended (< 0 omits the field; otherwise must be 1-100).
+func validateMaxUnattended(maxUnattended int) error {
+	if maxUnattended >= 0 && (maxUnattended < 1 || maxUnattended > 100) {
+		return fmt.Errorf("max_unattended must be between 1 and 100 (got %d)", maxUnattended)
+	}
+	return nil
+}
+
 // serviceCronSetBody builds the PUT /services/{id}/cron body for one entry.
 // maxUnattended < 0 omits the field.
 func serviceCronSetBody(schedule, command string, maxUnattended int) map[string]interface{} {
@@ -1702,7 +1710,7 @@ func serviceCronSetBody(schedule, command string, maxUnattended int) map[string]
 			{"schedule": schedule, "command": command},
 		},
 	}
-	if maxUnattended >= 0 {
+	if maxUnattended >= 1 {
 		data["max_unattended"] = maxUnattended
 	}
 	return data
@@ -1712,7 +1720,7 @@ func serviceCronSetBody(schedule, command string, maxUnattended int) map[string]
 // /etc/crontabs/root in the service. maxUnattended < 0 omits the field.
 func serviceCronSyncBody(maxUnattended int) map[string]interface{} {
 	data := map[string]interface{}{"sync_crontab": true}
-	if maxUnattended >= 0 {
+	if maxUnattended >= 1 {
 		data["max_unattended"] = maxUnattended
 	}
 	return data
@@ -1769,6 +1777,9 @@ func ServiceCronSet(creds *Credentials, serviceID, schedule, command string, max
 	if schedule == "" || command == "" {
 		return nil, fmt.Errorf("schedule and command are required")
 	}
+	if err := validateMaxUnattended(maxUnattended); err != nil {
+		return nil, err
+	}
 	return makeRequest("PUT", fmt.Sprintf("/services/%s/cron", id), creds, serviceCronSetBody(schedule, command, maxUnattended))
 }
 
@@ -1777,6 +1788,9 @@ func ServiceCronSet(creds *Credentials, serviceID, schedule, command string, max
 func ServiceCronSync(creds *Credentials, serviceID string, maxUnattended int) (map[string]interface{}, error) {
 	id, err := validatePathSegment(serviceID, "serviceID")
 	if err != nil {
+		return nil, err
+	}
+	if err := validateMaxUnattended(maxUnattended); err != nil {
 		return nil, err
 	}
 	return makeRequest("PUT", fmt.Sprintf("/services/%s/cron", id), creds, serviceCronSyncBody(maxUnattended))
@@ -3032,7 +3046,12 @@ Options:
   --snapshot ID          Create snapshot
   --fork ID              Fork a running service into a new service
   --no-start             Create the fork without starting it (with --fork)
-  --json                 Output raw JSON (with --fork)
+  --cron ID              Show cron entries and run state for a service
+  --cron-set ID SCHED CMD  Set a service's cron entry
+  --cron-sync ID         Sync cron entries from /etc/crontabs/root in a service
+  --cron-clear ID        Remove all cron entries from a service
+  --max-unattended N     Max unattended cron runs before auto-pause (1-100, with --cron-set/--cron-sync)
+  --json                 Output raw JSON (with --fork or --cron*)
 
 Service Environment Vault:
   un service env status ID          Show vault status
@@ -3253,6 +3272,214 @@ func printServiceForkResult(result map[string]interface{}, sourceID string, json
 	} else if ms, ok := result["fork_ms"]; ok && ms != nil {
 		fmt.Printf("Fork time: %v ms\n", ms)
 	}
+}
+
+// validateServiceForkCronCLI validates --fork and --cron* flags before auth/network.
+func validateServiceForkCronCLI(fs *serviceFlags, opts *CLIOptions) error {
+	if fs.parseErr != "" {
+		return fmt.Errorf("%s", fs.parseErr)
+	}
+	actions := 0
+	if fs.fork != "" {
+		actions++
+	}
+	if fs.cron != "" {
+		actions++
+	}
+	if fs.cronSet {
+		actions++
+	}
+	if fs.cronSync != "" {
+		actions++
+	}
+	if fs.cronClear != "" {
+		actions++
+	}
+	if actions > 1 {
+		return fmt.Errorf("use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear")
+	}
+	if fs.maxUnattendedSet && !fs.cronSet && fs.cronSync == "" {
+		return fmt.Errorf("--max-unattended applies to --cron-set or --cron-sync")
+	}
+	if fs.noStart && fs.fork == "" {
+		return fmt.Errorf("--no-start applies to --fork")
+	}
+	if fs.fork != "" {
+		if _, err := buildServiceForkCLIOptions(fs, opts); err != nil {
+			return err
+		}
+	}
+	if fs.cron != "" {
+		if _, err := validatePathSegment(fs.cron, "serviceID"); err != nil {
+			return err
+		}
+	}
+	if fs.cronSet {
+		if _, err := validatePathSegment(fs.cronSetID, "serviceID"); err != nil {
+			return err
+		}
+		if fs.cronSetSchedule == "" || fs.cronSetCommand == "" {
+			return fmt.Errorf("--cron-set needs a non-empty schedule and command")
+		}
+		if err := validateMaxUnattended(fs.maxUnattended); err != nil {
+			return err
+		}
+	}
+	if fs.cronSync != "" {
+		if _, err := validatePathSegment(fs.cronSync, "serviceID"); err != nil {
+			return err
+		}
+		if err := validateMaxUnattended(fs.maxUnattended); err != nil {
+			return err
+		}
+	}
+	if fs.cronClear != "" {
+		if _, err := validatePathSegment(fs.cronClear, "serviceID"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// printServiceCronState outputs the result of ServiceCronGet/Set/Sync.
+func printServiceCronState(result map[string]interface{}, serviceID string, jsonOut bool, updated bool) {
+	if jsonOut {
+		if result == nil {
+			fmt.Println("{}")
+			return
+		}
+		b, _ := json.Marshal(result)
+		fmt.Println(string(b))
+		return
+	}
+	if updated {
+		fmt.Println("Cron updated")
+	}
+	c := result
+	hasNestedCron := false
+	if nested, ok := result["cron"].(map[string]interface{}); ok {
+		c = nested
+		hasNestedCron = true
+	}
+	if updated && !hasNestedCron {
+		if _, ok := c["entries"]; !ok {
+			return
+		}
+	}
+	fmt.Printf("Cron for %s\n", serviceID)
+	if pausedVal, ok := c["paused"]; ok && pausedVal != nil {
+		if paused, ok := pausedVal.(bool); ok {
+			if paused {
+				why, _ := c["pause_reason"].(string)
+				if why == "" {
+					why, _ = c["paused_reason"].(string)
+				}
+				if why != "" {
+					fmt.Printf("  Paused: yes (%s)\n", why)
+				} else {
+					fmt.Println("  Paused: yes")
+				}
+			} else {
+				fmt.Println("  Paused: no")
+			}
+		}
+	}
+	runs, hasRuns := c["unattended_runs"]
+	maxU, hasMaxU := c["max_unattended"]
+	if (hasRuns && runs != nil) || (hasMaxU && maxU != nil) {
+		rStr := "0"
+		if hasRuns && runs != nil {
+			rStr = fmt.Sprintf("%v", runs)
+		}
+		mStr := "N/A"
+		if hasMaxU && maxU != nil {
+			mStr = fmt.Sprintf("%v", maxU)
+		}
+		fmt.Printf("  Unattended runs: %s/%s\n", rStr, mStr)
+	}
+	nextRun, _ := c["next_run_at"].(string)
+	if nextRun == "" {
+		nextRun, _ = c["next_run"].(string)
+	}
+	if nextRun == "" {
+		nextRun = "N/A"
+	}
+	fmt.Printf("  Next run: %s\n", nextRun)
+	if entries, ok := c["entries"].([]interface{}); ok && len(entries) > 0 {
+		fmt.Println("  Entries:")
+		for _, item := range entries {
+			m, ok := item.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			sched, _ := m["schedule"].(string)
+			if sched == "" {
+				sched = "?"
+			}
+			cmd, _ := m["command"].(string)
+			enext, _ := m["next_run_at"].(string)
+			if enext != "" {
+				fmt.Printf("    %-16s %s   (next %s)\n", sched, cmd, enext)
+			} else {
+				fmt.Printf("    %-16s %s\n", sched, cmd)
+			}
+		}
+	} else {
+		fmt.Println("  Entries: none")
+	}
+	recent, _ := c["recent_runs"].([]interface{})
+	if len(recent) == 0 {
+		recent, _ = c["runs"].([]interface{})
+	}
+	if len(recent) > 0 {
+		fmt.Println("  Recent runs:")
+		for _, item := range recent {
+			m, ok := item.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			at, _ := m["started_at"].(string)
+			if at == "" {
+				at, _ = m["ran_at"].(string)
+			}
+			if at == "" {
+				at, _ = m["at"].(string)
+			}
+			if at == "" {
+				at = "?"
+			}
+			line := fmt.Sprintf("    %s", at)
+			if st, ok := m["status"]; ok && st != nil {
+				line += fmt.Sprintf("  %v", st)
+			}
+			if ex, ok := m["exit_code"]; ok && ex != nil {
+				line += fmt.Sprintf("  exit %v", ex)
+			}
+			if dur, ok := m["duration_ms"]; ok && dur != nil {
+				line += fmt.Sprintf("  %vms", dur)
+			} else if dur, ok := m["ms"]; ok && dur != nil {
+				line += fmt.Sprintf("  %vms", dur)
+			}
+			if cmd, ok := m["command"].(string); ok && cmd != "" {
+				line += fmt.Sprintf("  %s", cmd)
+			}
+			fmt.Println(line)
+		}
+	}
+}
+
+// printServiceCronClear outputs the result of ServiceCronClear.
+func printServiceCronClear(result map[string]interface{}, serviceID string, jsonOut bool) {
+	if jsonOut {
+		if result == nil {
+			fmt.Println("{}")
+			return
+		}
+		b, _ := json.Marshal(result)
+		fmt.Println(string(b))
+		return
+	}
+	fmt.Printf("Cron cleared for %s\n", serviceID)
 }
 
 // formatList formats a list of items for display
@@ -3867,15 +4094,11 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		return ExitSuccess
 	}
 
-	if fs.parseErr != "" {
-		return cliError(fs.parseErr, ExitInvalidArgs)
+	if err := validateServiceForkCronCLI(fs, opts); err != nil {
+		return cliError(err.Error(), ExitInvalidArgs)
 	}
 
-	if fs.noStart && fs.fork == "" {
-		return cliError("--no-start applies to --fork", ExitInvalidArgs)
-	}
-
-	// Fork service (must dispatch before --name service creation)
+	// Fork & cron service actions (must dispatch before --name service creation)
 	if fs.fork != "" {
 		forkOpts, err := buildServiceForkCLIOptions(fs, opts)
 		if err != nil {
@@ -3886,6 +4109,38 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 			return cliErrorFrom(err, ExitAPIError)
 		}
 		printServiceForkResult(result, fs.fork, fs.jsonOut)
+		return ExitSuccess
+	}
+	if fs.cron != "" {
+		result, err := ServiceCronGet(creds, fs.cron)
+		if err != nil {
+			return cliErrorFrom(err, ExitAPIError)
+		}
+		printServiceCronState(result, fs.cron, fs.jsonOut, false)
+		return ExitSuccess
+	}
+	if fs.cronSet {
+		result, err := ServiceCronSet(creds, fs.cronSetID, fs.cronSetSchedule, fs.cronSetCommand, fs.maxUnattended)
+		if err != nil {
+			return cliErrorFrom(err, ExitAPIError)
+		}
+		printServiceCronState(result, fs.cronSetID, fs.jsonOut, true)
+		return ExitSuccess
+	}
+	if fs.cronSync != "" {
+		result, err := ServiceCronSync(creds, fs.cronSync, fs.maxUnattended)
+		if err != nil {
+			return cliErrorFrom(err, ExitAPIError)
+		}
+		printServiceCronState(result, fs.cronSync, fs.jsonOut, true)
+		return ExitSuccess
+	}
+	if fs.cronClear != "" {
+		result, err := ServiceCronClear(creds, fs.cronClear)
+		if err != nil {
+			return cliErrorFrom(err, ExitAPIError)
+		}
+		printServiceCronClear(result, fs.cronClear, fs.jsonOut)
 		return ExitSuccess
 	}
 
@@ -4317,6 +4572,15 @@ type serviceFlags struct {
 	hot                   bool
 	fork                  string
 	noStart               bool
+	cron                  string
+	cronSet               bool
+	cronSetID             string
+	cronSetSchedule       string
+	cronSetCommand        string
+	cronSync              string
+	cronClear             string
+	maxUnattended         int
+	maxUnattendedSet      bool
 	jsonOut               bool
 	envCmd                string
 	envID                 string
@@ -4324,6 +4588,7 @@ type serviceFlags struct {
 }
 
 func parseServiceFlags(args []string, fs *serviceFlags) {
+	fs.maxUnattended = -1
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch arg {
@@ -4539,6 +4804,50 @@ func parseServiceFlags(args []string, fs *serviceFlags) {
 			i++
 		case "--no-start":
 			fs.noStart = true
+		case "--cron":
+			if i+1 >= len(args) || args[i+1] == "" || strings.HasPrefix(args[i+1], "-") {
+				fs.parseErr = "--cron requires a service ID"
+				return
+			}
+			fs.cron = args[i+1]
+			i++
+		case "--cron-set":
+			if i+3 >= len(args) {
+				fs.parseErr = `usage: un service --cron-set ID "SCHEDULE" "COMMAND" [--max-unattended N]`
+				return
+			}
+			fs.cronSet = true
+			fs.cronSetID = args[i+1]
+			fs.cronSetSchedule = args[i+2]
+			fs.cronSetCommand = args[i+3]
+			i += 3
+		case "--cron-sync":
+			if i+1 >= len(args) || args[i+1] == "" || strings.HasPrefix(args[i+1], "-") {
+				fs.parseErr = "--cron-sync requires a service ID"
+				return
+			}
+			fs.cronSync = args[i+1]
+			i++
+		case "--cron-clear":
+			if i+1 >= len(args) || args[i+1] == "" || strings.HasPrefix(args[i+1], "-") {
+				fs.parseErr = "--cron-clear requires a service ID"
+				return
+			}
+			fs.cronClear = args[i+1]
+			i++
+		case "--max-unattended":
+			if i+1 >= len(args) {
+				fs.parseErr = "--max-unattended must be an integer between 1 and 100 (got '')"
+				return
+			}
+			n, err := strconv.Atoi(args[i+1])
+			if err != nil || n < 1 || n > 100 {
+				fs.parseErr = fmt.Sprintf("--max-unattended must be an integer between 1 and 100 (got '%s')", args[i+1])
+				return
+			}
+			fs.maxUnattended = n
+			fs.maxUnattendedSet = true
+			i++
 		case "--json":
 			fs.jsonOut = true
 		case "env":
@@ -4561,6 +4870,36 @@ func parseServiceFlags(args []string, fs *serviceFlags) {
 					return
 				}
 				fs.fork = val
+			} else if strings.HasPrefix(arg, "--cron=") {
+				val := strings.TrimPrefix(arg, "--cron=")
+				if val == "" {
+					fs.parseErr = "--cron requires a service ID"
+					return
+				}
+				fs.cron = val
+			} else if strings.HasPrefix(arg, "--cron-sync=") {
+				val := strings.TrimPrefix(arg, "--cron-sync=")
+				if val == "" {
+					fs.parseErr = "--cron-sync requires a service ID"
+					return
+				}
+				fs.cronSync = val
+			} else if strings.HasPrefix(arg, "--cron-clear=") {
+				val := strings.TrimPrefix(arg, "--cron-clear=")
+				if val == "" {
+					fs.parseErr = "--cron-clear requires a service ID"
+					return
+				}
+				fs.cronClear = val
+			} else if strings.HasPrefix(arg, "--max-unattended=") {
+				val := strings.TrimPrefix(arg, "--max-unattended=")
+				n, err := strconv.Atoi(val)
+				if err != nil || n < 1 || n > 100 {
+					fs.parseErr = fmt.Sprintf("--max-unattended must be an integer between 1 and 100 (got '%s')", val)
+					return
+				}
+				fs.maxUnattended = n
+				fs.maxUnattendedSet = true
 			} else if strings.HasPrefix(arg, "--ports=") {
 				fs.ports = strings.TrimPrefix(arg, "--ports=")
 				fs.portsSet = true
@@ -5901,14 +6240,8 @@ func CliMain() {
 	if command == "service" {
 		fs := &serviceFlags{}
 		parseServiceFlags(cmdArgs, fs)
-		if fs.parseErr != "" {
-			os.Exit(cliError(fs.parseErr, ExitInvalidArgs))
-		}
-		if fs.noStart && fs.fork == "" {
-			os.Exit(cliError("--no-start applies to --fork", ExitInvalidArgs))
-		}
-		if fs.fork != "" {
-			if _, err := buildServiceForkCLIOptions(fs, opts); err != nil {
+		if !fs.help {
+			if err := validateServiceForkCronCLI(fs, opts); err != nil {
 				os.Exit(cliError(err.Error(), ExitInvalidArgs))
 			}
 		}

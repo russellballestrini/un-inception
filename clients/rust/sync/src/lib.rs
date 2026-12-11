@@ -3687,6 +3687,19 @@ pub fn service_cron_get(service_id: &str, creds: &Credentials) -> Result<serde_j
     make_request("GET", &path, creds, None::<&()>)
 }
 
+/// Validate optional `max_unattended` value (must be in `1..=100` when present).
+fn validate_max_unattended(max_unattended: Option<u32>) -> Result<()> {
+    if let Some(n) = max_unattended {
+        if !(1..=100).contains(&n) {
+            return Err(UnsandboxError::InvalidInput {
+                label: "max_unattended",
+                value: n.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Replace a service's cron entries with one schedule + command
 /// (PUT /services/{id}/cron).
 pub fn service_cron_set(
@@ -3703,6 +3716,7 @@ pub fn service_cron_set(
     if command.is_empty() {
         return Err(UnsandboxError::InvalidInput { label: "command", value: String::new() });
     }
+    validate_max_unattended(max_unattended)?;
     make_request("PUT", &path, creds, Some(&service_cron_set_body(schedule, command, max_unattended)))
 }
 
@@ -3714,6 +3728,7 @@ pub fn service_cron_sync(
     creds: &Credentials,
 ) -> Result<serde_json::Value> {
     let path = format!("/services/{}/cron", validate_path_segment(service_id, "service_id")?);
+    validate_max_unattended(max_unattended)?;
     make_request("PUT", &path, creds, Some(&service_cron_sync_body(max_unattended)))
 }
 
@@ -4489,6 +4504,11 @@ struct CliOptions {
     service_snapshot: Option<String>,
     service_fork: Option<String>,
     service_no_start: bool,
+    service_cron: Option<String>,
+    service_cron_set: Option<(String, String, String)>,
+    service_cron_sync: Option<String>,
+    service_cron_clear: Option<String>,
+    service_max_unattended: Option<u32>,
     service_json: bool,
 
     // Snapshot options
@@ -4609,6 +4629,10 @@ SERVICE COMMANDS:
     un service --redeploy ID [-f FILE]          Re-run bootstrap
     un service --snapshot ID                   Create snapshot
     un service --fork ID [--name N] [--ports P] [-v N] [-n MODE] [--no-start] [--json]  Fork service
+    un service --cron ID [--json]              Show cron entries and run state
+    un service --cron-set ID "SCHED" "CMD" [--max-unattended N] [--json]  Set cron entry
+    un service --cron-sync ID [--max-unattended N] [--json]               Sync /etc/crontabs/root
+    un service --cron-clear ID [--json]        Remove all cron entries
     un service env status ID                   Show vault status
     un service env set ID                      Set env vars
     un service env export ID                   Export env vars
@@ -5259,6 +5283,119 @@ fn parse_args(args: &[String]) -> CliOptions {
                 opts.service_no_start = true;
                 i += 1;
             }
+            "--cron" => {
+                if i + 1 < args.len() && !args[i + 1].is_empty() && !args[i + 1].starts_with('-') {
+                    opts.service_cron = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    opts.service_parse_error =
+                        Some("--cron requires a service ID".to_string());
+                    i += 1;
+                }
+            }
+            s if s.starts_with("--cron=") => {
+                let val = &s["--cron=".len()..];
+                if val.is_empty() {
+                    opts.service_parse_error =
+                        Some("--cron requires a service ID".to_string());
+                } else {
+                    opts.service_cron = Some(val.to_string());
+                }
+                i += 1;
+            }
+            "--cron-set" => {
+                if i + 3 < args.len() {
+                    opts.service_cron_set = Some((
+                        args[i + 1].clone(),
+                        args[i + 2].clone(),
+                        args[i + 3].clone(),
+                    ));
+                    i += 4;
+                } else {
+                    opts.service_parse_error = Some(
+                        "usage: un service --cron-set ID \"SCHEDULE\" \"COMMAND\" [--max-unattended N]"
+                            .to_string(),
+                    );
+                    i += 1;
+                }
+            }
+            "--cron-sync" => {
+                if i + 1 < args.len() && !args[i + 1].is_empty() && !args[i + 1].starts_with('-') {
+                    opts.service_cron_sync = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    opts.service_parse_error =
+                        Some("--cron-sync requires a service ID".to_string());
+                    i += 1;
+                }
+            }
+            s if s.starts_with("--cron-sync=") => {
+                let val = &s["--cron-sync=".len()..];
+                if val.is_empty() {
+                    opts.service_parse_error =
+                        Some("--cron-sync requires a service ID".to_string());
+                } else {
+                    opts.service_cron_sync = Some(val.to_string());
+                }
+                i += 1;
+            }
+            "--cron-clear" => {
+                if i + 1 < args.len() && !args[i + 1].is_empty() && !args[i + 1].starts_with('-') {
+                    opts.service_cron_clear = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    opts.service_parse_error =
+                        Some("--cron-clear requires a service ID".to_string());
+                    i += 1;
+                }
+            }
+            s if s.starts_with("--cron-clear=") => {
+                let val = &s["--cron-clear=".len()..];
+                if val.is_empty() {
+                    opts.service_parse_error =
+                        Some("--cron-clear requires a service ID".to_string());
+                } else {
+                    opts.service_cron_clear = Some(val.to_string());
+                }
+                i += 1;
+            }
+            "--max-unattended" => {
+                if i + 1 < args.len() {
+                    match args[i + 1].parse::<u32>() {
+                        Ok(n) if (1..=100).contains(&n) => {
+                            opts.service_max_unattended = Some(n);
+                        }
+                        _ => {
+                            opts.service_parse_error = Some(format!(
+                                "--max-unattended must be an integer between 1 and 100 (got '{}')",
+                                args[i + 1]
+                            ));
+                        }
+                    }
+                    i += 2;
+                } else {
+                    opts.service_parse_error = Some(
+                        "--max-unattended must be an integer between 1 and 100 (got '')"
+                            .to_string(),
+                    );
+                    i += 1;
+                }
+            }
+            s if s.starts_with("--max-unattended=") => {
+                let val = &s["--max-unattended=".len()..];
+                match val.parse::<u32>() {
+                    Ok(n) if (1..=100).contains(&n) => {
+                        opts.service_max_unattended = Some(n);
+                    }
+                    _ => {
+                        opts.service_parse_error = Some(format!(
+                            "--max-unattended must be an integer between 1 and 100 (got '{}')",
+                            val
+                        ));
+                    }
+                }
+                i += 1;
+            }
             "--delete" => {
                 if i + 1 < args.len() {
                     opts.snapshot_delete = Some(args[i + 1].clone());
@@ -5880,7 +6017,132 @@ fn print_service_fork_result(resp: &serde_json::Value, source_id: &str, json_out
     }
 }
 
+fn print_service_cron_state(
+    resp: &serde_json::Value,
+    service_id: &str,
+    json_out: bool,
+    updated: bool,
+) {
+    if json_out {
+        println!("{}", serde_json::to_string(resp).unwrap_or_else(|_| "{}".to_string()));
+        return;
+    }
+    if updated {
+        println!("Cron updated");
+    }
+    let has_nested = resp.get("cron").and_then(|v| v.as_object()).is_some();
+    let c = resp
+        .get("cron")
+        .filter(|v| v.is_object())
+        .unwrap_or(resp);
+    if updated && !has_nested && c.get("entries").is_none() {
+        return;
+    }
+    println!("Cron for {}", service_id);
+    if let Some(paused) = c.get("paused").and_then(|v| v.as_bool()) {
+        if paused {
+            let why = c
+                .get("pause_reason")
+                .or_else(|| c.get("paused_reason"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            if let Some(w) = why {
+                println!("  Paused: yes ({})", w);
+            } else {
+                println!("  Paused: yes");
+            }
+        } else {
+            println!("  Paused: no");
+        }
+    }
+    let runs = c.get("unattended_runs").filter(|v| !v.is_null());
+    let max_u = c.get("max_unattended").filter(|v| !v.is_null());
+    if runs.is_some() || max_u.is_some() {
+        let r_str = runs.map(|v| v.to_string()).unwrap_or_else(|| "0".to_string());
+        let m_str = max_u.map(|v| v.to_string()).unwrap_or_else(|| "N/A".to_string());
+        println!("  Unattended runs: {}/{}", r_str, m_str);
+    }
+    let next_run = c
+        .get("next_run_at")
+        .or_else(|| c.get("next_run"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("N/A");
+    println!("  Next run: {}", next_run);
+    if let Some(entries) = c.get("entries").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+        println!("  Entries:");
+        for e in entries {
+            let sched = e.get("schedule").and_then(|v| v.as_str()).unwrap_or("?");
+            let cmd = e.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(enext) = e.get("next_run_at").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                println!("    {:<16} {}   (next {})", sched, cmd, enext);
+            } else {
+                println!("    {:<16} {}", sched, cmd);
+            }
+        }
+    } else {
+        println!("  Entries: none");
+    }
+    let recent = c
+        .get("recent_runs")
+        .and_then(|v| v.as_array())
+        .or_else(|| c.get("runs").and_then(|v| v.as_array()));
+    if let Some(runs_arr) = recent.filter(|a| !a.is_empty()) {
+        println!("  Recent runs:");
+        for e in runs_arr {
+            let at = e
+                .get("started_at")
+                .or_else(|| e.get("ran_at"))
+                .or_else(|| e.get("at"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            let mut line = format!("    {}", at);
+            if let Some(st) = e.get("status").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                line.push_str(&format!("  {}", st));
+            }
+            if let Some(ex) = e.get("exit_code").filter(|v| !v.is_null()) {
+                line.push_str(&format!("  exit {}", ex));
+            }
+            if let Some(dur) = e
+                .get("duration_ms")
+                .or_else(|| e.get("ms"))
+                .filter(|v| !v.is_null())
+            {
+                line.push_str(&format!("  {}ms", dur));
+            }
+            if let Some(cmd) = e.get("command").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                line.push_str(&format!("  {}", cmd));
+            }
+            println!("{}", line);
+        }
+    }
+}
+
+fn print_service_cron_clear(resp: &serde_json::Value, service_id: &str, json_out: bool) {
+    if json_out {
+        println!("{}", serde_json::to_string(resp).unwrap_or_else(|_| "{}".to_string()));
+        return;
+    }
+    println!("Cron cleared for {}", service_id);
+}
+
 fn cmd_service(opts: &CliOptions) -> i32 {
+    let fork_cron_actions = usize::from(opts.service_fork.is_some())
+        + usize::from(opts.service_cron.is_some())
+        + usize::from(opts.service_cron_set.is_some())
+        + usize::from(opts.service_cron_sync.is_some())
+        + usize::from(opts.service_cron_clear.is_some());
+    if fork_cron_actions > 1 {
+        eprintln!("Error: use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear");
+        return EXIT_INVALID_ARGS;
+    }
+    if opts.service_max_unattended.is_some()
+        && opts.service_cron_set.is_none()
+        && opts.service_cron_sync.is_none()
+    {
+        eprintln!("Error: --max-unattended applies to --cron-set or --cron-sync");
+        return EXIT_INVALID_ARGS;
+    }
     if opts.service_no_start && opts.service_fork.is_none() {
         eprintln!("Error: --no-start applies to --fork");
         return EXIT_INVALID_ARGS;
@@ -5896,6 +6158,42 @@ fn cmd_service(opts: &CliOptions) -> i32 {
     } else {
         None
     };
+    if let Some(ref id) = opts.service_cron {
+        if let Err(e) = validate_path_segment(id, "service_id") {
+            eprintln!("Error: {}", e);
+            return EXIT_INVALID_ARGS;
+        }
+    }
+    if let Some((ref id, ref sched, ref cmd)) = opts.service_cron_set {
+        if let Err(e) = validate_path_segment(id, "service_id") {
+            eprintln!("Error: {}", e);
+            return EXIT_INVALID_ARGS;
+        }
+        if sched.is_empty() || cmd.is_empty() {
+            eprintln!("Error: --cron-set needs a non-empty schedule and command");
+            return EXIT_INVALID_ARGS;
+        }
+        if let Err(e) = validate_max_unattended(opts.service_max_unattended) {
+            eprintln!("Error: {}", e);
+            return EXIT_INVALID_ARGS;
+        }
+    }
+    if let Some(ref id) = opts.service_cron_sync {
+        if let Err(e) = validate_path_segment(id, "service_id") {
+            eprintln!("Error: {}", e);
+            return EXIT_INVALID_ARGS;
+        }
+        if let Err(e) = validate_max_unattended(opts.service_max_unattended) {
+            eprintln!("Error: {}", e);
+            return EXIT_INVALID_ARGS;
+        }
+    }
+    if let Some(ref id) = opts.service_cron_clear {
+        if let Err(e) = validate_path_segment(id, "service_id") {
+            eprintln!("Error: {}", e);
+            return EXIT_INVALID_ARGS;
+        }
+    }
 
     let creds = match get_credentials(opts) {
         Ok(c) => c,
@@ -5909,6 +6207,54 @@ fn cmd_service(opts: &CliOptions) -> i32 {
         match service_fork(id, &fork_opts, &creds) {
             Ok(resp) => {
                 print_service_fork_result(&resp, id, opts.service_json);
+                return EXIT_SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                return EXIT_API_ERROR;
+            }
+        }
+    }
+    if let Some(ref id) = opts.service_cron {
+        match service_cron_get(id, &creds) {
+            Ok(resp) => {
+                print_service_cron_state(&resp, id, opts.service_json, false);
+                return EXIT_SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                return EXIT_API_ERROR;
+            }
+        }
+    }
+    if let Some((ref id, ref sched, ref cmd)) = opts.service_cron_set {
+        match service_cron_set(id, sched, cmd, opts.service_max_unattended, &creds) {
+            Ok(resp) => {
+                print_service_cron_state(&resp, id, opts.service_json, true);
+                return EXIT_SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                return EXIT_API_ERROR;
+            }
+        }
+    }
+    if let Some(ref id) = opts.service_cron_sync {
+        match service_cron_sync(id, opts.service_max_unattended, &creds) {
+            Ok(resp) => {
+                print_service_cron_state(&resp, id, opts.service_json, true);
+                return EXIT_SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                return EXIT_API_ERROR;
+            }
+        }
+    }
+    if let Some(ref id) = opts.service_cron_clear {
+        match service_cron_clear(id, &creds) {
+            Ok(resp) => {
+                print_service_cron_clear(&resp, id, opts.service_json);
                 return EXIT_SUCCESS;
             }
             Err(e) => {

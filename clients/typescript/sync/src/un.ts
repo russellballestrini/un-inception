@@ -369,6 +369,13 @@ interface Args {
   os: string | null;
   fork: string | null;
   noStart: boolean;
+  cron: string | null;
+  cronSet: string | null;
+  cronSchedule: string | null;
+  cronCommand: string | null;
+  cronSync: string | null;
+  cronClear: string | null;
+  maxUnattended: string | null;
 }
 
 interface ApiKeys {
@@ -1391,6 +1398,142 @@ export async function serviceFork(
   return apiRequest(`/services/${sid}/fork`, "POST", body, keys);
 }
 
+function validateMaxUnattended(maxUnattended: number | string | null | undefined): number | null {
+  if (maxUnattended === undefined || maxUnattended === null) {
+    return null;
+  }
+  if (typeof maxUnattended === 'boolean') {
+    throw new Error('max_unattended must be an integer between 1 and 100');
+  }
+  let parsed: number;
+  if (typeof maxUnattended === 'number') {
+    if (!Number.isInteger(maxUnattended)) {
+      throw new Error('max_unattended must be an integer between 1 and 100');
+    }
+    parsed = maxUnattended;
+  } else if (typeof maxUnattended === 'string') {
+    const trimmed = maxUnattended.trim();
+    if (!/^[0-9]+$/.test(trimmed)) {
+      throw new Error('max_unattended must be an integer between 1 and 100');
+    }
+    parsed = Number(trimmed);
+  } else {
+    throw new Error('max_unattended must be an integer between 1 and 100');
+  }
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 100) {
+    throw new Error('max_unattended must be an integer between 1 and 100');
+  }
+  return parsed;
+}
+
+function buildCronSetBody(
+  schedule: string,
+  command: string,
+  maxUnattended: number | string | null | undefined = null,
+): Record<string, any> {
+  if (typeof schedule !== 'string' || !schedule.trim() || typeof command !== 'string' || !command.trim()) {
+    throw new Error('Schedule and command are required');
+  }
+  const body: Record<string, any> = { entries: [{ schedule, command }] };
+  const validatedMax = validateMaxUnattended(maxUnattended);
+  if (validatedMax !== null) {
+    body.max_unattended = validatedMax;
+  }
+  return body;
+}
+
+function buildCronSyncBody(
+  maxUnattended: number | string | null | undefined = null,
+): Record<string, any> {
+  const body: Record<string, any> = { sync_crontab: true };
+  const validatedMax = validateMaxUnattended(maxUnattended);
+  if (validatedMax !== null) {
+    body.max_unattended = validatedMax;
+  }
+  return body;
+}
+
+export async function serviceCronGet(
+  serviceId: string,
+  publicKey: string | null = null,
+  secretKey: string | null = null,
+  account: number | null = null,
+): Promise<any> {
+  const sid = validatePathSegment(serviceId, 'serviceId');
+  const keys = getApiKeys(publicKey, secretKey, account);
+  return apiRequest(`/services/${sid}/cron`, "GET", null, keys);
+}
+
+export async function serviceCronSet(
+  serviceId: string,
+  schedule: string,
+  command: string,
+  maxUnattended: number | string | null | undefined = null,
+  publicKey: string | null = null,
+  secretKey: string | null = null,
+  account: number | null = null,
+): Promise<any> {
+  const sid = validatePathSegment(serviceId, 'serviceId');
+  const body = buildCronSetBody(schedule, command, maxUnattended);
+  const keys = getApiKeys(publicKey, secretKey, account);
+  return apiRequest(`/services/${sid}/cron`, "PUT", body, keys);
+}
+
+export async function serviceCronSync(
+  serviceId: string,
+  maxUnattended: number | string | null | undefined = null,
+  publicKey: string | null = null,
+  secretKey: string | null = null,
+  account: number | null = null,
+): Promise<any> {
+  const sid = validatePathSegment(serviceId, 'serviceId');
+  const body = buildCronSyncBody(maxUnattended);
+  const keys = getApiKeys(publicKey, secretKey, account);
+  return apiRequest(`/services/${sid}/cron`, "PUT", body, keys);
+}
+
+export async function serviceCronClear(
+  serviceId: string,
+  publicKey: string | null = null,
+  secretKey: string | null = null,
+  account: number | null = null,
+): Promise<any> {
+  const sid = validatePathSegment(serviceId, 'serviceId');
+  const keys = getApiKeys(publicKey, secretKey, account);
+  return apiRequest(`/services/${sid}/cron`, "DELETE", null, keys);
+}
+
+function printCronResult(result: any, actionLabel: string, asJson: boolean): void {
+  if (asJson) {
+    console.log(JSON.stringify(result));
+    return;
+  }
+  console.log(`${GREEN}${actionLabel}${RESET}`);
+  if (!result || typeof result !== 'object') return;
+  const sid = result.service_id || result.id;
+  if (sid) console.log(`Service ID: ${sid}`);
+  if (Array.isArray(result.entries)) {
+    if (result.entries.length === 0) {
+      console.log('Entries: (none)');
+    } else {
+      console.log(`Entries (${result.entries.length}):`);
+      for (const entry of result.entries) {
+        if (entry && typeof entry === 'object') {
+          console.log(`  ${entry.schedule || ''}  ${entry.command || ''}`);
+        } else {
+          console.log(`  ${entry}`);
+        }
+      }
+    }
+  }
+  if (result.next_run !== undefined && result.next_run !== null) console.log(`Next run: ${result.next_run}`);
+  if (result.unattended_runs !== undefined && result.unattended_runs !== null) console.log(`Unattended runs: ${result.unattended_runs}`);
+  if (result.max_unattended !== undefined && result.max_unattended !== null) console.log(`Max unattended: ${result.max_unattended}`);
+  if (result.paused !== undefined && result.paused !== null) console.log(`Paused: ${result.paused}`);
+  if (result.status !== undefined && result.status !== null) console.log(`Status: ${result.status}`);
+  if (result.message !== undefined && result.message !== null) console.log(`Message: ${result.message}`);
+}
+
 function printForkResult(result: any, sourceId: string, asJson: boolean): void {
   if (asJson) {
     console.log(JSON.stringify(result));
@@ -1411,9 +1554,63 @@ function printForkResult(result: any, sourceId: string, asJson: boolean): void {
 }
 
 async function cmdService(args: Args): Promise<void> {
+  const forkCronOps = [args.fork, args.cron, args.cronSet, args.cronSync, args.cronClear].filter(Boolean);
+  if (forkCronOps.length > 1) {
+    console.error(`${RED}Error: --fork, --cron, --cron-set, --cron-sync, and --cron-clear are mutually exclusive${RESET}`);
+    process.exit(2);
+  }
+  if (args.maxUnattended !== null) {
+    if (!args.cronSet && !args.cronSync) {
+      console.error(`${RED}Error: --max-unattended applies only to --cron-set or --cron-sync${RESET}`);
+      process.exit(2);
+    }
+    try {
+      validateMaxUnattended(args.maxUnattended);
+    } catch (e: any) {
+      console.error(`${RED}Error: ${e.message}${RESET}`);
+      process.exit(2);
+    }
+  }
   if (args.noStart && !args.fork) {
     console.error(`${RED}Error: --no-start applies to --fork${RESET}`);
     process.exit(2);
+  }
+  if (args.cron || args.cronSet || args.cronSync || args.cronClear) {
+    const targetId = (args.cron || args.cronSet || args.cronSync || args.cronClear) as string;
+    try {
+      validatePathSegment(targetId, 'serviceId');
+      if (args.cronSet) {
+        buildCronSetBody(args.cronSchedule || '', args.cronCommand || '', args.maxUnattended);
+      } else if (args.cronSync) {
+        buildCronSyncBody(args.maxUnattended);
+      }
+    } catch (e: any) {
+      console.error(`${RED}Error: ${e.message}${RESET}`);
+      process.exit(2);
+    }
+    const cronKeys = getApiKeys(args.publicKey, args.apiKey, args.account);
+    if (args.cron) {
+      const result = await serviceCronGet(args.cron, cronKeys.publicKey, cronKeys.secretKey, null);
+      printCronResult(result, 'Service cron', args.jsonOutput);
+    } else if (args.cronSet) {
+      const result = await serviceCronSet(
+        args.cronSet,
+        args.cronSchedule as string,
+        args.cronCommand as string,
+        args.maxUnattended,
+        cronKeys.publicKey,
+        cronKeys.secretKey,
+        null,
+      );
+      printCronResult(result, 'Service cron updated', args.jsonOutput);
+    } else if (args.cronSync) {
+      const result = await serviceCronSync(args.cronSync, args.maxUnattended, cronKeys.publicKey, cronKeys.secretKey, null);
+      printCronResult(result, 'Service cron synced', args.jsonOutput);
+    } else {
+      const result = await serviceCronClear(args.cronClear as string, cronKeys.publicKey, cronKeys.secretKey, null);
+      printCronResult(result, 'Service cron cleared', args.jsonOutput);
+    }
+    return;
   }
   const keys = getApiKeys(args.publicKey, args.apiKey, args.account);
 
@@ -2843,6 +3040,13 @@ function parseArgs(argv: string[]): Args {
     clone: null,
     fork: null,
     noStart: false,
+    cron: null,
+    cronSet: null,
+    cronSchedule: null,
+    cronCommand: null,
+    cronSync: null,
+    cronClear: null,
+    maxUnattended: null,
   };
 
   let i = 2;
@@ -3016,6 +3220,75 @@ function parseArgs(argv: string[]): Args {
       i++;
     } else if (arg === '--no-start') {
       args.noStart = true;
+      i++;
+    } else if (arg === '--cron') {
+      if (i + 1 >= argv.length || !argv[i + 1] || argv[i + 1].startsWith('-')) {
+        console.error(`${RED}Error: --cron requires a service ID${RESET}`);
+        process.exit(2);
+      }
+      args.cron = argv[++i];
+      i++;
+    } else if (arg.startsWith('--cron=')) {
+      const val = arg.slice('--cron='.length);
+      if (!val) {
+        console.error(`${RED}Error: --cron requires a service ID${RESET}`);
+        process.exit(2);
+      }
+      args.cron = val;
+      i++;
+    } else if (arg === '--cron-set') {
+      if (i + 3 >= argv.length || !argv[i + 1] || argv[i + 1].startsWith('-')) {
+        console.error(`${RED}Error: --cron-set requires ID, SCHEDULE, and COMMAND${RESET}`);
+        process.exit(2);
+      }
+      args.cronSet = argv[i + 1];
+      args.cronSchedule = argv[i + 2];
+      args.cronCommand = argv[i + 3];
+      i += 4;
+    } else if (arg === '--cron-sync') {
+      if (i + 1 >= argv.length || !argv[i + 1] || argv[i + 1].startsWith('-')) {
+        console.error(`${RED}Error: --cron-sync requires a service ID${RESET}`);
+        process.exit(2);
+      }
+      args.cronSync = argv[++i];
+      i++;
+    } else if (arg.startsWith('--cron-sync=')) {
+      const val = arg.slice('--cron-sync='.length);
+      if (!val) {
+        console.error(`${RED}Error: --cron-sync requires a service ID${RESET}`);
+        process.exit(2);
+      }
+      args.cronSync = val;
+      i++;
+    } else if (arg === '--cron-clear') {
+      if (i + 1 >= argv.length || !argv[i + 1] || argv[i + 1].startsWith('-')) {
+        console.error(`${RED}Error: --cron-clear requires a service ID${RESET}`);
+        process.exit(2);
+      }
+      args.cronClear = argv[++i];
+      i++;
+    } else if (arg.startsWith('--cron-clear=')) {
+      const val = arg.slice('--cron-clear='.length);
+      if (!val) {
+        console.error(`${RED}Error: --cron-clear requires a service ID${RESET}`);
+        process.exit(2);
+      }
+      args.cronClear = val;
+      i++;
+    } else if (arg === '--max-unattended') {
+      if (i + 1 >= argv.length || argv[i + 1] === '') {
+        console.error(`${RED}Error: --max-unattended requires an integer between 1 and 100${RESET}`);
+        process.exit(2);
+      }
+      args.maxUnattended = argv[++i];
+      i++;
+    } else if (arg.startsWith('--max-unattended=')) {
+      const val = arg.slice('--max-unattended='.length);
+      if (!val) {
+        console.error(`${RED}Error: --max-unattended requires an integer between 1 and 100${RESET}`);
+        process.exit(2);
+      }
+      args.maxUnattended = val;
       i++;
     } else if (arg === '--snapshot-name') {
       args.snapshotName = requireArg(argv, i++, arg);
@@ -3307,7 +3580,12 @@ Service options:
   --hot            Live snapshot (no freeze)
   --fork ID        Fork a service into a new service (with --name, --ports, -v, -n, --no-start, --json)
   --no-start       Create forked service without starting it (with --fork)
-  --json           Output raw JSON response (with --fork)
+  --cron ID        Get service cron configuration and recent runs
+  --cron-set ID SCHEDULE COMMAND  Set service cron entry
+  --cron-sync ID   Sync cron entries from /etc/crontabs/root
+  --cron-clear ID  Clear all cron entries for service
+  --max-unattended N  Max unattended cron runs 1-100 (with --cron-set/--cron-sync)
+  --json           Output raw JSON response (with --fork/--cron*)
 
 Snapshot options:
   -l, --list       List all snapshots

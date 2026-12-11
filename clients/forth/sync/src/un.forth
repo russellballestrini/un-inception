@@ -1774,6 +1774,104 @@ variable uod-buf-len
     script-run
 ;
 
+\ Service cron: GET/PUT/DELETE /services/ID/cron
+\ Handles --cron ID, --cron-set ID SCHEDULE COMMAND [--max-unattended N], --cron-sync ID [--max-unattended N], --cron-clear ID
+: service-cron ( -- )
+    script-begin >r
+    s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
+    s\" CRON_MODE=''; SERVICE_ID=''; CRON_SCHED=''; CRON_CMD=''; MAX_UNATT=''; HAS_MAX_UNATT=0; AS_JSON=0; EXCL_COUNT=0" r@ write-line throw
+    2 r@ write-set-args
+    s\" while [ $# -gt 0 ]; do" r@ write-line throw
+    s\"   case \"$1\" in" r@ write-line throw
+    s\"     --cron)" r@ write-line throw
+    s\"       if [ $# -lt 2 ] || [ -z \"$2\" ] || [ \"${2#-}\" != \"$2\" ]; then" r@ write-line throw
+    s\"         printf '\\033[31mError: --cron requires a service ID\\033[0m\\n' >&2; exit 1" r@ write-line throw
+    s\"       fi" r@ write-line throw
+    s\"       EXCL_COUNT=$((EXCL_COUNT + 1)); CRON_MODE=get; SERVICE_ID=\"$2\"; shift 2 ;;" r@ write-line throw
+    s\"     --cron-set)" r@ write-line throw
+    s\"       if [ $# -lt 4 ] || [ -z \"$2\" ] || [ \"${2#-}\" != \"$2\" ]; then" r@ write-line throw
+    s\"         printf '\\033[31mError: --cron-set requires <service_id> <schedule> <command>\\033[0m\\n' >&2; exit 1" r@ write-line throw
+    s\"       fi" r@ write-line throw
+    s\"       EXCL_COUNT=$((EXCL_COUNT + 1)); CRON_MODE=set; SERVICE_ID=\"$2\"; CRON_SCHED=\"$3\"; CRON_CMD=\"$4\"; shift 4 ;;" r@ write-line throw
+    s\"     --cron-sync)" r@ write-line throw
+    s\"       if [ $# -lt 2 ] || [ -z \"$2\" ] || [ \"${2#-}\" != \"$2\" ]; then" r@ write-line throw
+    s\"         printf '\\033[31mError: --cron-sync requires a service ID\\033[0m\\n' >&2; exit 1" r@ write-line throw
+    s\"       fi" r@ write-line throw
+    s\"       EXCL_COUNT=$((EXCL_COUNT + 1)); CRON_MODE=sync; SERVICE_ID=\"$2\"; shift 2 ;;" r@ write-line throw
+    s\"     --cron-clear)" r@ write-line throw
+    s\"       if [ $# -lt 2 ] || [ -z \"$2\" ] || [ \"${2#-}\" != \"$2\" ]; then" r@ write-line throw
+    s\"         printf '\\033[31mError: --cron-clear requires a service ID\\033[0m\\n' >&2; exit 1" r@ write-line throw
+    s\"       fi" r@ write-line throw
+    s\"       EXCL_COUNT=$((EXCL_COUNT + 1)); CRON_MODE=clear; SERVICE_ID=\"$2\"; shift 2 ;;" r@ write-line throw
+    s\"     --max-unattended)" r@ write-line throw
+    s\"       if [ $# -lt 2 ] || [ -z \"$2\" ]; then" r@ write-line throw
+    s\"         printf '\\033[31mError: --max-unattended requires an integer 1-100\\033[0m\\n' >&2; exit 1" r@ write-line throw
+    s\"       fi" r@ write-line throw
+    s\"       MAX_UNATT=\"$2\"; HAS_MAX_UNATT=1; shift 2 ;;" r@ write-line throw
+    s\"     --max-unattended=*)" r@ write-line throw
+    s\"       MAX_UNATT=\"${1#--max-unattended=}\"; HAS_MAX_UNATT=1; shift ;;" r@ write-line throw
+    s\"     --json) AS_JSON=1; shift ;;" r@ write-line throw
+    s\"     --fork) EXCL_COUNT=$((EXCL_COUNT + 1)); shift ;;" r@ write-line throw
+    s\"     --no-start) printf '\\033[31mError: --no-start applies to --fork\\033[0m\\n' >&2; exit 1 ;;" r@ write-line throw
+    s\"     *) shift ;;" r@ write-line throw
+    s\"   esac" r@ write-line throw
+    s\" done" r@ write-line throw
+    s\" if [ \"$EXCL_COUNT\" -gt 1 ]; then printf '\\033[31mError: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified\\033[0m\\n' >&2; exit 1; fi" r@ write-line throw
+    s\" if [ \"$HAS_MAX_UNATT\" = \"1\" ]; then" r@ write-line throw
+    s\"   if [ \"$CRON_MODE\" != \"set\" ] && [ \"$CRON_MODE\" != \"sync\" ]; then" r@ write-line throw
+    s\"     printf '\\033[31mError: --max-unattended applies only to --cron-set or --cron-sync\\033[0m\\n' >&2; exit 1" r@ write-line throw
+    s\"   fi" r@ write-line throw
+    s\"   if ! [[ \"$MAX_UNATT\" =~ ^[0-9]+$ ]] || [ \"$MAX_UNATT\" -lt 1 ] || [ \"$MAX_UNATT\" -gt 100 ]; then" r@ write-line throw
+    s\"     printf '\\033[31mError: --max-unattended requires an integer 1-100, got: %s\\033[0m\\n' \"$MAX_UNATT\" >&2; exit 1" r@ write-line throw
+    s\"   fi" r@ write-line throw
+    s\" fi" r@ write-line throw
+    s\" if [ \"$CRON_MODE\" = \"set\" ]; then" r@ write-line throw
+    s\"   if [ -z \"${CRON_SCHED//[[:space:]]/}\" ]; then printf '\\033[31mError: --cron-set schedule must not be empty\\033[0m\\n' >&2; exit 1; fi" r@ write-line throw
+    s\"   if [ -z \"${CRON_CMD//[[:space:]]/}\" ]; then printf '\\033[31mError: --cron-set command must not be empty\\033[0m\\n' >&2; exit 1; fi" r@ write-line throw
+    s\" fi" r@ write-line throw
+    s\" unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
+    r@ write-sk
+    s\" if [ " r@ write-file throw  idx-str r@ write-file throw
+    s\"  -ge 0 ]; then R=$(unsb_csv " r@ write-file throw  idx-str r@ write-file throw
+    s\" ); PUBLIC_KEY=${R%%,*}; else PUBLIC_KEY=${UNSANDBOX_PUBLIC_KEY:-$UNSANDBOX_API_KEY}; fi" r@ write-line throw
+    s\" if [ -z \"$PUBLIC_KEY\" ]; then printf '\\033[31mError: UNSANDBOX_PUBLIC_KEY or UNSANDBOX_API_KEY not set\\033[0m\\n' >&2; exit 1; fi" r@ write-line throw
+    s\" TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\" case \"$CRON_MODE\" in" r@ write-line throw
+    s\"   get)" r@ write-line throw
+    s\"     MESSAGE=\"$TIMESTAMP:GET:/services/$SERVICE_ID/cron:\"" r@ write-line throw
+    s\"     SIGNATURE=$(printf '%s' \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\"     RESP=$(curl -s -w '\\n%{http_code}' -X GET \"$UN_API/services/$SERVICE_ID/cron\" --un-auth) || exit $? ;;" r@ write-line throw
+    s\"   set)" r@ write-line throw
+    s\"     BODY=$(jq -cn --arg s \"$CRON_SCHED\" --arg c \"$CRON_CMD\" --arg m \"$MAX_UNATT\" '{\"entries\":[{\"schedule\":$s,\"command\":$c}]} + (if $m != \"\" then {\"max_unattended\":($m|tonumber)} else {} end)')" r@ write-line throw
+    s\"     MESSAGE=\"$TIMESTAMP:PUT:/services/$SERVICE_ID/cron:$BODY\"" r@ write-line throw
+    s\"     SIGNATURE=$(printf '%s' \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\"     RESP=$(printf '%s' \"$BODY\" | curl -s -w '\\n%{http_code}' -X PUT \"$UN_API/services/$SERVICE_ID/cron\" -H 'Content-Type: application/json' --un-auth --data-binary @-) || exit $? ;;" r@ write-line throw
+    s\"   sync)" r@ write-line throw
+    s\"     BODY=$(jq -cn --arg m \"$MAX_UNATT\" '{\"sync_crontab\":true} + (if $m != \"\" then {\"max_unattended\":($m|tonumber)} else {} end)')" r@ write-line throw
+    s\"     MESSAGE=\"$TIMESTAMP:PUT:/services/$SERVICE_ID/cron:$BODY\"" r@ write-line throw
+    s\"     SIGNATURE=$(printf '%s' \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\"     RESP=$(printf '%s' \"$BODY\" | curl -s -w '\\n%{http_code}' -X PUT \"$UN_API/services/$SERVICE_ID/cron\" -H 'Content-Type: application/json' --un-auth --data-binary @-) || exit $? ;;" r@ write-line throw
+    s\"   clear)" r@ write-line throw
+    s\"     MESSAGE=\"$TIMESTAMP:DELETE:/services/$SERVICE_ID/cron:\"" r@ write-line throw
+    s\"     SIGNATURE=$(printf '%s' \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\"     RESP=$(curl -s -w '\\n%{http_code}' -X DELETE \"$UN_API/services/$SERVICE_ID/cron\" --un-auth) || exit $? ;;" r@ write-line throw
+    s\" esac" r@ write-line throw
+    s\" HTTP_CODE=$(printf '%s\\n' \"$RESP\" | tail -n1)" r@ write-line throw
+    s\" RESP_BODY=$(printf '%s\\n' \"$RESP\" | sed '$d')" r@ write-line throw
+    s\" case \"$HTTP_CODE\" in" r@ write-line throw
+    s\"   2[0-9][0-9])" r@ write-line throw
+    s\"     if [ \"$AS_JSON\" = \"1\" ]; then printf '%s\\n' \"$RESP_BODY\";" r@ write-line throw
+    s\"     elif [ \"$CRON_MODE\" = \"get\" ]; then" r@ write-line throw
+    s\"       printf '%s' \"$RESP_BODY\" | jq -r 'if (.entries // [] | length) == 0 then \"No cron entries configured\" else (.entries[] | \"  \\(.schedule)  \\(.command)\") end' 2>/dev/null || printf '%s\\n' \"$RESP_BODY\"" r@ write-line throw
+    s\"     elif [ \"$CRON_MODE\" = \"set\" ]; then printf '\\033[32mCron schedule updated: %s\\033[0m\\n' \"$SERVICE_ID\";" r@ write-line throw
+    s\"     elif [ \"$CRON_MODE\" = \"sync\" ]; then printf '\\033[32mCrontab synced: %s\\033[0m\\n' \"$SERVICE_ID\";" r@ write-line throw
+    s\"     else printf '\\033[32mCron schedule cleared: %s\\033[0m\\n' \"$SERVICE_ID\"; fi ;;" r@ write-line throw
+    s\"   *) printf '\\033[31mError: HTTP %s\\033[0m\\n' \"$HTTP_CODE\" >&2; [ -n \"$RESP_BODY\" ] && printf '%s\\n' \"$RESP_BODY\" >&2; exit 1 ;;" r@ write-line throw
+    s\" esac" r@ write-line throw
+    r> close-file throw
+    script-run
+;
+
 \ Snapshot a session or service: --snapshot ID [--snapshot-name NAME] [--hot]
 \ (--hot sends "hot": true for a live snapshot without freezing). kind is
 \ our literal sessions / services; options reach bash only as $1 $2 ...
@@ -2269,6 +2367,8 @@ variable rot-len
 
 variable svc-has-fork
 variable svc-has-no-start
+variable svc-has-cron
+variable svc-has-max-unatt
 
 \ Handle service subcommand
 : handle-service ( -- )
@@ -2277,9 +2377,11 @@ variable svc-has-no-start
         1 (bye)
     then
 
-    \ Scan all service args for --fork / --no-start before dispatching (--fork takes precedence over --name create)
+    \ Scan all service args for --fork / --cron* / --no-start / --max-unattended before dispatching
     0 svc-has-fork !
     0 svc-has-no-start !
+    0 svc-has-cron !
+    0 svc-has-max-unatt !
     sargc 2 ?do
         i sarg 2dup s\" --fork" compare 0= if
             -1 svc-has-fork !
@@ -2290,13 +2392,46 @@ variable svc-has-no-start
                 then
             then
         then
+        2dup s\" --cron" compare 0= if
+            -1 svc-has-cron !
+        then
+        2dup s\" --cron-set" compare 0= if
+            -1 svc-has-cron !
+        then
+        2dup s\" --cron-sync" compare 0= if
+            -1 svc-has-cron !
+        then
+        2dup s\" --cron-clear" compare 0= if
+            -1 svc-has-cron !
+        then
+        2dup s\" --max-unattended" compare 0= if
+            -1 svc-has-max-unatt !
+        else
+            dup 17 >= if
+                over 17 s\" --max-unattended=" compare 0= if
+                    -1 svc-has-max-unatt !
+                then
+            then
+        then
         s\" --no-start" compare 0= if
             -1 svc-has-no-start !
         then
     loop
+    svc-has-fork @ svc-has-cron @ and if
+        s\" Error: only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear may be specified" stderr write-line drop
+        1 (bye)
+    then
     svc-has-no-start @ svc-has-fork @ 0= and if
         s\" Error: --no-start applies to --fork" stderr write-line drop
         1 (bye)
+    then
+    svc-has-max-unatt @ svc-has-cron @ 0= and if
+        s\" Error: --max-unattended applies only to --cron-set or --cron-sync" stderr write-line drop
+        1 (bye)
+    then
+    svc-has-cron @ if
+        service-cron
+        last-rc @ (bye)
     then
     svc-has-fork @ if
         service-fork
@@ -2665,7 +2800,7 @@ variable svc-has-no-start
     then
 
     2drop
-    s\" Error: Use --name (create), --list, --info, --logs, --tail, --freeze, --unfreeze, --destroy, --lock, --unlock, --redeploy, --execute, --resize, --snapshot, --add-domain, --remove-domain, --set-domains, --show-freeze-page, --no-show-freeze-page, --auto-unfreeze, --no-auto-unfreeze, --fork, --dump-bootstrap, or env" stderr write-line drop
+    s\" Error: Use --name (create), --list, --info, --logs, --tail, --freeze, --unfreeze, --destroy, --lock, --unlock, --redeploy, --execute, --resize, --snapshot, --add-domain, --remove-domain, --set-domains, --show-freeze-page, --no-show-freeze-page, --auto-unfreeze, --no-auto-unfreeze, --fork, --cron, --cron-set, --cron-sync, --cron-clear, --dump-bootstrap, or env" stderr write-line drop
     1 (bye)
 ;
 
@@ -3757,6 +3892,8 @@ variable svc-has-no-start
     s\"        gforth un.forth service [options]" type cr
     s\"          (--show-freeze-page ID, --no-show-freeze-page ID, --auto-unfreeze ID, --no-auto-unfreeze ID)" type cr
     s\"          (--fork ID [--name NAME] [--ports PORTS] [-v|--vcpu N] [-n|--network MODE] [--no-start] [--json])" type cr
+    s\"          (--cron ID [--json], --cron-set ID SCHEDULE COMMAND [--max-unattended N] [--json])" type cr
+    s\"          (--cron-sync ID [--max-unattended N] [--json], --cron-clear ID [--json])" type cr
     s\"        gforth un.forth image [options]" type cr
     s\"        gforth un.forth key [options]" type cr
     s\"        gforth un.forth key --buy-credit (buy credit)" type cr

@@ -1474,6 +1474,18 @@ NSString* UNDetectLanguage(NSString* filename) {
                        start:(NSNumber*)start;
 
 /**
+ * Service cron operations (GET/PUT/DELETE /services/:id/cron).
+ */
+- (NSDictionary*)serviceCronGet:(NSString*)serviceId;
+- (NSDictionary*)serviceCronSet:(NSString*)serviceId
+                       schedule:(NSString*)schedule
+                        command:(NSString*)command
+                  maxUnattended:(NSNumber*)maxUnattended;
+- (NSDictionary*)serviceCronSync:(NSString*)serviceId
+                   maxUnattended:(NSNumber*)maxUnattended;
+- (NSDictionary*)serviceCronClear:(NSString*)serviceId;
+
+/**
  * Execute a shell command inside a running service (POST /services/:id/execute).
  * Polls GET /jobs/:id if the server returns HTTP 202 / job_id.
  *
@@ -2033,6 +2045,123 @@ static NSMutableDictionary* UNBuildServiceForkBody(NSString* name, NSArray* port
     }
     NSString* endpoint = [NSString stringWithFormat:@"/services/%@/fork", serviceId];
     return [self apiRequest:endpoint method:@"POST" data:payload];
+}
+
+static NSNumber* UNParseStrictMaxUnattended(NSString* raw, NSString** errorOut) {
+    NSCharacterSet* ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSString* trimmed = raw ? [raw stringByTrimmingCharactersInSet:ws] : @"";
+    const char* s = [trimmed UTF8String];
+    size_t len = s ? strlen(s) : 0;
+    if (len == 0 || len > 3) {
+        if (errorOut) *errorOut = @"max_unattended must be an integer between 1 and 100";
+        return nil;
+    }
+    long val = 0;
+    size_t j;
+    for (j = 0; j < len; j++) {
+        if (s[j] < '0' || s[j] > '9') {
+            if (errorOut) *errorOut = @"max_unattended must be an integer between 1 and 100";
+            return nil;
+        }
+        val = val * 10 + (s[j] - '0');
+    }
+    if (val < 1 || val > 100) {
+        if (errorOut) *errorOut = @"max_unattended must be an integer between 1 and 100";
+        return nil;
+    }
+    return [NSNumber numberWithInt:(int)val];
+}
+
+static BOOL UNValidateMaxUnattendedNumber(NSNumber* maxUnattended, NSString** errorOut) {
+    if (!maxUnattended) return YES;
+    int v = [maxUnattended intValue];
+    if (v < 1 || v > 100) {
+        if (errorOut) *errorOut = @"max_unattended must be an integer between 1 and 100";
+        return NO;
+    }
+    return YES;
+}
+
+static NSMutableDictionary* UNBuildServiceCronSetBody(NSString* schedule, NSString* command,
+                                                      NSNumber* maxUnattended, NSString** errorOut) {
+    NSCharacterSet* ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSString* sTrim = schedule ? [schedule stringByTrimmingCharactersInSet:ws] : @"";
+    NSString* cTrim = command ? [command stringByTrimmingCharactersInSet:ws] : @"";
+    if ([sTrim length] == 0 || [cTrim length] == 0) {
+        if (errorOut) *errorOut = @"Schedule and command are required";
+        return nil;
+    }
+    if (!UNValidateMaxUnattendedNumber(maxUnattended, errorOut)) {
+        return nil;
+    }
+    NSDictionary* entry = [NSDictionary dictionaryWithObjectsAndKeys:
+                           schedule, @"schedule",
+                           command, @"command", nil];
+    NSArray* entries = [NSArray arrayWithObject:entry];
+    NSMutableDictionary* body = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+                                 entries, @"entries", nil];
+    if (maxUnattended) {
+        [body setObject:maxUnattended forKey:@"max_unattended"];
+    }
+    return body;
+}
+
+static NSMutableDictionary* UNBuildServiceCronSyncBody(NSNumber* maxUnattended, NSString** errorOut) {
+    if (!UNValidateMaxUnattendedNumber(maxUnattended, errorOut)) {
+        return nil;
+    }
+    NSMutableDictionary* body = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+                                 [NSNumber numberWithBool:YES], @"sync_crontab", nil];
+    if (maxUnattended) {
+        [body setObject:maxUnattended forKey:@"max_unattended"];
+    }
+    return body;
+}
+
+- (NSDictionary*)serviceCronGet:(NSString*)serviceId {
+    NSDictionary* idError = UNPathIdError(serviceId);
+    if (idError) return idError;
+    NSString* endpoint = [NSString stringWithFormat:@"/services/%@/cron", serviceId];
+    return [self apiRequest:endpoint method:@"GET" data:nil];
+}
+
+- (NSDictionary*)serviceCronSet:(NSString*)serviceId
+                       schedule:(NSString*)schedule
+                        command:(NSString*)command
+                  maxUnattended:(NSNumber*)maxUnattended {
+    NSDictionary* idError = UNPathIdError(serviceId);
+    if (idError) return idError;
+    NSString* errMsg = nil;
+    NSMutableDictionary* payload = UNBuildServiceCronSetBody(schedule, command, maxUnattended, &errMsg);
+    if (!payload) {
+        return [NSDictionary dictionaryWithObjectsAndKeys:
+                errMsg ? errMsg : @"invalid cron options", @"error",
+                [NSNumber numberWithBool:NO], @"success", nil];
+    }
+    NSString* endpoint = [NSString stringWithFormat:@"/services/%@/cron", serviceId];
+    return [self apiRequest:endpoint method:@"PUT" data:payload];
+}
+
+- (NSDictionary*)serviceCronSync:(NSString*)serviceId
+                   maxUnattended:(NSNumber*)maxUnattended {
+    NSDictionary* idError = UNPathIdError(serviceId);
+    if (idError) return idError;
+    NSString* errMsg = nil;
+    NSMutableDictionary* payload = UNBuildServiceCronSyncBody(maxUnattended, &errMsg);
+    if (!payload) {
+        return [NSDictionary dictionaryWithObjectsAndKeys:
+                errMsg ? errMsg : @"invalid cron options", @"error",
+                [NSNumber numberWithBool:NO], @"success", nil];
+    }
+    NSString* endpoint = [NSString stringWithFormat:@"/services/%@/cron", serviceId];
+    return [self apiRequest:endpoint method:@"PUT" data:payload];
+}
+
+- (NSDictionary*)serviceCronClear:(NSString*)serviceId {
+    NSDictionary* idError = UNPathIdError(serviceId);
+    if (idError) return idError;
+    NSString* endpoint = [NSString stringWithFormat:@"/services/%@/cron", serviceId];
+    return [self apiRequest:endpoint method:@"DELETE" data:nil];
 }
 
 - (NSDictionary*)serviceExecute:(NSString*)serviceId command:(NSString*)command {
@@ -3204,6 +3333,13 @@ void cmdService(NSArray* args) {
     BOOL showFreezePageEnabled = NO;
     NSString* forkId = nil;
     BOOL noStart = NO;
+    NSString* cronId = nil;
+    NSString* cronSetId = nil;
+    NSString* cronSetSchedule = nil;
+    NSString* cronSetCommand = nil;
+    NSString* cronSyncId = nil;
+    NSString* cronClearId = nil;
+    NSString* maxUnattendedArg = nil;
     BOOL jsonOut = NO;
     BOOL portsSpecified = NO;
     BOOL networkSpecified = NO;
@@ -3368,6 +3504,66 @@ void cmdService(NSArray* args) {
                 forkId = val;
             } else if ([arg isEqualToString:@"--no-start"]) {
                 noStart = YES;
+            } else if ([arg isEqualToString:@"--cron"]) {
+                if (i + 1 >= [args count] || [[args objectAtIndex:i + 1] length] == 0 || [[args objectAtIndex:i + 1] hasPrefix:@"-"]) {
+                    fprintf(stderr, "%sError: --cron requires a service ID%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                cronId = [args objectAtIndex:++i];
+            } else if ([arg hasPrefix:@"--cron="]) {
+                NSString* val = [arg substringFromIndex:[@"--cron=" length]];
+                if ([val length] == 0) {
+                    fprintf(stderr, "%sError: --cron requires a service ID%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                cronId = val;
+            } else if ([arg isEqualToString:@"--cron-set"]) {
+                if (i + 3 >= [args count] || [[args objectAtIndex:i + 1] length] == 0 || [[args objectAtIndex:i + 1] hasPrefix:@"-"]) {
+                    fprintf(stderr, "%sError: --cron-set requires ID, SCHEDULE, and COMMAND%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                cronSetId = [args objectAtIndex:++i];
+                cronSetSchedule = [args objectAtIndex:++i];
+                cronSetCommand = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--cron-sync"]) {
+                if (i + 1 >= [args count] || [[args objectAtIndex:i + 1] length] == 0 || [[args objectAtIndex:i + 1] hasPrefix:@"-"]) {
+                    fprintf(stderr, "%sError: --cron-sync requires a service ID%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                cronSyncId = [args objectAtIndex:++i];
+            } else if ([arg hasPrefix:@"--cron-sync="]) {
+                NSString* val = [arg substringFromIndex:[@"--cron-sync=" length]];
+                if ([val length] == 0) {
+                    fprintf(stderr, "%sError: --cron-sync requires a service ID%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                cronSyncId = val;
+            } else if ([arg isEqualToString:@"--cron-clear"]) {
+                if (i + 1 >= [args count] || [[args objectAtIndex:i + 1] length] == 0 || [[args objectAtIndex:i + 1] hasPrefix:@"-"]) {
+                    fprintf(stderr, "%sError: --cron-clear requires a service ID%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                cronClearId = [args objectAtIndex:++i];
+            } else if ([arg hasPrefix:@"--cron-clear="]) {
+                NSString* val = [arg substringFromIndex:[@"--cron-clear=" length]];
+                if ([val length] == 0) {
+                    fprintf(stderr, "%sError: --cron-clear requires a service ID%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                cronClearId = val;
+            } else if ([arg isEqualToString:@"--max-unattended"]) {
+                if (i + 1 >= [args count] || [[args objectAtIndex:i + 1] length] == 0) {
+                    fprintf(stderr, "%sError: --max-unattended requires an integer between 1 and 100%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                maxUnattendedArg = [args objectAtIndex:++i];
+            } else if ([arg hasPrefix:@"--max-unattended="]) {
+                NSString* val = [arg substringFromIndex:[@"--max-unattended=" length]];
+                if ([val length] == 0) {
+                    fprintf(stderr, "%sError: --max-unattended requires an integer between 1 and 100%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                maxUnattendedArg = val;
             } else if ([arg isEqualToString:@"--json"]) {
                 jsonOut = YES;
             } else if ([arg isEqualToString:@"--domains"]) {
@@ -3470,9 +3666,58 @@ void cmdService(NSArray* args) {
         }
     }
 
+    {
+        int forkCronCount = 0;
+        if (forkId) forkCronCount++;
+        if (cronId) forkCronCount++;
+        if (cronSetId) forkCronCount++;
+        if (cronSyncId) forkCronCount++;
+        if (cronClearId) forkCronCount++;
+        if (forkCronCount > 1) {
+            fprintf(stderr, "%sError: --fork, --cron, --cron-set, --cron-sync, and --cron-clear are mutually exclusive%s\n",
+                    [RED UTF8String], [RESET UTF8String]);
+            exit(1);
+        }
+    }
+
+    NSNumber* parsedMaxUnattended = nil;
+    if (maxUnattendedArg) {
+        if (!cronSetId && !cronSyncId) {
+            fprintf(stderr, "%sError: --max-unattended applies only to --cron-set or --cron-sync%s\n",
+                    [RED UTF8String], [RESET UTF8String]);
+            exit(1);
+        }
+        NSString* muErr = nil;
+        parsedMaxUnattended = UNParseStrictMaxUnattended(maxUnattendedArg, &muErr);
+        if (!parsedMaxUnattended) {
+            fprintf(stderr, "%sError: %s%s\n", [RED UTF8String], [muErr UTF8String], [RESET UTF8String]);
+            exit(1);
+        }
+    }
+
     if (noStart && !forkId) {
         fprintf(stderr, "%sError: --no-start applies to --fork%s\n", [RED UTF8String], [RESET UTF8String]);
         exit(1);
+    }
+
+    NSMutableDictionary* cronPayload = nil;
+    if (cronId || cronSetId || cronSyncId || cronClearId) {
+        NSString* targetCronId = cronId ? cronId : (cronSetId ? cronSetId : (cronSyncId ? cronSyncId : cronClearId));
+        UNRequirePathId(targetCronId);
+        NSString* cronErr = nil;
+        if (cronSetId) {
+            cronPayload = UNBuildServiceCronSetBody(cronSetSchedule, cronSetCommand, parsedMaxUnattended, &cronErr);
+            if (!cronPayload) {
+                fprintf(stderr, "%sError: %s%s\n", [RED UTF8String], [cronErr UTF8String], [RESET UTF8String]);
+                exit(1);
+            }
+        } else if (cronSyncId) {
+            cronPayload = UNBuildServiceCronSyncBody(parsedMaxUnattended, &cronErr);
+            if (!cronPayload) {
+                fprintf(stderr, "%sError: %s%s\n", [RED UTF8String], [cronErr UTF8String], [RESET UTF8String]);
+                exit(1);
+            }
+        }
     }
 
     NSMutableDictionary* forkPayload = nil;
@@ -3498,6 +3743,81 @@ void cmdService(NSArray* args) {
     }
 
     UNGetApiKeysCLI(&publicKey, &secretKey);
+
+    if (cronId || cronSetId || cronSyncId || cronClearId) {
+        NSString* targetCronId = cronId ? cronId : (cronSetId ? cronSetId : (cronSyncId ? cronSyncId : cronClearId));
+        NSString* endpoint = [NSString stringWithFormat:@"/services/%@/cron", targetCronId];
+        NSDictionary* result = nil;
+        const char* heading = "Service cron";
+        if (cronId) {
+            result = apiRequestCLI(endpoint, @"GET", nil, publicKey, secretKey);
+            heading = "Service cron";
+        } else if (cronSetId) {
+            result = apiRequestCLI(endpoint, @"PUT", cronPayload, publicKey, secretKey);
+            heading = "Service cron updated";
+        } else if (cronSyncId) {
+            result = apiRequestCLI(endpoint, @"PUT", cronPayload, publicKey, secretKey);
+            heading = "Service cron synced";
+        } else {
+            result = apiRequestCLI(endpoint, @"DELETE", nil, publicKey, secretKey);
+            heading = "Service cron cleared";
+        }
+        if (jsonOut) {
+            NSError* jErr = nil;
+            NSData* jsonData = result ? [NSJSONSerialization dataWithJSONObject:result options:0 error:&jErr] : nil;
+            if (jsonData) {
+                NSString* jsonStr = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
+                printf("%s\n", [jsonStr UTF8String]);
+            } else {
+                printf("{}\n");
+            }
+            return;
+        }
+        printf("%s%s%s\n", [GREEN UTF8String], heading, [RESET UTF8String]);
+        if ([result isKindOfClass:[NSDictionary class]]) {
+            id sidObj = [result objectForKey:@"service_id"];
+            if (!sidObj) sidObj = [result objectForKey:@"id"];
+            if (sidObj && sidObj != [NSNull null]) {
+                printf("Service ID: %s\n", [[sidObj description] UTF8String]);
+            }
+            id entriesObj = [result objectForKey:@"entries"];
+            if ([entriesObj isKindOfClass:[NSArray class]]) {
+                NSArray* entriesArr = (NSArray*)entriesObj;
+                if ([entriesArr count] == 0) {
+                    printf("Entries: (none)\n");
+                } else {
+                    printf("Entries (%lu):\n", (unsigned long)[entriesArr count]);
+                    NSEnumerator* entryEnum = [entriesArr objectEnumerator];
+                    id item;
+                    while ((item = [entryEnum nextObject]) != nil) {
+                        if ([item isKindOfClass:[NSDictionary class]]) {
+                            NSDictionary* d = (NSDictionary*)item;
+                            id sched = [d objectForKey:@"schedule"];
+                            id cmd = [d objectForKey:@"command"];
+                            printf("  %s  %s\n",
+                                   sched ? [[sched description] UTF8String] : "",
+                                   cmd ? [[cmd description] UTF8String] : "");
+                        } else {
+                            printf("  %s\n", [[item description] UTF8String]);
+                        }
+                    }
+                }
+            }
+            id nrObj = [result objectForKey:@"next_run"];
+            if (nrObj && nrObj != [NSNull null]) printf("Next run: %s\n", [[nrObj description] UTF8String]);
+            id urObj = [result objectForKey:@"unattended_runs"];
+            if (urObj && urObj != [NSNull null]) printf("Unattended runs: %s\n", [[urObj description] UTF8String]);
+            id muObj = [result objectForKey:@"max_unattended"];
+            if (muObj && muObj != [NSNull null]) printf("Max unattended: %s\n", [[muObj description] UTF8String]);
+            id pObj = [result objectForKey:@"paused"];
+            if (pObj && pObj != [NSNull null]) printf("Paused: %s\n", [[pObj description] UTF8String]);
+            id stObj = [result objectForKey:@"status"];
+            if (stObj && stObj != [NSNull null]) printf("Status: %s\n", [[stObj description] UTF8String]);
+            id msgObj = [result objectForKey:@"message"];
+            if (msgObj && msgObj != [NSNull null]) printf("Message: %s\n", [[msgObj description] UTF8String]);
+        }
+        return;
+    }
 
     if (forkId) {
         NSString* endpoint = [NSString stringWithFormat:@"/services/%@/fork", forkId];
@@ -5417,7 +5737,12 @@ void showHelp(void) {
     printf("  --no-show-freeze-page ID  Return JSON error when frozen\n");
     printf("  --fork ID                 Fork a running service into a new service\n");
     printf("  --no-start                Create the fork without starting it (with --fork)\n");
-    printf("  --json                    Output raw JSON (with --fork)\n");
+    printf("  --cron ID                 Get service cron configuration and recent runs\n");
+    printf("  --cron-set ID SCHEDULE COMMAND  Set service cron entry\n");
+    printf("  --cron-sync ID            Sync cron entries from /etc/crontabs/root\n");
+    printf("  --cron-clear ID           Clear all cron entries for service\n");
+    printf("  --max-unattended N        Max unattended cron runs 1-100 (with --cron-set/--cron-sync)\n");
+    printf("  --json                    Output raw JSON (with --fork/--cron*)\n");
     printf("  --domains DOMAINS   Comma-separated custom domains\n");
     printf("  --name NAME     Create service with name\n");
     printf("  --ports PORTS   Comma-separated ports\n");
